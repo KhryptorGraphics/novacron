@@ -1587,6 +1587,7 @@ func registerVMDeleteRouteWithDeleter(router *mux.Router, db *sql.DB, deleteVM f
 		}
 
 		if deleteVM != nil {
+			extendWriteDeadline(w, 30*time.Second)
 			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 			defer cancel()
 			if err := deleteVM(ctx, vmID); err != nil {
@@ -1636,6 +1637,7 @@ func registerVMPowerRoute(router *mux.Router, db *sql.DB, vmManager *core_vm.VMM
 			return
 		}
 
+		extendWriteDeadline(w, 30*time.Second)
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 
@@ -1763,6 +1765,7 @@ func registerInternalMigrationRoutes(router *mux.Router, db *sql.DB, vmManager *
 		destDir := filepath.Join(vmBase, req.VMID)
 		uri := fmt.Sprintf("tcp:0.0.0.0:%d", port)
 
+		extendWriteDeadline(w, 90*time.Second)
 		ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 		defer cancel()
 		if err := prepareIncomingMigrationDir(destDir, incomingVMIsLive(vmManager, req.VMID)); err != nil {
@@ -2070,6 +2073,7 @@ func registerVMMigrateRouteWithPreflight(router *mux.Router, db *sql.DB, migrate
 		}
 
 		// Live migration can take well over 30s; give it a generous ceiling.
+		extendWriteDeadline(w, 10*time.Minute)
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 		defer cancel()
 

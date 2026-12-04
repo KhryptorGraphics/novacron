@@ -40,6 +40,21 @@ func selfNodeID() string {
 	return "local"
 }
 
+// vmCreateTimeout is the budget for a VM create (and the peer dispatch that
+// serves it): NOVACRON_VM_CREATE_TIMEOUT as a Go duration, defaulting to 60s
+// when unset, unparsable, or non-positive.
+func vmCreateTimeout() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("NOVACRON_VM_CREATE_TIMEOUT"))
+	if raw == "" {
+		return 60 * time.Second
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 60 * time.Second
+	}
+	return d
+}
+
 func internalSecretOK(r *http.Request) bool {
 	// Fail-closed gate for every inbound node-to-node RPC: this node's own
 	// NOVACRON_NODE_SECRETS credential when configured, plus the fabric-wide
@@ -378,7 +393,7 @@ func createVMLocal(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManager
 	// cannot resolve is stamped NULL instead of failing the whole create, and
 	// usageOrgForVM then attributes the row to the default org.
 	orgID := orgLabelForVM(spec.OrganizationID)
-	if _, dberr := db.Exec(`
+	if _, dberr := db.ExecContext(ctx, `
 		INSERT INTO vms (id, name, state, cpu_cores, memory_mb, disk_gb, os_type, node_id, owner_id, requested_owner_id, organization_id, metadata, network_id, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, '')::uuid, NULLIF($10, '')::uuid,
 			(SELECT o.id FROM organizations o WHERE o.id = NULLIF($11, '')::uuid), $12, NULLIF($13, '')::uuid, NOW(), NOW())
@@ -416,7 +431,7 @@ func dispatchCreateToPeer(addr string, spec clusterCreateSpec) (map[string]inter
 // accepts only its own credential (and the cluster secret while set).
 func dispatchCreateToPeerAs(nodeID, addr string, spec clusterCreateSpec) (map[string]interface{}, error) {
 	body, _ := json.Marshal(spec)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), vmCreateTimeout())
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/internal/vms/create", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -539,6 +554,7 @@ func clusteredCreateHandler(db *sql.DB, vmManager *core_vm.VMManager, storagePat
 		}
 
 		// Decide placement.
+		extendWriteDeadline(w, vmCreateTimeout())
 		placedNode := selfNodeID()
 		placedBy := "explicit-local"
 		var dispatchAddr string
@@ -570,7 +586,7 @@ func clusteredCreateHandler(db *sql.DB, vmManager *core_vm.VMManager, storagePat
 			return
 		}
 		// Local placement.
-		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), vmCreateTimeout())
 		defer cancel()
 		vmID, state, err := createVMLocal(ctx, db, vmManager, spec)
 		if err != nil {
@@ -651,7 +667,8 @@ func registerClusterRoutes(root, apiRouter *mux.Router, db *sql.DB, vmManager *c
 			writeJSONError(w, http.StatusBadRequest, "name is required")
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+		extendWriteDeadline(w, vmCreateTimeout())
+		ctx, cancel := context.WithTimeout(r.Context(), vmCreateTimeout())
 		defer cancel()
 		vmID, state, err := createVMLocal(ctx, db, vmManager, spec)
 		if err != nil {

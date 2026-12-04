@@ -269,3 +269,17 @@ func pruneOlderThan(hits []time.Time, cutoff time.Time) []time.Time {
 	}
 	return hits[i:]
 }
+
+// writeDeadlineSlack is how long a handler has to write its response after
+// its own context deadline.
+const writeDeadlineSlack = 15 * time.Second
+
+// extendWriteDeadline lets one handler outlive the server-wide WRITE_TIMEOUT.
+// The server's write deadline otherwise kills the connection the moment it
+// expires, so a slow create whose own context still had minutes left returned
+// an empty reply. Handlers that work longer than WRITE_TIMEOUT call this with
+// their own budget; the error is ignored because httptest.ResponseRecorder
+// (and any wrapper without a deadline setter) returns http.ErrNotSupported.
+func extendWriteDeadline(w http.ResponseWriter, work time.Duration) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(work + writeDeadlineSlack))
+}

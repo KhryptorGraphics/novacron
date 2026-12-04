@@ -338,14 +338,6 @@ start_node() { # start_node <a|b>
     NOVACRON_RATE_PER_VCPU_HOUR=0.027
     NOVACRON_RATE_PER_JOB_SECOND=0.001
     NOVACRON_RATE_PER_MIGRATION=0.50
-    # The api-server's WriteTimeout defaults to 15s, and a guest create does
-    # its disk work (qemu-img convert/resize) plus serial DB round trips
-    # INSIDE the request. When that exceeds the write deadline, Go closes the
-    # socket without writing a response and the client sees "curl: (52)
-    # Empty reply from server" - it cannot tell whether the VM was created.
-    # The harness raises the deadline so a slow create reports a real error
-    # instead of a truncated connection.
-    WRITE_TIMEOUT="${FABRIC_WRITE_TIMEOUT:-120s}"
   )
 
   local join_addr
@@ -589,6 +581,15 @@ else
     done
     if [ "$b_state" = "running" ]; then
       ok "VM $VM_ID is running on the target node (GET /api/vms/$VM_ID on node B)"
+      # Ownership is one-way: a transfer-initiated migration retires the
+      # source row, so node A must stop listing the guest it just gave away.
+      a_after="$(api a GET "/api/vms/$VM_ID")"
+      a_after_state="$(json_get 'd.get("state") or d.get("error") or ""' "$a_after")"
+      if [ "$a_after_state" = "running" ]; then
+        bad "migration: source node A still lists the migrated VM"
+      else
+        ok "source node A no longer lists the migrated VM (reports '${a_after_state:-?}')"
+      fi
     else
       bad "transfer completed but node B reports the VM as '${b_state:-?}'"
     fi
@@ -941,14 +942,9 @@ else
     # asynchronously (WaitResumed -> registerMigratedDest), so 'completed' on
     # the source does not yet mean the row is visible on node A. Poll.
     #
-    # The BINDING condition is the live QMP query-status on node A's own qemu
-    # process, not the API row: node A keeps the row from the VM's FIRST
-    # residency (this assertion's own comment says so), and a transfer-initiated
-    # migration never deletes the source row, so the row can read
-    # state=running node_id=fab-a from before the guest ever left node A. That
-    # would satisfy an API-only poll on iteration 1 and assert nothing about
-    # the round trip (filed as novacron-bm0l). The qemu process on node A is
-    # the ground truth for "the guest is actually running there".
+    # Both the live qemu on node A and row ownership on both nodes are
+    # asserted: the QMP query-status proves the guest actually runs there, and
+    # the API rows prove node A owns it and node B has let go.
     a_view=""; a_state=""; a_owner=""; qmp_a=""
     deadline=$(( $(date +%s) + 180 ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
@@ -956,12 +952,18 @@ else
       a_state="$(json_get 'd.get("state") or d.get("error") or ""' "$a_view")"
       a_owner="$(json_get 'd.get("node_id") or ""' "$a_view")"
       qmp_a="$(vm_qemu_status a "$VM_ID")"
-      if [ "$qmp_a" = "running" ]; then break; fi
+      if [ "$qmp_a" = "running" ] && [ "$a_state" = "running" ] && [ "$a_owner" = "fab-a" ]; then break; fi
       sleep 3
     done
     say "    node A after the round trip: qemu=${qmp_a:-<unprobeable>} api_state=${a_state:-?} api_node_id=${a_owner:-?}"
-    if [ "$qmp_a" = "running" ]; then
-      ROUNDTRIP_OK=1
+    if [ "$qmp_a" = "running" ] && [ "$a_state" = "running" ] && [ "$a_owner" = "fab-a" ]; then
+      b_after="$(api b GET "/api/vms/$VM_ID")"
+      b_after_state="$(json_get 'd.get("state") or d.get("error") or ""' "$b_after")"
+      if [ "$b_after_state" != "vm not found" ]; then
+        ROUNDTRIP_MSG="transfer completed but node B still lists the VM it sent back (reports '${b_after_state:-?}')"
+      else
+        ROUNDTRIP_OK=1
+      fi
     else
       ROUNDTRIP_MSG="transfer completed but node A's qemu reports '${qmp_a:-<unprobeable>}' (api state='${a_state:-?}' node_id='${a_owner:-?}')"
     fi
@@ -1228,9 +1230,7 @@ if [ "${FABRIC_DRILL:-0}" = "1" ]; then
   DRILL_OK=0; DRILL_PARTS=""
 
   # The guest under test must genuinely live on node B when node B dies, so it
-  # is created pinned to B. (The fabric transfer runner never deletes the
-  # source row, so a guest migrated back to node A would leave a stale row
-  # rather than a running guest - losing that would prove nothing.)
+  # is created pinned to B.
   drill_img=""
   for c in "$WORK"/cirros*.img "${IMG:-}"; do
     [ -n "$c" ] && [ -f "$c" ] && drill_img="$c" && break
@@ -1249,11 +1249,9 @@ print(json.dumps({"name":"drill-vm","image":sys.argv[1],"memory_mb":256,"vcpus":
     # i.e. across the veth. The crash-reconcile assertion shapes that veth
     # down to 2 Mbit/40ms and (until this run) never restored it, so the
     # drill's create made its serial DB round trips over a throttled link and
-    # could exceed the api-server's WriteTimeout - Go then closes the socket
-    # with no response and the client sees "curl: (52) Empty reply from
-    # server". The link is now restored to the harness rate after the crash
-    # block and the harness nodes get a 120s WRITE_TIMEOUT, so the create
-    # completes normally; the retry is a bounded safety net, not the fix.
+    # could hit a transient network error. The link is now restored to the
+    # harness rate after the crash block, so the create completes normally;
+    # the retry is a bounded safety net, not the fix.
     #
     # NOTE: createVMLocal mints a new VM id per call (uuid.NewString), so a
     # failed attempt whose response was lost leaves an orphaned row and disk
@@ -1349,8 +1347,8 @@ print(json.dumps({"name":"drill-vm","image":sys.argv[1],"memory_mb":256,"vcpus":
           esac
 
           # (3) no silent migration: no qemu for the guest may run on the
-          # survivor. The API row is NOT the ground truth here (the transfer
-          # runner leaves a stale row behind), so the pidfile is.
+          # survivor. The API row is NOT the ground truth here, so the
+          # pidfile is.
           if pidfile_alive "$WORK/storage-a/vms/$DRILL_VM/qemu.pid" "$DRILL_VM"; then
             DRILL_PARTS="$DRILL_PARTS guest-moved-to-survivor"
             say "    a qemu for the guest is alive on node A - it moved without an operator"

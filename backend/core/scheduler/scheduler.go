@@ -331,7 +331,7 @@ func (s *Scheduler) SetAIProvider(provider AIProvider) {
 func DefaultAISchedulerConfig() AISchedulerConfig {
 	return AISchedulerConfig{
 		Enabled:                   false,
-		AIEngineURL:               "http://localhost:8095",
+		AIEngineURL:               "http://localhost:8093",
 		PredictionHorizon:         60,
 		ConfidenceThreshold:       0.7,
 		AnomalySensitivity:        0.1,

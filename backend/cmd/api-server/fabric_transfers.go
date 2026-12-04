@@ -329,12 +329,18 @@ var transfers = newTransferStore(512, nil)
 // registerFabricTransferRoutes wires the authed transfers API.
 func registerFabricTransferRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *core_vm.VMManager, storagePath string) {
 	transfers.vmMgr = vmManager
-	transfers.runFn = migrationTransferRunner(storagePath)
+	transfers.runFn = migrationTransferRunner(db)
 	// Usage metering: every finished transfer (completed OR failed with bytes
 	// actually moved) is billable egress for the VM's organization.
 	transfers.onFinish = func(t *fabricTransfer) {
 		if t.BytesMoved > 0 {
-			orgID := usageOrgForVM(context.Background(), db, t.VMID)
+			// The source row is retired when the migration succeeded, so the
+			// admission-time organization is authoritative; only fall back to
+			// the (possibly gone) row when it was never captured.
+			orgID := t.OrganizationID
+			if orgID == "" {
+				orgID = usageOrgForVM(context.Background(), db, t.VMID)
+			}
 			var startedAt time.Time
 			if t.StartedAt != nil { startedAt = *t.StartedAt }
 			duration := time.Since(startedAt).Seconds()
@@ -556,7 +562,7 @@ func registerFabricTransferRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *
 // migrationTransferRunner performs the admitted migration: it resolves the
 // target URI the same way the sync route does (peer RPC), then calls MigrateVM
 // with the decided compression parameters so the KVM driver applies them to QMP.
-func migrationTransferRunner(storagePath string) func(context.Context, *fabricTransfer, *core_vm.VMManager) error {
+func migrationTransferRunner(db *sql.DB) func(context.Context, *fabricTransfer, *core_vm.VMManager) error {
 	return func(ctx context.Context, t *fabricTransfer, vmManager *core_vm.VMManager) error {
 		opts := map[string]string{
 			"target_addr": vmManager.MigrationPeers()[t.TargetNode],
@@ -575,9 +581,25 @@ func migrationTransferRunner(storagePath string) func(context.Context, *fabricTr
 		if err := vmManager.MigrateVM(ctx, t.VMID, t.TargetNode, opts); err != nil {
 			return err
 		}
-		_ = storagePath
+		return retireMigratedSourceRow(ctx, db, t.VMID)
+	}
+}
+
+// retireMigratedSourceRow removes this node's row for a guest that has moved
+// away. The node_id predicate protects the destination's row if two nodes
+// are ever pointed at one database.
+func retireMigratedSourceRow(ctx context.Context, db *sql.DB, vmID string) error {
+	if db == nil {
 		return nil
 	}
+	res, err := db.ExecContext(ctx, "DELETE FROM vms WHERE id = $1 AND node_id = $2", vmID, selfNodeID())
+	if err != nil {
+		return fmt.Errorf("migration succeeded but source VM row cleanup failed: %w", err)
+	}
+	// Zero rows affected is not an error: the row may already be gone, or this
+	// node may never have owned it. The migration itself succeeded.
+	_, _ = res.RowsAffected()
+	return nil
 }
 
 // envInt reads a positive int env override (helper for probe sizing knobs).

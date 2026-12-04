@@ -866,6 +866,7 @@ func registerFabricNodeRPCs(root *mux.Router, db *sql.DB, vmManager *core_vm.VMM
 				writeJSONError(w, http.StatusBadRequest, "vm_id is required")
 				return
 			}
+			extendWriteDeadline(w, 60*time.Second)
 			ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 			defer cancel()
 			if err := fn(ctx, req.VMID); err != nil {
@@ -888,6 +889,7 @@ func registerFabricNodeRPCs(root *mux.Router, db *sql.DB, vmManager *core_vm.VMM
 			writeJSONError(w, http.StatusBadRequest, "vm_id is required")
 			return
 		}
+		extendWriteDeadline(w, 60*time.Second)
 		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 		defer cancel()
 		if err := vmManager.StopVM(ctx, req.VMID); err != nil {
