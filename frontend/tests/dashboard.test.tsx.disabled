@@ -1,8 +1,0 @@
-import { render, screen } from '@testing-library/react';
-import Dashboard from '@/app/dashboard/page';
-
-test('renders dashboard charts', () => {
-  render(<Dashboard />);
-  const title = screen.getByText(/Dashboard/i);
-  expect(title).toBeInTheDocument();
-});
