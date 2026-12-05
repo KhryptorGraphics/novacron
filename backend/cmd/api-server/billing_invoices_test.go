@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"regexp"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -258,8 +260,8 @@ func TestGenerateInvoiceIdempotent(t *testing.T) {
 
 	// The INSERT ... ON CONFLICT DO NOTHING RETURNING id yields no rows.
 	mock.ExpectBegin()
-	mock.ExpectQuery("INSERT INTO invoices").
-		WithArgs("org-a", start, end, int64(3), sqlmock.AnyArg()).
+	mock.ExpectQuery("INSERT INTO invoices \\(id, number, organization_id").
+		WithArgs(sqlmock.AnyArg(), invoiceNumberArg{period: "202610"}, "org-a", start, end, int64(3), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	// The existing-id SELECT.
 	mock.ExpectQuery("SELECT id FROM invoices WHERE organization_id").
@@ -311,4 +313,23 @@ func invoiceColumns() []string {
 	return []string{"id", "number", "organization_id", "period_start", "period_end",
 		"currency", "total_cents", "status", "payment_provider", "payment_reference",
 		"payment_url", "issued_at", "paid_at"}
+}
+
+// invoiceNumberArg matches an INV-<YYYYMM>-<8 upper-case hex> number for the
+// given period, so the sqlmock test pins the number the INSERT carries.
+type invoiceNumberArg struct{ period string }
+
+func (a invoiceNumberArg) Match(v driver.Value) bool {
+	s, ok := v.(string)
+	return ok && regexp.MustCompile(`^INV-`+a.period+`-[0-9A-F]{8}$`).MatchString(s)
+}
+
+// TestInvoiceNumber pins the number format: period month from the UTC start,
+// then the first 8 hex digits of the id in upper case.
+func TestInvoiceNumber(t *testing.T) {
+	start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	got := invoiceNumber(start, "abcdef01-2345-6789-abcd-ef0123456789")
+	if got != "INV-202610-ABCDEF01" {
+		t.Fatalf("invoiceNumber = %q, want INV-202610-ABCDEF01", got)
+	}
 }

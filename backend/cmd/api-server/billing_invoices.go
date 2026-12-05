@@ -256,32 +256,33 @@ func generateInvoice(ctx context.Context, db *sql.DB, orgID string, start, end t
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var id string
+	// The id and number are minted here so the row satisfies number's NOT NULL
+	// constraint in a single INSERT; the number is derived from the id.
+	id := uuid.NewString()
+	number := invoiceNumber(start, id)
+	var insertedID string
 	err = tx.QueryRowContext(ctx, `
-		INSERT INTO invoices (organization_id, period_start, period_end, currency, total_cents, rate_card)
-		VALUES ($1, $2, $3, 'usd', $4, $5)
+		INSERT INTO invoices (id, number, organization_id, period_start, period_end, currency, total_cents, rate_card)
+		VALUES ($1, $2, $3, $4, $5, 'usd', $6, $7)
 		ON CONFLICT (organization_id, period_start, period_end) DO NOTHING
 		RETURNING id`,
-		orgID, start, end, total, rateJSON).Scan(&id)
+		id, number, orgID, start, end, total, rateJSON).Scan(&insertedID)
 	switch {
 	case err == sql.ErrNoRows:
 		// A concurrent or earlier generate already wrote this window; leave
 		// its lines untouched.
+		var existing string
 		if err := tx.QueryRowContext(ctx,
 			`SELECT id FROM invoices WHERE organization_id = $1 AND period_start = $2 AND period_end = $3`,
-			orgID, start, end).Scan(&id); err != nil {
+			orgID, start, end).Scan(&existing); err != nil {
 			return "", false, err
 		}
-		return id, false, tx.Commit()
+		return existing, false, tx.Commit()
 	case err != nil:
 		return "", false, err
 	}
 
-	// Fresh invoice: number it, then add lines.
-	number := fmt.Sprintf("INV-%s-%s", start.Format("200601"), strings.ToUpper(hex8(id)))
-	if _, err := tx.ExecContext(ctx, `UPDATE invoices SET number = $2 WHERE id = $1`, id, number); err != nil {
-		return "", false, err
-	}
+	// Fresh invoice: add its lines.
 	for _, l := range lines {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO invoice_lines
@@ -300,17 +301,12 @@ func generateInvoice(ctx context.Context, db *sql.DB, orgID string, start, end t
 	return id, true, nil
 }
 
-// hex8 is the first 8 hex characters of a uuid's canonical string, for invoice
-// numbers that are unique per period without leaking the whole id.
-func hex8(id string) string {
-	if u, err := uuid.Parse(id); err == nil {
-		return strings.ReplaceAll(u.String(), "-", "")[:8]
-	}
-	s := strings.ReplaceAll(id, "-", "")
-	if len(s) < 8 {
-		return strings.ToUpper(s)
-	}
-	return s[:8]
+// invoiceNumber is INV-<YYYYMM of the period start>-<first 8 hex of the
+// invoice id, upper case>: unique per period without exposing the whole id.
+// id is always a canonical uuid minted by generateInvoice.
+func invoiceNumber(periodStart time.Time, id string) string {
+	return fmt.Sprintf("INV-%s-%s", periodStart.UTC().Format("200601"),
+		strings.ToUpper(strings.ReplaceAll(id, "-", "")[:8]))
 }
 
 // aggregateUsage groups one org's usage in [start, end) by event type and
