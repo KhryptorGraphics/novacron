@@ -66,7 +66,7 @@ turns SKIP into failure — that is how CI runs it (`.github/workflows/ci.yml`).
   migration destinations.
 - **Auth and access control** — `backend/core/auth/` (JWT, bcrypt, TOTP 2FA)
   and `backend/api/security/` (Postgres-backed RBAC).
-- **Schema** — `database/migrations/` (through `000010_usage_events`), applied
+- **Schema** — `database/migrations/` (through `000022_vm_backups`), applied
   with `database/scripts/migrate.sh`.
 - **User surfaces** — `cli/` (`novacron fabric nodes|jobs|transfers|usage`),
   `sdk/typescript/` (`FabricClient`), `frontend/` (the `/fabric` page).
@@ -96,29 +96,53 @@ compression took one RAM-dominant migration from 57.9 s / 345 MiB to 26.7 s /
 Not generally available; read `STATUS.md` first — it is the authoritative dated
 state record and supersedes `docs/archive/**` (fabricated figures; do not cite).
 
-- **GPU passthrough: absent.** Every driver that compiles into the canonical
-  binary returns `false` from `SupportsGPUPassthrough()`; no `vfio-pci` or
-  `hostdev` code is on the canonical path (`research/profitability/technical-audit.md`).
-- **Multi-tenancy: partially wired** (as of 2026-09). Users carry
-  `organization_id` and the JWT `tenant_id` claim, and `GET /api/vms` filters by
-  organization for non-admins — but `vms.organization_id` is still NULL on
-  create and there is no per-tenant query isolation or RLS yet (tracked as
-  `novacron-ok7` in STATUS.md).
-- **Billing measures, it does not charge.** Rates come from
-  `NOVACRON_RATE_PER_GB_EGRESS` / `_PER_VCPU_HOUR` / `_PER_JOB_SECOND` /
-  `_PER_MIGRATION` and default to 0 (unpriced, not free); invoicing, dunning and
-  a payment gateway are unbuilt, and `backend/enterprise/billing/` is unwired.
-- **Unwired libraries.** Backup/DR (`backend/core/backup`, `backend/core/dr`),
-  the general monitoring/alerting engine (`backend/core/monitoring`) and the
-  multi-cloud/federation code are real code with tests, but no import path
-  reaches them from `api-server`; the fabric's own link telemetry
-  (`GET /api/cluster/links`) is the live observability.
-- **Work units run trusted commands, not sandboxes.** `POST
-  /api/compute/work-units` is admin-only: the executor is the existing Process
-  driver, so a unit is a native command running as the api-server's account.
-  Input artifacts are SHA-256-addressed and verified on arrival, and retries
-  reuse the same checkpoint path, but the platform cannot validate what your
-  workload wrote into that checkpoint.
-- **Marketplace: absent.** `marketplace/` holds a single text listing, no code.
+- **GPU/PCI passthrough: implemented in the KVM driver, untested here.**
+  `backend/core/vm/drivers_pci_passthrough.go` binds each device listed in a
+  VM's `pci_devices` (`VMConfig.PCIPassthroughDevices`, at most 8) to
+  `vfio-pci` together with its IOMMU group, all or none, and releases the
+  bindings on stop. It is opt-in per VM: no device list, no passthrough. No
+  `api-server` route accepts a device list yet, it has not been run on this
+  project's hosts, and `NOVACRON_GPU_PASSTHROUGH=0` turns the advertised
+  capability off.
+- **Tenancy is enforced in the server.** `vms.organization_id` is written on
+  create, and VM, job, transfer, work-unit, migration, network and backup
+  routes resolve visibility through `requireOrgScope` / `orgVisible`
+  (`backend/cmd/api-server/main.go`; admins are unscoped, other organizations
+  get 404). There is no row-level security in postgres.
+- **Billing meters, invoices and takes payment links.** Egress, vCPU time
+  (`NOVACRON_VCPU_METER_INTERVAL`, KVM guests only), job seconds and migrations
+  are recorded in `usage_events`. Each node has its own database, so the node
+  that invoices pulls its peers' usage (`POST /api/billing/usage/collect`, or
+  implicitly `POST /api/billing/invoices/generate`). Invoices are priced from
+  the `NOVACRON_RATE_*` rate card (default 0: unpriced, not free) and can be
+  marked paid by an admin or paid through a Stripe Checkout link
+  (`STRIPE_SECRET_KEY`, webhook `POST /webhooks/stripe` with
+  `STRIPE_WEBHOOK_SECRET`). Stripe has been exercised only against stripe-mock
+  and a fake server, never with real keys; there is no dunning.
+- **Marketplace.** Operators register, are assigned fabric nodes by an admin,
+  and publish offers; buyers order KVM guests on an offer's node
+  (`/api/marketplace/*`, pages under `/marketplace` and `/admin/marketplace`,
+  `novacron marketplace` in the CLI, `MarketplaceClient` in the TypeScript SDK).
+  Usage is invoiced at the offer's snapshot prices and paid out to the operator
+  less `NOVACRON_MARKETPLACE_TAKE_RATE` (default 0.12). Orders are KVM guests
+  only; fabric jobs and work units stay admin-only.
+- **Work units and fabric jobs are native commands, optionally sandboxed.**
+  Submission needs an admin JWT and the `X-NovaCron-Trusted-Operator` header.
+  With `NOVACRON_PROCESS_SANDBOX=bwrap` the Process driver runs each command
+  under bubblewrap: no network, a cleared environment, read-only `/usr` and
+  declared paths, a private work directory. The systemd units set it; anywhere
+  else it is off unless you set it (`docker-compose.yml` sets `none`). The
+  sandbox adds no CPU or memory limit. Input artifacts are SHA-256-addressed and
+  verified on arrival, and retries reuse the same checkpoint path, but the
+  platform cannot validate what a workload wrote into that checkpoint.
+- **VM backups pause the guest and restore locally.** `POST
+  /api/vms/{id}/backups` copies a KVM guest's disk with `qemu-img convert`
+  while the guest is paused, into `NOVACRON_BACKUP_PATH` (default
+  `<STORAGE_PATH>/backups`); a restore creates a new VM only on the node that
+  holds the file. `backend/core/backup` is not on the server path.
+- **Federation and multi-cloud are not built.** `backend/core/federation` and
+  `backend/core/multicloud` compile but no import path reaches them from
+  `api-server`, because their cloud provider calls cannot be verified without
+  a paid cloud account.
 - Anything here older than 2026-09-20 is unverified by the current sessions
   (check STATUS.md).

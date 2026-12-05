@@ -31,6 +31,7 @@ KVM-capable unit.
 | `socat`, `tc` (`iproute2`), `curl`, `openssl` | every node | `tc`/`socat` are what the acceptance harness shapes and routes with; `openssl` signs joins and generates secrets; `curl` carries health and join requests. |
 | Go toolchain | install host (unless `--binary`/`--skip-build`) | `install-node.sh` builds `api-server` and the embedded-migration `novacron-migrate` from source. |
 | Two port ranges per node | firewall | the API port (peers and users must reach it) **and** the migration range `NOVACRON_MIGRATION_PORT_RANGE` (default 49152-49215; incoming migration and NBD listeners). |
+| `bubblewrap` (`/usr/bin/bwrap`) | every node | Both units set `NOVACRON_PROCESS_SANDBOX=bwrap`, so fabric jobs and work units (Process-driver VMs) start under bubblewrap; without `/usr/bin/bwrap` their start fails with `process sandbox unavailable`. Needs unprivileged user namespaces (nothing in the units restricts them; on Ubuntu 24.04+ check `kernel.apparmor_restrict_unprivileged_userns`). |
 | kernel netem / tbf | optional | only the harness needs shaping. netem is not required: it falls back to `tbf`, and if neither exists the run reports a `SKIP` instead of pretending to measure a shaped link. |
 
 No libvirt, no docker, no redis, no external `migrate` CLI are required.
@@ -44,6 +45,7 @@ No libvirt, no docker, no redis, no external `migrate` CLI are required.
 | `/etc/novacron/novacron.env` | **all** service environment, mode `0600 root:root`; holds `DB_URL`, `AUTH_SECRET`, `NOVACRON_MIGRATION_SECRET` |
 | `/etc/novacron/migration.secret` | the fabric shared secret alone, so it can be copied to the next node |
 | `/var/lib/novacron/{vms,volumes}` | VM disks (`vms/<id>/disk.qcow2` + `qemu.pid`) and volumes — the only node-local state that is not in postgres |
+| `<STORAGE_PATH>/backups` | VM disk backups (`<backup id>.qcow2`), created `0700`; `NOVACRON_BACKUP_PATH` moves it. Inside `ReadWritePaths` by default; a moved path must be added to the unit with a drop-in |
 | `/var/log/novacron` | used only when `LOG_OUTPUT` names a file; by default logs go to journald |
 
 Recognised environment (the env file wins over the unit's `Environment=`
@@ -53,7 +55,15 @@ defaults): `DB_URL`, `AUTH_SECRET`, `NOVACRON_MIGRATION_SECRET`,
 usage-metering rate card (`NOVACRON_RATE_PER_VCPU_HOUR`,
 `NOVACRON_RATE_PER_GB_EGRESS`, `NOVACRON_RATE_PER_JOB_SECOND`,
 `NOVACRON_RATE_PER_MIGRATION` — default `0` records usage without pricing it),
-and `NOVACRON_TRUSTED_PROXIES` (comma-separated IPs/CIDRs whose
+`NOVACRON_VCPU_METER_INTERVAL` (how often running KVM guests' vCPU time is
+recorded; default `60s`, minimum `10s`), `NOVACRON_PROCESS_SANDBOX` (`bwrap` in
+both units; unset or `none` runs jobs unsandboxed), `NOVACRON_BACKUP_PATH`,
+the TLS and peer-scheme variables below, `STRIPE_SECRET_KEY` /
+`STRIPE_WEBHOOK_SECRET` (optional Stripe payment links for invoices),
+`NOVACRON_MARKETPLACE_TAKE_RATE` (platform fee on marketplace sales, default
+`0.12`), `NOVACRON_ALERT_CPU_PCT` / `_MEM_PCT` / `_DISK_PCT` (host alert
+thresholds, default `90`) with `NOVACRON_ALERT_WEBHOOK_URL` (optional POST
+target for those alerts), and `NOVACRON_TRUSTED_PROXIES` (comma-separated IPs/CIDRs whose
 `X-Forwarded-For` the login rate limiter trusts; unset = fail closed, the peer
 address is used). Set it to `127.0.0.1/32,::1/128` when a local nginx fronts
 the unit — otherwise every request carries nginx's address and the whole node
@@ -66,6 +76,25 @@ node refuse all peer RPCs (fail closed). `NOVACRON_NODE_ID` must be unique per
 host and must not be `local` (the api-server's unconfigured default, which
 collides in every peer map).
 
+**TLS.** `TLS_ENABLED=true` with `TLS_CERT_FILE` and `TLS_KEY_FILE` makes the
+API listener serve HTTPS; the server refuses to start with `TLS_ENABLED` and
+either file empty. Peers then have to be called over HTTPS too: set
+`NOVACRON_PEER_SCHEME=https` on every node, and `NOVACRON_PEER_CA_FILE` to a PEM
+bundle when the certificates are not signed by a CA the system trusts (with it
+set, only that bundle is trusted; an unreadable file makes every peer TLS call
+fail rather than fall back). `join-cluster.sh` reads the same two variables,
+from the environment or else the env file. QEMU migration and NBD streams on
+the migration port range are not covered by these settings.
+
+**Billing runs on one node.** Each node meters into its own database, so
+generate invoices on one node, normally the control-plane node: `POST
+/api/billing/invoices/generate` (admin JWT) first pulls every peer's usage over
+`/internal/billing/usage` and then invoices it; `POST
+/api/billing/usage/collect` pulls without invoicing. A peer that fails is
+reported in the reply and does not stop the others; imports are idempotent, so
+re-running either route is safe. For Stripe, point the webhook at `POST
+/webhooks/stripe` on that same node.
+
 ## 3. Install a control-plane node
 
 ```bash
@@ -75,8 +104,8 @@ sudo deploy/scripts/install-node.sh --role control \
 ```
 
 The script refuses to run as a non-root user, verifies `psql`, `qemu-system-*`,
-`qemu-img`, `socat`, `tc`, `openssl`, `curl` (and `go` when building) with a
-per-binary install command in the error, then:
+`qemu-img`, `socat`, `tc`, `openssl`, `curl`, `bwrap` (and `go` when building)
+with a per-binary install command in the error, then:
 
 1. creates the `novacron` system user (plus `kvm` group membership) and
    `/opt/novacron`, `/var/lib/novacron/{vms,volumes}`, `/var/log/novacron`;
@@ -151,7 +180,12 @@ and separate inbound/outbound rates with per-measurement timestamps.
 Fabric work units (admin JWT) build on the same peer link telemetry.
 
 These routes run the workload as a **native process in the api-server's
-account — there is no sandbox** — so the caller must send the
+account**. Under the units it runs inside bubblewrap
+(`NOVACRON_PROCESS_SANDBOX=bwrap`): no network, a cleared environment,
+read-only `/usr` and the work unit's artifact directory, its checkpoint
+directory writable, and a private work directory. The sandbox adds no CPU or
+memory limit, and `docker-compose.yml` sets `none` because its hardened
+container cannot create namespaces. The caller must send the
 `X-NovaCron-Trusted-Operator` header to opt in explicitly. The header is an
 intent marker, not an authorization control: the admin JWT is what authorizes
 the call, and the server cannot verify who sent the header.
@@ -188,7 +222,8 @@ path, `<STORAGE_PATH>/vms`). It is bounded by
 artifacts are evicted, but never one that a work-unit row still references, and
 never one younger than 10 minutes (it may be an upload whose submit is in
 flight). Submission and retry are admin-only: the executor is the
-Process driver running a native command as the api-server's account.
+Process driver running a native command as the api-server's account, inside
+bubblewrap when `NOVACRON_PROCESS_SANDBOX=bwrap`.
 
 ## 6. Backups and restore
 
@@ -211,9 +246,14 @@ NovaCron unit is active or while the target database still has tables (unless
 previous state intact.
 
 **VM disks are not in that backup.** `backup-db.sh` covers the control-plane
-database only; `<STORAGE_PATH>` (`/var/lib/novacron/vms`) needs its own
-snapshotting (LVM/ZFS/pg-free host snapshots) if you want to survive a disk
-failure on a compute node. Nothing in this repo replicates guest disks.
+database only. A KVM guest's disk is backed up through the API: `POST
+/api/vms/{id}/backups` (operator JWT) pauses the guest, copies its disk with
+`qemu-img convert` into `<STORAGE_PATH>/backups` (or `NOVACRON_BACKUP_PATH`),
+resumes it and records the size and SHA-256; `POST /api/backups/{id}/restore`
+creates a new VM from the file, and only on the node that holds it. A backup
+still running when the api-server restarts is marked `failed`. These copies
+stay on the node's own disk: to survive a disk failure, copy them off the host
+or use host snapshots (LVM/ZFS). Nothing in this repo replicates guest disks.
 
 ## 7. Node-loss drill
 
@@ -327,7 +367,10 @@ these wrong):
   already loaded in the kernel, so the directive is only honest once the
   operator has run `apparmor_parser -r apparmor/novacron-api` (that profile
   confines `/opt/novacron/bin/api-server`; it is not confined by default, and
-  nothing in this repo installs it).
+  nothing in this repo installs it). Do not load it as written: the
+  api-server profile has no exec rule (its `novacron-api-child` profile is
+  never transitioned to), so it would stop the api-server from starting
+  `qemu-system-*` and `qemu-img` as well as `bwrap`.
 - **No `ExecReload`.** The server handles `SIGTERM`/`SIGINT` only — a `SIGHUP`
   reload would kill it. Reload means `systemctl restart`.
 - **No capability beyond `CAP_NET_BIND_SERVICE`,** which is only there so you

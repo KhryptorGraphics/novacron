@@ -8,9 +8,8 @@ which overstate completion and should not be trusted.
 
 ## Documentation layout
 
-- Canonical top-level docs: `STATUS.md`, `CLAUDE.md`, `README.md` (note: its
-  body still carries the stale MLE-Star template content — known-stale, out of
-  scope), `docs/agents/*`, `docs/CANONICAL_CONTRACT_MATRIX.md`.
+- Canonical top-level docs: `STATUS.md`, `CLAUDE.md`, `README.md`,
+  `docs/agents/*`, `docs/CANONICAL_CONTRACT_MATRIX.md`.
 - Historical/unreviewed material lives under `docs/archive/`:
   `docs/archive/masterdocs/` (the remainder of the deleted root `masterdocs/`
   duplicate tree) and `docs/archive/fabricated-claims/` (documents flagged by
@@ -20,6 +19,106 @@ which overstate completion and should not be trusted.
 - Research artifacts (profitability analysis, market research, etc.) live in
   `research/` — these are NOT part of the canonical build/test surface, but
   are primary sources for decisions made about business direction.
+## Finish-development pass — 2026-12-05 (finish plan, phases 1-10)
+
+**[ran]** = executed this pass; **[read]** = verified by reading code. Commits on
+`main`: `4511d71d` (transfer runner retires the source row, `novacron-bm0l`;
+slow handlers extend their write deadline, `novacron-bw42`; scheduler AI engine
+port 8093; OpenAPI dev URL 8090), `c840ec62` (beads closed), `ba8002c3` (84
+`.disabled` files and unused trees deleted), `ef274c38`/`932d2bf6`/`789dc747`
+(vCPU metering, peer usage collection, invoices, Stripe payment links),
+`dc937e76` (TLS settings and peer URL scheme), `cc2fe4f5` (alert
+acknowledgement and host alerts), `7f1533c5` (bubblewrap sandbox for process
+VMs), `00534307` (VM disk backups), `60167eb5` (marketplace), `121710a8`
+(SonarCloud pass), then the residual Sonar fixes and these documents.
+
+Verification, all after the last code change unless noted:
+
+- **Go** — [ran] repo root `go build ./... && go vet ./...`; `go test -short -race`
+  of `backend/cmd/api-server` (against real Postgres 17 via `FABRIC_PG*`, so the
+  `openTestDB` tests ran), `backend/api/graphql`, `backend/api/security`,
+  `backend/api/websocket`, `backend/pkg/config`: all `ok`. `backend/core`
+  `go build ./... && go vet ./...`, `-short -race ./vm/ ./auth/... ./netutil/...
+  ./audit/...` and the full `-short` census: all `ok` except
+  `TestKVMDriverEnhancedMinimal`, which fails identically on untouched HEAD
+  because it creates `/var/lib/novacron` (`novacron-c7ox`). Every intermediate
+  phase commit was built, vetted and test-compiled in a scratch worktree before
+  the push. `backend/core/orchestration`, `cli` (build, vet, test) and
+  `database` (build) green.
+- **Migrations** — [ran] all 22 up, `down -all`, up again on Postgres 17. The
+  full down leaves `cluster_nodes` behind (000013, pre-existing,
+  `novacron-x4iv`). Seeds 01-02 apply; 03-05 and `clean.sql` were already broken
+  (`novacron-e7aj`).
+- **Stripe** — [ran] `TestStripeAgainstStripeMock` against stripe-mock 0.206.0:
+  PASS, not skipped. No live or test-mode keys were used.
+- **Frontend and SDK** — [ran] `tsc --noEmit` 0 errors, `npm run lint` 0 errors,
+  the CI jest list 24 suites / 97 tests passed, `npm run build` ok;
+  `sdk/typescript` tsc ok and 36 tests passed.
+- **Behaviour against a local api-server** — [ran] scratch database, random
+  32-byte secrets, `API_PORT=18090`:
+  - `WRITE_TIMEOUT=1s`, create from a 4 GiB image: the request took 3.86 s and
+    answered 201 with JSON (it used to be an empty reply).
+  - `NOVACRON_ALERT_DISK_PCT=1`: the host disk alert fired on the third 30 s
+    sample; acknowledge answered 200 with `acknowledged_by`/`acknowledged_at`,
+    a viewer got 403, an unknown id 404.
+  - A running cirros guest was backed up while it kept running; `qemu-img check`
+    found no errors; the restore created a new VM whose qemu started.
+  - `/marketplace`, `/marketplace/sell`, `/admin/marketplace` at 1440 px and
+    390 px: no horizontal overflow, the offer grid reflows to one column. Focus
+    indication is NOT visible on most controls: an app-wide theme defect,
+    `hsl(var(--x))` around tokens that already hold `hsl(...)`
+    (`novacron-ehn8`), not fixed here because the fix recolours every page.
+- **Two-node harness under sudo** — [ran] locally with `FABRIC_REQUIRE_ALL=1
+  FABRIC_DRILL=1`: `pass=25 fail=0 skip=0`, including the source-row checks in
+  assertions 4 and 6, the sandboxed work unit that cannot reach node A (5b), and
+  5c (an order billed 3000 cents, payout gross 3000, fee 360, net 2640).
+  Evidence: `docs/evidence/fabric-harness-2026-12-05.txt`. CI run `47479094910`
+  on `121710a8`: all six jobs green, its fabric job also `pass=25 fail=0 skip=0`
+  with the sandbox active.
+- **SonarCloud** — [ran] analysis of `121710a8`: bugs 113 → 1, vulnerabilities
+  328 → 60, unreviewed hotspots 408 → 37. Part of the drop is scope:
+  `.sonarcloud.properties` now limits analysis to shipped code. The gate is still
+  ERROR on new-code reliability, security and hotspots-reviewed; hotspots that are
+  safe by design can only be closed in the SonarCloud UI with the owner's login.
+  Findings left in place, by rule:
+  - `go:S1313` (25): functional defaults: private SDN and tenant ranges,
+    libvirt's default network, the public resolvers pinged for latency samples,
+    loopback and link-local exclusions.
+  - `shell:S5332` (20), `go:S5332` (6): the harness speaks HTTP to the nodes it
+    starts in network namespaces; consensus transport, the HTTP replicator and
+    internet discovery are intra-cluster HTTP with no TLS option yet.
+  - `go:S2077` (16): every site concatenates constant column lists or fixed
+    WHERE fragments with `$N` placeholders and binds every value.
+  - `go:S4507` (6): the DWCP profilers refuse unless `NOVACRON_PPROF=1`.
+  - `go:S4036` (5): `qemu-img` in the KVM driver and backups stays resolved on
+    `PATH`, which the `cmd/novacron` tests use to inject a fake and operators
+    may need for a non-standard install.
+  - `pythonsecurity:S8707` (5): the `deploy/p2pnet` tools open
+    operator-supplied paths by design.
+  - `gosecurity:S5144` (1): the capacity probe targets a registered peer address.
+  - `githubactions:S8545` (2), `docker:S8545` (1): `go install pkg@<exact
+    version>` is already exact and checksum-verified by the Go module proxy.
+  - `go:S2245` (1): `math/rand` generates test fixtures.
+  - Fixed after that analysis (in the residual commit, not yet re-scanned): four
+    `gosecurity:S5145` log sites, the three `gosecurity:S2083` work-unit paths
+    (the id is now the canonical form of the parsed UUID), the harness download
+    refusing non-HTTPS redirects (`shell:S6506`) and a tautological test
+    assertion (`go:S1764`). `raft.go:1077` already quotes the candidate id.
+
+Open after this pass:
+- Federation and multi-cloud are not built into the product: `backend/core/federation`
+  and `backend/core/multicloud` compile but nothing in the api-server imports them,
+  and their provider calls need a paid cloud account to verify.
+- Backups restore only on the node that holds the file; there is no cross-node restore.
+- The process sandbox is opt-in outside the systemd units and sets no CPU or memory limit.
+- Stripe has been exercised only against stripe-mock and a fake server; the first real
+  payment needs the owner's keys.
+- New beads from this pass: `novacron-ehn8` (theme tokens, invisible focus rings),
+  `novacron-e7aj` (seeds), `novacron-x4iv` (000013 down), `novacron-h0d4` (metrics
+  tables missing), `novacron-dhkq` (AppArmor profile has no exec rule),
+  `novacron-c7ox` (test needs `/var/lib/novacron`), `novacron-5927` (React 19 ref
+  warning).
+
 ## Production-readiness pass — 2026-10-29 (all 8 criteria met; see "Known open items" below)
 
 Commits: `4acbf8f2` (harness + tests), `0bedfdfc` (p2pnet T14), `cf9454d9` (a11y + CardTitle heading), `6b797335`/`7e5d13b6` (assertion 7 deterministic), `a474e6d5` (arm64 CI job), `5da1fdc7` (RDMA usable-device selection), `dc0ab95f` (harness transcript), `095ce03f`/`8a1ae14c`/`3bfa0599`/`4e9273ec` (STATUS records), `689ce3e8` (T14 evidence). **[read]** = verified by reading code/tests; **[ran]** = executed locally this session; **[open]** = not yet satisfied.
@@ -60,45 +159,12 @@ simulator, the chaos engine and the workload generator.
 These are real and open. They are recorded here so that "all 8 criteria met" is not
 read as "the project has no remaining quality debt".
 
-- **A transfer-initiated migration leaves the source `vms` row behind (`novacron-bm0l`, P1).**
-  The transfer runner (`fabric_transfers.go`) calls `MigrateVM` directly and never
-  deletes the source row — `DELETE FROM vms` exists only in the HTTP migrate
-  route, the async job path and the job-start rollback. Consequence, visible in
-  the harness's own CI log: after a full A→B→A round trip, node A's DB holds
-  `fab-a:running` **and** node B's DB holds `fab-b:running` for the same guest,
-  so `GET /api/vms` on node B lists a VM that is not actually running there. It
-  is also why the round-trip assertion's poll can be satisfied by node A's
-  **stale** row from the first residency — a false green that the assertion's
-  own comment describes. Filed, not fixed here.
-- **A guest create does synchronous disk conversion inside the request, under a
-  15s `WriteTimeout` (`novacron-bw42`, P1).** `POST /api/vms` runs
-  `qemu-img convert`/`resize` of the base image inline
-  (`driver_kvm_enhanced.go:1169,1175`) and then a serial `db.Exec` INSERT with
-  no statement timeout, while the server's `WriteTimeout` defaults to 15s
-  (`config.go:42`). When that work exceeds the write deadline, Go closes the
-  socket without writing a response and the client sees
-  `curl: (52) Empty reply from server` — it cannot tell whether the VM was
-  created, because the row, the manager entry and the disk directory may all
-  exist. This is what the harness hit on run `40896030151`; the harness now
-  restores the link and sets `WRITE_TIMEOUT=120s`, which only moves the harness
-  off the cliff. The codebase's own precedent is the async job routes, which
-  exist "because large/slow migrations can't trip the request WRITE_TIMEOUT"
-  (`main.go:1187-1188`) — a create that does disk conversion inline has the
-  same shape and deserves the same treatment or an explicit deadline the disk
-  work does not hold across. Filed, not fixed here.
-
-- **SonarCloud quality gate is RED on `main`.** The `SonarCloud Code Analysis`
-  check fails at HEAD (`6b0777f0`, and also red on `eb2f520a` and `9c9acaa4`):
-  **408 security hotspots**, **Security Rating E on new code** (required ≥ A) and
-  **Reliability Rating E on new code** (required ≥ A); new-code duplication 9.5%.
-  The scanner is configured externally (SonarQube Cloud project
-  `KhryptorGraphics_novacron`) — there is no `sonar-project.properties` and no
-  scanner step in `.github/workflows/`, so the analysis is driven by the external
-  integration, not by this repo. This does not affect criterion 5, which is
-  scoped to `.github/workflows/ci.yml` (that workflow's six jobs are all green),
-  but it is a red check on the default branch and the hotspots have not been
-  triaged. Note also that `main` has **no branch protection**, so this failing
-  check is not currently blocking merges.
+- **SonarCloud quality gate is RED on `main`.** Counts and the residual list as of
+  2026-12-05 are in the finish-pass entry above (bugs 1, vulnerabilities 60,
+  hotspots 37 on `121710a8`). The gate still fails on new-code ratings and on
+  hotspots-reviewed; closing the safe-by-design hotspots needs the owner's
+  SonarCloud login. Note also that `main` has **no branch protection**, so this
+  failing check is not currently blocking merges.
 - **Criterion 2 wording — closed 2026-10-29.** The `X-NovaCron-Trusted-Operator`
   header check the criterion names is now implemented (`requireTrustedOperator`)
   and plumbed through every caller; see the criterion-2 entry above. It remains
@@ -114,8 +180,6 @@ read as "the project has no remaining quality debt".
   the backup → wipe → restore → verify transcript is committed at
   `docs/evidence/backup-restore-2026-10-29.txt`. See the criterion-7 entry
   above.
-- **`README.md` still carries the stale MLE-Star template body.** Flagged as
-  known-stale above; out of scope for this pass, still worth correcting.
 
 ## Fix pass — 2026-10-25 (arch gate, MADDPG repair, p2pnet lab defects)
 
@@ -304,8 +368,9 @@ Individual slices, evidence in their agent artifacts + tests:
   `Pcipassthroughdevices` is accepted, and the QEMU args emit
   `-device vfio-pci,host=<bddf>` per binding. Start/Vm stop release of the
   `/var/lib/novacron/pci-inuse.json` owner ledger (no more calls get stuck on
-  a passthrough loss). `SupportsGPUPassthrough()` flips true via
-  `NOVACRON_GPU_PASSTHROUGH_ENABLE=1` when /dev/kvm exists.
+  a passthrough loss). Correction 2026-12-05: the code reads
+  `NOVACRON_GPU_PASSTHROUGH`, which only switches the capability off (`=0`);
+  there is no `NOVACRON_GPU_PASSTHROUGH_ENABLE`.
 - **Crash restarts**: `backend/core/vm/restart_supervisor.go` is a 5s poll of
   manager.GetStatus() - failed/unknown → restart (stop + recreate from
   original VMConfig, which is the QEMU process records; startup rows survive
@@ -1328,14 +1393,15 @@ nothing below is claimed without the cited command having run.
   arrives solely via Raft). Honest scope: asynchronous replication over one local
   Raft group — NOT linearizable, NOT true geo-distribution. **Not yet wired into
   live federation:** nothing constructs `GeoDistributedState` (zero callers), and
-  the federation root is off the canonical build path (behind
-  `//go:build novacron_multicloud`) and does not build on arm64 (an `onnxruntime`
+  the federation root is off the canonical build path (the api-server does not
+  import it; correction 2026-12-05: no file carries a `novacron_multicloud` build
+  tag) and does not build on arm64 (an `onnxruntime`
   transitive pull via `cross_cluster_components_v3.go`). Mechanism proven;
   live integration deferred (a strategic decision — federation is not on the
   canonical run path).
 - **Multicloud abstraction** — build repaired: `backend/core/multicloud` now
   compiles for the first time (a committed syntax error had kept it from *ever*
-  building). Off the canonical path (behind `//go:build novacron_multicloud`).
+  building). Off the canonical path (not imported by the api-server; no build tag).
   **Consolidation done 2026-07-05** (commit `7931b9f9`): of the 3–4 redundant,
   mostly-hollow cloud designs, kept the only test-covered, self-consistent one
   (`multicloud/{orchestrator,*_integration,disaster_recovery,config}`, phase7

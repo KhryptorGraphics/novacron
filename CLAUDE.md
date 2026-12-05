@@ -10,39 +10,38 @@ NovaCron is a distributed virtual machine management platform with live migratio
 
 ### Backend (Go)
 
-**Two server modes exist — prefer `core-server` for stability:**
+**One server binary:** `backend/cmd/api-server` (package `main`, root module) is the canonical control plane and fabric peer; there is no `core-server`. `make` with no target prints help.
 
 ```bash
-# STABLE: Build and run the minimal core server (orchestration + VM only)
-make core-build     # builds backend/core/orchestration
-make core-serve     # starts minimal core server on :8090
+# Run / build the canonical server (:8090, REST + WebSocket on one listener)
+make serve              # cd backend/cmd/api-server && go run .
+make api-build          # -> bin/novacron-api
+go build ./backend/cmd/api-server   # from the repo root
 
-# FULL: Build and run the full API server (may have experimental code)
-cd backend/cmd/api-server && go run .
+# One test, one package (cwd inside the owning module)
+cd backend/core && go test -v -run "TestVMDriverFactory" ./vm/
 
-# Run a specific package's tests locally (no Docker required)
-cd backend/core && go test -v -run "TestFoo" ./vm/...
-cd backend/core && go test -v ./consensus/...
-cd backend/core && go test -v -run "Test.*" ./cache/...
+# CI-style gates
+cd backend/core && go build ./... && go vet ./... && go test -short -race ./vm/ ./auth/...
+go test -short -race ./backend/cmd/api-server/ ./backend/api/graphql/ ./backend/api/security/ \
+  ./backend/api/websocket/ ./backend/pkg/config/
 
-# Run core tests (orchestration subset)
-make core-test
+# Orchestration module only
+make core-build         # cd backend/core/orchestration && go build ./...
+make core-test          # cd backend/core/orchestration && go test -v ./...
 
-# Run all tests via Docker (CI-consistent)
-make test
-
-# Run specific test categories
-make test-ml           # AI/ML model tests
-make test-cache        # Redis cache tests (requires Redis)
-make test-multicloud   # Multi-cloud integration
-make test-e2e          # End-to-end tests
-make test-chaos        # Chaos engineering tests
-make test-unit-coverage  # Unit tests with coverage report
+# Docker-based targets (leaf targets run golang:1.25 in Docker)
+make test               # test-unit test-integration test-benchmarks test-multicloud test-cache test-sdk test-chaos; needs make test-env-up
+make test-unit          # only -run "Test.*Fixed" under backend/core ./vm/... (not a full suite)
+make test-unit-coverage # coverage over backend/core
+make test-cache         # Redis cache tests
+make test-multicloud
+make test-chaos
 
 # Quality checks
-make lint-backend       # golangci-lint via Docker
-make security-scan      # gosec security scan via Docker
-make ci-quality         # lint + security + vulnerability check
+make lint-backend       # golangci-lint via Docker (default ruleset, no config file)
+make security-scan      # gosec via Docker
+make ci-quality         # lint-backend + security-scan + vulnerability-check
 ```
 
 ### Frontend (Next.js)
@@ -79,56 +78,43 @@ make test-env-down      # Stop test env
 
 ## Go Module Structure
 
-The backend is **not a single Go module** — it has multiple separate modules, each with their own `go.mod`:
+The repo has 21 `go.mod` files. `backend/cmd/*`, `backend/api/*` (except `api/backup`) and `backend/pkg/*` (except `pkg/logger`) belong to the root module `github.com/khryptorgraphics/novacron` (go 1.25.0). `backend/core` (go 1.24.0, toolchain go1.24.6) and `backend/core/orchestration` are separate modules; `backend/core/network/dwcp/v3` is a package of `backend/core`, not its own module. `cli/`, `database/` and `sdk/go` have their own modules. The root `go.mod` reaches `backend/core`, `backend/core/orchestration` and `backend/pkg/logger` through `replace` directives. Run `go test`/`go get` with cwd inside the owning module.
 
-| Module path | Directory |
-|-------------|-----------|
-| `github.com/khryptorgraphics/novacron/backend/core` | `backend/core/` |
-| `github.com/khryptorgraphics/novacron/backend/core/orchestration` | `backend/core/orchestration/` |
-| `github.com/khryptorgraphics/novacron/backend/pkg/logger` | `backend/pkg/logger/` |
-| `github.com/khryptorgraphics/novacron/backend/core/network/dwcp/v3` | `backend/core/network/dwcp/` |
-
-The main `api-server` and `core-server` reference these via `replace` directives in their go.mod files. When adding imports, always `cd` into the specific module directory first.
-
-**Note:** Files ending in `.go.disabled` are experimental/WIP features intentionally excluded from compilation. Do not rename them to `.go` without verifying they compile.
+**Note:** The parked `*.disabled` files were deleted (commit `ba8002c3`); none remain. Files ending in `.go.backup` are excluded from compilation.
 
 ## Architecture
 
 ### Backend Structure (`backend/`)
 ```
 backend/
-├── api/                  # HTTP handlers organized by domain
-│   ├── vm/              # VM CRUD, migration, snapshot, metrics, cluster handlers
-│   ├── auth/            # Authentication routes & JWT middleware
-│   ├── backup/          # Backup/restore handlers
-│   ├── federation/      # Multi-cluster federation API
-│   ├── graphql/         # GraphQL API (gqlgen)
-│   ├── websocket/       # Real-time WebSocket handlers
+├── api/                  # handlers outside the server binary's main package
+│   ├── auth/            # Authentication routes
+│   ├── backup/          # Backup handlers (own module)
+│   ├── graphql/         # Hand-rolled GraphQL dispatch (no gqlgen codegen)
+│   ├── monitoring/      # Monitoring handlers
 │   ├── orchestration/   # Orchestration engine API
-│   └── admin/           # Admin management
+│   ├── security/        # Postgres-backed RBAC
+│   └── websocket/       # Real-time WebSocket handlers
 ├── core/                 # Business logic (primary Go module)
 │   ├── vm/              # VM types, state machine, driver abstraction, scheduler,
 │   │                    #   live migration, predictive prefetching
 │   ├── auth/            # JWT, OAuth2, 2FA, zero-trust, RBAC, tenant management
-│   ├── backup/          # CBT-based incremental backup, deduplication, replication
-│   ├── cache/           # Multi-tier cache (L1 BigCache, L2 Redis)
+│   ├── backup/          # CBT-based incremental backup library (not on the server path)
 │   ├── consensus/       # Raft implementation, distributed locks, split-brain detection
 │   ├── federation/      # Multi-cluster federation, multicloud orchestration
 │   ├── hypervisor/      # KVM/libvirt integration
 │   ├── migration/       # Live migration orchestrator, WAN optimizer, rollback
-│   ├── ml/              # ML predictor, anomaly detection, gradient compression
 │   ├── monitoring/      # Telemetry, Prometheus, OpenTelemetry tracing, dashboards
 │   ├── network/         # SDN, load balancing, DWCP WAN protocol, QoS
 │   ├── scheduler/       # Multi-policy resource scheduling (LARS, NILAS, LAVA, GBDT)
 │   └── orchestration/   # Event-driven orchestration engine (NATS-backed)
-├── pkg/                  # Shared utilities (separate module)
+├── pkg/                  # Shared utilities (root module; pkg/logger is its own module)
 │   ├── config/          # Environment-variable-based config
 │   ├── logger/          # Structured logging (logrus-based)
 │   ├── middleware/       # Auth/RBAC middleware
 │   └── database/        # DB helpers
 └── cmd/
-    ├── api-server/      # Full production API server (may require libvirt, etc.)
-    └── core-server/     # Minimal stable server (safe subset: VM + orchestration)
+    └── api-server/      # Canonical server: VM routes, fabric, billing, marketplace, backups
 ```
 
 ### Frontend Structure (`frontend/src/`)
@@ -155,7 +141,7 @@ frontend/src/
 
 **VM Driver Abstraction:** `backend/core/vm/driver_factory.go` provides a factory that creates drivers based on `VMType` (KVM, Container, Containerd, Process). Drivers implement the `VMDriver` interface. KVM is the primary production driver; Container/Containerd drivers exist for dev environments.
 
-**RBAC Pattern:** API routes use a `require(role, handler)` wrapper with 3 levels: `viewer` (read-only), `operator` (CRUD + VM actions), `admin` (all operations). See `backend/api/vm/routes.go`.
+**RBAC Pattern:** `backend/cmd/api-server/main.go` gates routes with `requireAnyRole(...)` / `requireAnyRoleMiddleware(...)` (gorilla/mux) and checks roles inside handlers with `hasAnyRole(ctx, ...)`; `requireAuth` puts `user_id`/`tenant_id`/`token_claims` in the context. Roles: `viewer | operator | admin | super-admin | readonly | user`. Node-to-node `/internal/*` routes are off the JWT router behind the shared-secret gate. There is no `require(role, handler)` wrapper.
 
 **Config:** All configuration via environment variables, loaded in `backend/pkg/config/config.go`. Key vars: `API_PORT` (8090), `WS_PORT` (8091), `DB_URL`, `AUTH_SECRET`, `STORAGE_PATH`, `HYPERVISOR_ADDRS`.
 
@@ -182,7 +168,6 @@ frontend/src/
 - Integration tests require Docker: `make test-integration-setup` first, then `make test-integration`
 - Cache tests require running Redis: `make test-cache-performance`
 - Frontend tests use Jest + Testing Library; E2E uses Puppeteer
-- ML model accuracy tests: `make test-ml-accuracy`
 
 ## File Organization Rules
 - Source code → `backend/`, `frontend/src/`
