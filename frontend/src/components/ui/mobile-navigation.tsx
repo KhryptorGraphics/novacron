@@ -21,6 +21,7 @@ import {
   Moon,
   Sun,
   Share2,
+  Store,
   Receipt} from 'lucide-react';
 import { Button } from './button';
 import { motion, AnimatePresence } from 'framer-motion';
@@ -70,6 +71,12 @@ const navigationItems = [
     href: '/fabric',
     icon: Share2,
     description: 'Peer fabric: nodes, jobs, transfers'
+  },
+  {
+    name: 'Marketplace',
+    href: '/marketplace',
+    icon: Store,
+    description: 'Rent capacity from fabric operators or sell your own'
   },
   {
     name: 'Billing',

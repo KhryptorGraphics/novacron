@@ -252,7 +252,10 @@ func TestGenerateInvoiceIdempotent(t *testing.T) {
 	start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	end := start.AddDate(0, 1, 0)
 
-	// loadOrderPricing is a no-op (no query). aggregateUsage returns one line.
+	// loadOrderPricing finds no marketplace orders; aggregateUsage returns one line.
+	mock.ExpectQuery("FROM marketplace_orders o").
+		WithArgs("org-a").
+		WillReturnRows(sqlmock.NewRows(orderPricingColumns()))
 	mock.ExpectQuery("SELECT event_type, COALESCE\\(vm_id").
 		WithArgs("org-a", start, end).
 		WillReturnRows(sqlmock.NewRows([]string{"event_type", "resource", "sum"}).
@@ -295,6 +298,9 @@ func TestGenerateInvoiceNoUsageSkips(t *testing.T) {
 
 	start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	end := start.AddDate(0, 1, 0)
+	mock.ExpectQuery("FROM marketplace_orders o").
+		WithArgs("org-a").
+		WillReturnRows(sqlmock.NewRows(orderPricingColumns()))
 	mock.ExpectQuery("SELECT event_type, COALESCE\\(vm_id").
 		WithArgs("org-a", start, end).
 		WillReturnRows(sqlmock.NewRows([]string{"event_type", "resource", "sum"}))
@@ -306,6 +312,59 @@ func TestGenerateInvoiceNoUsageSkips(t *testing.T) {
 	if id != "" || created {
 		t.Fatalf("id/created = %q/%v, want empty/false", id, created)
 	}
+}
+
+// TestGenerateInvoicePricesMarketplaceOrders: usage of a VM that is a
+// marketplace order is priced at the order's snapshot rates on a marketplace
+// line carrying the fee, while other usage stays on the platform rate card.
+func TestGenerateInvoicePricesMarketplaceOrders(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+
+	start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 1, 0)
+	const vmID = "aaaaaaaa-0000-0000-0000-000000000001"
+	mock.ExpectQuery("FROM marketplace_orders o").
+		WithArgs("org-a").
+		WillReturnRows(sqlmock.NewRows(orderPricingColumns()).
+			AddRow(vmID, "order-1", "offer-1", "GPU box", "op-org", 1.0, 0.0, 0.0, 0.12))
+	mock.ExpectQuery("SELECT event_type, COALESCE\\(vm_id").
+		WithArgs("org-a", start, end).
+		WillReturnRows(sqlmock.NewRows([]string{"event_type", "resource", "sum"}).
+			AddRow("vcpu_seconds", vmID, 36000.0). // 10 vCPU hours at $1 = 1000 cents
+			AddRow("vcpu_seconds", "", 3600.0))    // 1 vCPU hour at the platform $0.5 = 50 cents
+	mock.ExpectBegin()
+	mock.ExpectQuery("INSERT INTO invoices \\(id, number, organization_id").
+		WithArgs(sqlmock.AnyArg(), invoiceNumberArg{period: "202610"}, "org-a", start, end, int64(1050), sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("ignored"))
+	// Two lines in either order: the platform vcpu line and the marketplace
+	// line (1000 cents, 120 fee, order/offer/operator ids).
+	mock.MatchExpectationsInOrder(false)
+	mock.ExpectExec("INSERT INTO invoice_lines").
+		WithArgs(sqlmock.AnyArg(), "vcpu", "Compute", 1.0, "vCPU hour", 0.5, int64(50), "", "", "", int64(0)).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec("INSERT INTO invoice_lines").
+		WithArgs(sqlmock.AnyArg(), "marketplace", "Marketplace: GPU box: Compute", 10.0, "vCPU hour", 1.0, int64(1000),
+			"order-1", "offer-1", "op-org", int64(120)).
+		WillReturnResult(sqlmock.NewResult(2, 1))
+	mock.ExpectCommit()
+
+	_, created, err := generateInvoice(context.Background(), db, "org-a", start, end, usageRates{PerVCPUHour: 0.5})
+	if err != nil || !created {
+		t.Fatalf("generate: created=%v err=%v", created, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("expectations: %v", err)
+	}
+}
+
+// orderPricingColumns is the column list loadOrderPricing scans.
+func orderPricingColumns() []string {
+	return []string{"vm_id", "id", "offer_id", "title", "operator_organization_id",
+		"usd_per_vcpu_hour", "usd_per_gb_egress", "usd_per_migration", "take_rate"}
 }
 
 // invoiceColumns is the SELECT column list fetchInvoice/queryInvoices scan.

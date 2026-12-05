@@ -333,12 +333,32 @@ func aggregateUsage(ctx context.Context, db *sql.DB, orgID string, start, end ti
 	return out, rows.Err()
 }
 
-// loadOrderPricing is the marketplace hook: it returns, per VM id, the order
-// pricing that overrides the platform rate card. Phase 3 ships the empty
-// implementation (no marketplace yet); Phase 4 replaces the body with the
-// orders-to-offers join.
+// loadOrderPricing returns, per VM id (text), the marketplace order pricing
+// that overrides the platform rate card for orgID's guests: the order's price
+// snapshot mapped onto usageRates (job rate 0: orders are KVM guests only) and
+// its take rate. Orders that never got a VM are skipped.
 func loadOrderPricing(ctx context.Context, db *sql.DB, orgID string) (map[string]orderPricing, error) {
-	return map[string]orderPricing{}, nil
+	rows, err := db.QueryContext(ctx, `
+		SELECT o.vm_id::text, o.id::text, o.offer_id::text, f.title, f.operator_organization_id::text,
+		       o.usd_per_vcpu_hour, o.usd_per_gb_egress, o.usd_per_migration, o.take_rate
+		FROM marketplace_orders o
+		JOIN marketplace_offers f ON f.id = o.offer_id
+		WHERE o.buyer_organization_id = $1 AND o.vm_id IS NOT NULL`, orgID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]orderPricing{}
+	for rows.Next() {
+		var vmID string
+		var p orderPricing
+		if err := rows.Scan(&vmID, &p.OrderID, &p.OfferID, &p.OfferTitle, &p.OperatorOrg,
+			&p.Rates.PerVCPUHour, &p.Rates.PerGBEgress, &p.Rates.PerMigration, &p.TakeRate); err != nil {
+			return nil, err
+		}
+		out[vmID] = p
+	}
+	return out, rows.Err()
 }
 
 // registerBillingInvoiceRoutes mounts the invoice API. root is the off-JWT

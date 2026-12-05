@@ -909,7 +909,23 @@ func registerFabricNodeRPCs(root *mux.Router, db *sql.DB, vmManager *core_vm.VMM
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"stopped": true, "vm_id": req.VMID})
 	}).Methods(http.MethodPost)
-	root.HandleFunc("/internal/fabric/vm-delete", vmOp("deleted", vmManager.DeleteVM)).Methods(http.MethodPost)
+	// Delete also retires this node's vms row: a peer-side delete (job rollback,
+	// marketplace cancel) must not leave a row for a guest that no longer exists.
+	// The node_id predicate protects another node's row if two nodes ever share
+	// a database.
+	deleteVM := func(ctx context.Context, vmID string) error {
+		if err := vmManager.DeleteVM(ctx, vmID); err != nil {
+			return err
+		}
+		if db == nil {
+			return nil
+		}
+		if _, err := db.ExecContext(ctx, `DELETE FROM vms WHERE id = $1 AND node_id = $2`, vmID, selfNodeID()); err != nil {
+			return fmt.Errorf("vm deleted but row cleanup failed: %w", err)
+		}
+		return nil
+	}
+	root.HandleFunc("/internal/fabric/vm-delete", vmOp("deleted", deleteVM)).Methods(http.MethodPost)
 
 	root.HandleFunc("/internal/fabric/vm-logs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !internalSecretOK(r) {

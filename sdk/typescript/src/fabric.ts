@@ -257,8 +257,10 @@ export class FabricAPIError extends DWCPError {
   }
 }
 
-// Fabric client: node inventory, compute jobs, and transfers.
-export class FabricClient {
+// Shared HTTP transport of the api-server clients (FabricClient,
+// MarketplaceClient): bearer auth with lazy login, JSON bodies, the request
+// timeout, and the {"error":"..."} failure shape raised as FabricAPIError.
+export abstract class APIClientBase {
   private baseUrl: string;
   private token?: string;
   private email?: string;
@@ -306,105 +308,7 @@ export class FabricClient {
     return this.token;
   }
 
-  // Nodes in the fabric with their live capacity and link profile.
-  async listNodes(): Promise<FabricNode[]> {
-    const data = await this.request<{ nodes: FabricNode[] }>(
-      'GET',
-      '/api/cluster/nodes'
-    );
-
-    return data.nodes;
-  }
-
-  // Place and start a job; the response carries the placement decision.
-  //
-  // The fabric job runs the given command as a native process in the
-  // api-server's account (no sandbox), so the request carries the
-  // trusted-operator opt-in marker the route requires.
-  async submitJob(req: FabricJobRequest): Promise<FabricJobSubmission> {
-    return this.request<FabricJobSubmission>(
-      'POST',
-      '/api/compute/jobs',
-      req,
-      { extraHeaders: { [TRUSTED_OPERATOR_HEADER]: '1' } }
-    );
-  }
-
-  // One job; status is derived live from its VM, logs are its output tails.
-  async getJob(id: string): Promise<FabricJob> {
-    return this.request<FabricJob>(
-      'GET',
-      `/api/compute/jobs/${encodeURIComponent(id)}`
-    );
-  }
-
-  // Recent jobs, newest first.
-  async listJobs(): Promise<FabricJob[]> {
-    const data = await this.request<{ jobs: FabricJob[] }>(
-      'GET',
-      '/api/compute/jobs'
-    );
-
-    return data.jobs;
-  }
-
-  // Stop the job's VM on the node that owns it.
-  async cancelJob(id: string): Promise<FabricJobCancelResult> {
-    return this.request<FabricJobCancelResult>(
-      'POST',
-      `/api/compute/jobs/${encodeURIComponent(id)}/cancel`
-    );
-  }
-
-  // Transfers in flight.
-  async listTransfers(): Promise<Transfer[]> {
-    const data = await this.request<{ transfers: Transfer[] }>(
-      'GET',
-      '/api/transfers'
-    );
-
-    return data.transfers;
-  }
-
-  // One transfer's progress and the inputs its streaming decision used.
-  async getTransfer(id: string): Promise<Transfer> {
-    return this.request<Transfer>(
-      'GET',
-      `/api/transfers/${encodeURIComponent(id)}`
-    );
-  }
-
-  // Measured usage for the caller's org (or an admin-specified org) plus the
-  // operator rate card. Metering is real: egress bytes come from completed
-  // transfers, job seconds from finished jobs.
-  async usageSummary(orgId?: string): Promise<FabricUsageSummary> {
-    const query = orgId ? `?org_id=${encodeURIComponent(orgId)}` : '';
-    return this.request<FabricUsageSummary>(
-      'GET',
-      `/api/billing/usage/summary${query}`
-    );
-  }
-
-  // Invoices generated from measured usage, newest first. Admins see every
-  // org's invoices (or one org with orgId); everyone else sees only their own.
-  async listInvoices(orgId?: string): Promise<Invoice[]> {
-    const query = orgId ? `?org_id=${encodeURIComponent(orgId)}` : '';
-    const data = await this.request<{ invoices: Invoice[] }>(
-      'GET',
-      `/api/billing/invoices${query}`
-    );
-    return data.invoices;
-  }
-
-  // One invoice with its priced line items.
-  async getInvoice(id: string): Promise<Invoice> {
-    return this.request<Invoice>(
-      'GET',
-      `/api/billing/invoices/${encodeURIComponent(id)}`
-    );
-  }
-
-  private async request<T>(
+  protected async request<T>(
     method: string,
     path: string,
     body?: unknown,
@@ -513,7 +417,108 @@ export class FabricClient {
     }
 
     throw new AuthenticationError(
-      'Not authenticated: pass token or email/password to FabricClient, or call login()'
+      `Not authenticated: pass token or email/password to ${this.constructor.name}, or call login()`
+    );
+  }
+}
+
+// Fabric client: node inventory, compute jobs, and transfers.
+export class FabricClient extends APIClientBase {
+  // Nodes in the fabric with their live capacity and link profile.
+  async listNodes(): Promise<FabricNode[]> {
+    const data = await this.request<{ nodes: FabricNode[] }>(
+      'GET',
+      '/api/cluster/nodes'
+    );
+
+    return data.nodes;
+  }
+
+  // Place and start a job; the response carries the placement decision.
+  //
+  // The fabric job runs the given command as a native process in the
+  // api-server's account (no sandbox), so the request carries the
+  // trusted-operator opt-in marker the route requires.
+  async submitJob(req: FabricJobRequest): Promise<FabricJobSubmission> {
+    return this.request<FabricJobSubmission>(
+      'POST',
+      '/api/compute/jobs',
+      req,
+      { extraHeaders: { [TRUSTED_OPERATOR_HEADER]: '1' } }
+    );
+  }
+
+  // One job; status is derived live from its VM, logs are its output tails.
+  async getJob(id: string): Promise<FabricJob> {
+    return this.request<FabricJob>(
+      'GET',
+      `/api/compute/jobs/${encodeURIComponent(id)}`
+    );
+  }
+
+  // Recent jobs, newest first.
+  async listJobs(): Promise<FabricJob[]> {
+    const data = await this.request<{ jobs: FabricJob[] }>(
+      'GET',
+      '/api/compute/jobs'
+    );
+
+    return data.jobs;
+  }
+
+  // Stop the job's VM on the node that owns it.
+  async cancelJob(id: string): Promise<FabricJobCancelResult> {
+    return this.request<FabricJobCancelResult>(
+      'POST',
+      `/api/compute/jobs/${encodeURIComponent(id)}/cancel`
+    );
+  }
+
+  // Transfers in flight.
+  async listTransfers(): Promise<Transfer[]> {
+    const data = await this.request<{ transfers: Transfer[] }>(
+      'GET',
+      '/api/transfers'
+    );
+
+    return data.transfers;
+  }
+
+  // One transfer's progress and the inputs its streaming decision used.
+  async getTransfer(id: string): Promise<Transfer> {
+    return this.request<Transfer>(
+      'GET',
+      `/api/transfers/${encodeURIComponent(id)}`
+    );
+  }
+
+  // Measured usage for the caller's org (or an admin-specified org) plus the
+  // operator rate card. Metering is real: egress bytes come from completed
+  // transfers, job seconds from finished jobs.
+  async usageSummary(orgId?: string): Promise<FabricUsageSummary> {
+    const query = orgId ? `?org_id=${encodeURIComponent(orgId)}` : '';
+    return this.request<FabricUsageSummary>(
+      'GET',
+      `/api/billing/usage/summary${query}`
+    );
+  }
+
+  // Invoices generated from measured usage, newest first. Admins see every
+  // org's invoices (or one org with orgId); everyone else sees only their own.
+  async listInvoices(orgId?: string): Promise<Invoice[]> {
+    const query = orgId ? `?org_id=${encodeURIComponent(orgId)}` : '';
+    const data = await this.request<{ invoices: Invoice[] }>(
+      'GET',
+      `/api/billing/invoices${query}`
+    );
+    return data.invoices;
+  }
+
+  // One invoice with its priced line items.
+  async getInvoice(id: string): Promise<Invoice> {
+    return this.request<Invoice>(
+      'GET',
+      `/api/billing/invoices/${encodeURIComponent(id)}`
     );
   }
 }

@@ -30,9 +30,20 @@ const (
 // package variable so tests can point the commands at a test server.
 var newFabricService = fabricServiceFromConfig
 
-// fabricServiceFromConfig resolves the current cluster from the CLI config and
-// the token stored for it, then builds the fabric API client.
+// fabricServiceFromConfig builds the fabric service on the current cluster's
+// API client.
 func fabricServiceFromConfig() (*service.FabricService, error) {
+	client, err := clusterAPIClient()
+	if err != nil {
+		return nil, err
+	}
+
+	return service.NewFabricService(client), nil
+}
+
+// clusterAPIClient resolves the current cluster from the CLI config and the
+// token stored for it, then builds an authenticated API client.
+func clusterAPIClient() (*api.Client, error) {
 	cfg, err := config.NewManager("")
 	if err != nil {
 		return nil, err
@@ -54,7 +65,7 @@ func fabricServiceFromConfig() (*service.FabricService, error) {
 	}
 	client.SetToken(token)
 
-	return service.NewFabricService(client), nil
+	return client, nil
 }
 
 // storedClusterToken loads the token saved for the cluster. It is set on the

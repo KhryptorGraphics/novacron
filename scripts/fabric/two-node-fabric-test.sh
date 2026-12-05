@@ -349,6 +349,9 @@ start_node() { # start_node <a|b>
     NOVACRON_RATE_PER_VCPU_HOUR=0.027
     NOVACRON_RATE_PER_JOB_SECOND=0.001
     NOVACRON_RATE_PER_MIGRATION=0.50
+    # Assertion 5c bills a marketplace guest that runs for ~25s, so the vCPU
+    # meter must sample well inside that window (10s is the meter's floor).
+    NOVACRON_VCPU_METER_INTERVAL=10s
   )
   [ "$SANDBOX_MODE" = "bwrap" ] && env_common+=("NOVACRON_PROCESS_SANDBOX=bwrap")
 
@@ -940,6 +943,105 @@ pidfile_alive_root() {
   sudo kill -0 "$pid" 2>/dev/null || return 1
   sudo cat "/proc/$pid/cmdline" 2>/dev/null | tr '\0' ' ' | grep -q -- "$2"
 }
+
+# --- assertion 5c: marketplace order is metered, invoiced and paid out ------
+# One organization plays both sides here (operator and buyer), which the
+# marketplace allows so a single-org fabric stays usable. The chain under test:
+# offer on fab-a -> order creates a KVM guest there -> the vCPU meter books it
+# -> the invoice prices it at the offer's rate as a marketplace line -> marking
+# it paid lets payout generation accrue the operator's net of the 12% fee.
+head2 "assertion 5c: marketplace order is metered, invoiced and paid out"
+if [ "$HAVE_QEMU" = "0" ]; then
+  skip "marketplace order to payout" "qemu not installed"
+elif [ -z "${IMG:-}" ] || [ ! -f "${IMG:-}" ]; then
+  skip "marketplace order to payout" "no cirros image (see the queue assertion above)"
+else
+  MP_MSG=""
+  api a POST /api/marketplace/operators '{"display_name":"Fabric harness operator"}' >/dev/null
+  mp_me="$(api a GET /api/marketplace/operators/me)"
+  MP_ORG="$(json_get 'd.get("organization_id","")' "$mp_me")"
+  [ -n "$MP_ORG" ] || MP_MSG="operator registration failed: $mp_me"
+  if [ -z "$MP_MSG" ]; then
+    mp_node="$(api a PUT /api/marketplace/nodes/fab-a "{\"operator_organization_id\":\"$MP_ORG\"}")"
+    mp_offer="$(api a POST /api/marketplace/offers \
+      '{"node_id":"fab-a","title":"Fabric harness offer","usd_per_vcpu_hour":3600,"max_vcpus":2,"max_memory_mb":1024,"max_disk_gb":4}')"
+    MP_OFFER="$(json_get 'd.get("id","")' "$mp_offer")"
+    [ -n "$MP_OFFER" ] || MP_MSG="offer create failed (node assignment: $mp_node): $mp_offer"
+  fi
+  if [ -z "$MP_MSG" ]; then
+    mp_act="$(api a POST "/api/marketplace/offers/$MP_OFFER/status" '{"status":"active"}')"
+    [ "$(json_get 'd.get("status","")' "$mp_act")" = "active" ] || MP_MSG="offer activation failed: $mp_act"
+  fi
+  if [ -z "$MP_MSG" ]; then
+    mp_order_json="$(python3 -c 'import json,sys
+print(json.dumps({"offer_id": sys.argv[1], "name": "mp-"+sys.argv[2], "vcpus": 1,
+  "memory_mb": 256, "disk_size_gb": 1, "image": sys.argv[3]}))' "$MP_OFFER" "$RUN_ID" "$IMG")"
+    mp_order="$(api a POST /api/marketplace/orders "$mp_order_json" 180)"
+    MP_ORDER="$(json_get 'd.get("id","")' "$mp_order")"
+    [ -n "$MP_ORDER" ] || MP_MSG="order create failed: $mp_order"
+  fi
+  MP_VM=""; mp_qmp=""; mp_status=""; mp_detail=""
+  if [ -z "$MP_MSG" ]; then
+    deadline=$(( $(date +%s) + 120 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      mp_detail="$(api a GET "/api/marketplace/orders/$MP_ORDER")"
+      MP_VM="$(json_get 'd.get("vm_id") or ""' "$mp_detail")"
+      mp_status="$(json_get 'd.get("status","")' "$mp_detail")"
+      [ -n "$MP_VM" ] && mp_qmp="$(vm_qemu_status a "$MP_VM")"
+      [ "$mp_status" = "active" ] && [ "$mp_qmp" = "running" ] && break
+      sleep 3
+    done
+    if [ "$mp_status" != "active" ] || [ "$mp_qmp" != "running" ]; then
+      MP_MSG="order never ran: status='${mp_status:-?}' qemu='${mp_qmp:-<unprobeable>}': $mp_detail"
+    fi
+  fi
+  if [ -z "$MP_MSG" ]; then
+    ok "marketplace order $MP_ORDER runs guest $MP_VM on fab-a (qemu running)"
+    # Two or more 10s meter ticks land while the guest runs.
+    sleep 25
+    mp_cancel="$(api a POST "/api/marketplace/orders/$MP_ORDER/cancel")"
+    [ "$(json_get 'd.get("status","")' "$mp_cancel")" = "cancelled" ] || MP_MSG="order cancel failed: $mp_cancel"
+  fi
+  if [ -z "$MP_MSG" ]; then
+    mp_day="$(date -u +%Y-%m-%dT00:00:00Z)"
+    mp_next="$(date -u -d tomorrow +%Y-%m-%dT00:00:00Z)"
+    mp_gen="$(api a POST /api/billing/invoices/generate \
+      "{\"org_id\":\"$MP_ORG\",\"period_start\":\"$mp_day\",\"period_end\":\"$mp_next\"}" 120)"
+    MP_INV="$(json_get '(d.get("invoices") or [{}])[0].get("invoice_id","")' "$mp_gen")"
+    [ -n "$MP_INV" ] || MP_MSG="invoice generation produced no invoice: $mp_gen"
+  fi
+  if [ -z "$MP_MSG" ]; then
+    mp_inv="$(api a GET "/api/billing/invoices/$MP_INV")"
+    MP_LINE_CENTS="$(json_get 'sum(l.get("amount_cents",0) for l in (d.get("lines") or []) if l.get("kind")=="marketplace")' "$mp_inv")"
+    if awk -v c="${MP_LINE_CENTS:-0}" 'BEGIN{exit !(c>0)}'; then
+      ok "invoice $MP_INV carries a marketplace line of ${MP_LINE_CENTS} cents at the offer's rate"
+    else
+      MP_MSG="invoice has no positive marketplace line: $mp_inv"
+    fi
+  fi
+  if [ -z "$MP_MSG" ]; then
+    mp_paid="$(api a POST "/api/billing/invoices/$MP_INV/mark-paid" "{\"reference\":\"harness-$RUN_ID\"}")"
+    [ "$(json_get 'd.get("status","")' "$mp_paid")" = "paid" ] || MP_MSG="mark-paid failed: $mp_paid"
+  fi
+  if [ -z "$MP_MSG" ]; then
+    mp_payouts="$(api a POST /api/marketplace/payouts/generate)"
+    mp_check="$(python3 -c 'import json,sys
+d=json.loads(sys.stdin.read())
+ps=d if isinstance(d,list) else (d.get("payouts") or [])
+ps=[p for p in ps if p.get("operator_organization_id")==sys.argv[1]]
+if len(ps)!=1:
+    print("expected one payout for the operator, got %d" % len(ps)); sys.exit(0)
+p=ps[0]; g,f,n=p.get("gross_cents",0),p.get("fee_cents",0),p.get("net_cents",0)
+if g<=0 or n!=g-f or f!=int(g*0.12+0.5):
+    print("payout arithmetic wrong: gross=%s fee=%s net=%s" % (g,f,n)); sys.exit(0)
+print("ok gross=%d fee=%d net=%d" % (g,f,n))' "$MP_ORG" <<<"$mp_payouts" 2>&1)"
+    case "$mp_check" in
+      ok*) ok "payout accrued for the operator: ${mp_check#ok }" ;;
+      *) MP_MSG="$mp_check: $mp_payouts" ;;
+    esac
+  fi
+  [ -z "$MP_MSG" ] || bad "marketplace: $MP_MSG"
+fi
 
 # --- assertion 6: bounce-back migration B -> A ------------------------------
 

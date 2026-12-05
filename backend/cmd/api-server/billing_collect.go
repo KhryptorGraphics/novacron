@@ -120,15 +120,26 @@ func registerBillingInternalRoutes(root *mux.Router, db *sql.DB) {
 }
 
 // resolveImportedOrg maps an imported event onto an organization this node can
-// actually write: the event's own organization when this node's directory knows
-// it, else the default org. A peer may bill an org this node has never seen, and
+// actually write. A marketplace guest's usage belongs to the order's buyer (the
+// peer that runs it stamps its own default org), so an event whose VM is an
+// order on this node is attributed to that buyer first. Otherwise: the event's
+// own organization when this node's directory knows it, else the default org.
+// A peer may bill an org this node has never seen, and
 // usage_events.organization_id is a foreign key, so an unknown id must not fail
 // the import.
 func resolveImportedOrg(ctx context.Context, db *sql.DB, ev collectedUsageEvent) string {
-	if ev.OrganizationID == "" {
+	if db == nil {
 		return defaultOrganizationID
 	}
-	if db == nil {
+	if ev.VMID != "" {
+		var buyer string
+		if err := db.QueryRowContext(ctx,
+			`SELECT buyer_organization_id::text FROM marketplace_orders WHERE vm_id = NULLIF($1,'')::uuid ORDER BY created_at DESC LIMIT 1`,
+			ev.VMID).Scan(&buyer); err == nil && buyer != "" {
+			return buyer
+		}
+	}
+	if ev.OrganizationID == "" {
 		return defaultOrganizationID
 	}
 	var exists bool

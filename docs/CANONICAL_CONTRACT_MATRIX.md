@@ -99,6 +99,27 @@ are on `/api` (the authenticated router).
 | `POST /api/billing/invoices/{id}/mark-paid` | live | Admin/super-admin. Body `{reference}` (required); 409 unless open. |
 | `POST /api/billing/invoices/{id}/void` | live | Admin/super-admin. 409 unless open. |
 | `POST /webhooks/stripe` | live | Public (no JWT). Signature-verified (`Stripe-Signature`); a completed checkout session marks the open invoice paid. |
+| `GET /api/marketplace/operators` | live | Admin/super-admin. `{"operators":[...]}` newest first. |
+| `POST /api/marketplace/operators` | live | Operator role. Registers the caller's organization (`display_name` 3..80 required, `description`, `contact_email`, `stripe_account_id` acct_...); 409 if already registered. |
+| `GET/PUT /api/marketplace/operators/me` | live | Operator role. Read or update the caller's operator profile; 404 when not registered. |
+| `PUT /api/marketplace/operators/{org_id}/status` | live | Admin/super-admin. Body `{"status":"active"|"suspended"}`; suspension hides the operator's offers and blocks new orders. |
+| `GET /api/marketplace/nodes` | live | Authenticated. Admin: every fabric node with its operator or null; others: nodes assigned to their organization. `{"nodes":[...]}`. |
+| `PUT /api/marketplace/nodes/{node_id}` | live | Admin/super-admin. Body `{"operator_organization_id"}` assigns (400 unknown operator); empty releases; 409 while a non-retired offer uses the node or a retired one has order history. |
+| `GET /api/marketplace/offers` | live | Authenticated. Active offers of active operators (`?mine=1`: the caller's own in any status); filters `q, arch, min_vcpus, min_memory_mb, max_price, tag`; `sort=price|rating|capacity`. |
+| `GET /api/marketplace/offers/{id}` | live | Authenticated. Offer plus newest 50 `reviews`; unlisted offers only to their operator and admins (else 404). |
+| `POST /api/marketplace/offers` | live | Operator role, registered and active operator; `node_id` must be assigned to the caller's organization (403). Created as draft. |
+| `PUT /api/marketplace/offers/{id}` | live | Operator role, owning organization (else 404). Existing orders keep their price snapshot. |
+| `POST /api/marketplace/offers/{id}/status` | live | Owning organization: draft->active, active<->paused, any->retired (else 409); admins may only pause another operator's offer (403). |
+| `POST /api/marketplace/orders` | live | Operator role. Creates a KVM guest on the offer's node with a price and take-rate snapshot: 404 unlisted offer, 400 over maxima, 503 node unreachable, 409 no capacity, 502 create failed (order marked failed). |
+| `GET /api/marketplace/orders` | live | Authenticated. `?role=buyer` (default) own purchases, `?role=operator` orders on own offers; admin without role (or `role=all`) sees all. Active orders are refreshed against their guest (`vm_state`). |
+| `GET /api/marketplace/orders/{id}` | live | Buyer organization, the offer's operator, or admin (else 404); refreshed `vm_state`. |
+| `POST /api/marketplace/orders/{id}/stop`, `/start`, `/cancel` | live | Operator role, buyer organization or admin; 409 unless active. Local VM manager or peer RPC; cancel deletes the guest and its vms row, then marks the order cancelled. |
+| `POST /api/marketplace/orders/{id}/review` | live | Buyer organization. `rating` 1..5, `comment` <= 2000; order must have started and be completed/cancelled (409); one review per order (409). |
+| `POST /api/marketplace/payouts/generate` | live | Admin/super-admin. One accrued payout per operator from marketplace lines of paid invoices not yet paid out; stamps those lines. `{"payouts":[...new]}`. |
+| `GET /api/marketplace/payouts` | live | Operator role: own payouts; admin: all. |
+| `POST /api/marketplace/payouts/{id}/pay` | live | Admin/super-admin. 409 unless accrued. Stripe transfer when configured and the operator has a Stripe account, else body `{"reference"}` required (400) and provider `manual`. |
+| `GET /api/marketplace/earnings` | live | Operator role. Net `pending_cents`, `accrued_cents`, `paid_cents`, `by_offer[]`, `monthly[]` (last 12 months). |
+| `GET /api/marketplace/admin/stats` | live | Admin/super-admin. `gmv_cents`, `fee_cents`, `operators`, `active_offers`, order counts by status. |
 
 ## WebSocket Surface
 

@@ -291,6 +291,9 @@ func buildCanonicalServer(cfg *config.Config, db *sql.DB, authManager *auth.Simp
 	// is persisted by migration 000010.
 	registerBillingUsageRoutes(apiRouter, db)
 
+	// Capacity marketplace (operators, offers, orders, payouts) under /api/marketplace.
+	registerMarketplaceRoutes(apiRouter, db, vmManager, vmBasePath(cfg))
+
 	// Cross-node usage collection: the internal read endpoint (off-JWT, shared
 	// secret) and the admin trigger that pulls peers' events before invoicing.
 	registerBillingInternalRoutes(router, db)

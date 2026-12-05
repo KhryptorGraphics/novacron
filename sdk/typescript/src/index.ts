@@ -88,5 +88,30 @@ export {
   TransferDecisionInputs,
 } from './fabric';
 
+export {
+  // Marketplace client
+  MarketplaceClient,
+  MarketplaceClientConfig,
+
+  // Offers
+  MarketplaceOffer,
+  MarketplaceOfferNode,
+  MarketplaceOfferLink,
+  MarketplaceOfferStatus,
+  MarketplaceOfferFilter,
+  MarketplaceReview,
+
+  // Orders
+  MarketplaceOrder,
+  MarketplaceOrderRequest,
+  MarketplaceOrderStatus,
+  MarketplaceOrderRole,
+
+  // Earnings
+  MarketplaceEarnings,
+  MarketplaceOfferEarnings,
+  MarketplaceMonthlyEarnings,
+} from './marketplace';
+
 // Version
 export const VERSION = '3.0.0';

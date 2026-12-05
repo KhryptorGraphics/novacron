@@ -5,11 +5,16 @@
 
 import * as sdk from '../src/index';
 import { FabricAPIError, FabricClient } from '../src/fabric';
+import { MarketplaceClient } from '../src/marketplace';
 
 describe('package exports', () => {
   it('exposes the fabric client, error, and default timeout', () => {
     expect(sdk.FabricClient).toBe(FabricClient);
     expect(sdk.FabricAPIError).toBe(FabricAPIError);
     expect(sdk.DEFAULT_FABRIC_TIMEOUT).toBe(60000);
+  });
+
+  it('exposes the marketplace client', () => {
+    expect(sdk.MarketplaceClient).toBe(MarketplaceClient);
   });
 });

@@ -11,6 +11,7 @@ import {
   Server,
   Settings,
   Shield,
+  Store,
   Users,
 } from 'lucide-react';
 
@@ -147,6 +148,7 @@ export default function UnifiedDashboard() {
     { href: '/users', label: 'Users', description: 'Admin user management on the canonical `/api/admin/users*` surface', icon: Users },
     { href: '/network', label: 'Network', description: 'Minimal network inventory and VM interface operations', icon: Network },
     { href: '/fabric', label: 'Fabric', description: 'Peer fabric: nodes, compute jobs, and admitted transfers', icon: Network },
+    { href: '/marketplace', label: 'Marketplace', description: 'Rent capacity from fabric operators or sell your own', icon: Store },
     { href: '/analytics', label: 'Analytics', description: 'Current-state operational analytics without fabricated trends', icon: Database },
     { href: '/settings', label: 'Settings', description: 'Account and security preferences only', icon: Settings },
   ];
