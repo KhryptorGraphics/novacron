@@ -21,6 +21,11 @@ RUN go mod download
 # Build the canonical API server
 RUN CGO_ENABLED=0 GOOS=linux go build -a -o api-server-simple ./backend/cmd/api-server
 
+# The server creates its VM, volume and backup directories under
+# /var/lib/novacron at startup; scratch has no mkdir, so the directory is made
+# here and copied below with the runtime uid as owner.
+RUN mkdir -p /out/var/lib/novacron
+
 # Production stage
 FROM scratch
 
@@ -30,6 +35,10 @@ COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 
 # Copy the binary
 COPY --from=builder /app/api-server-simple /api-server
+
+# Writable state directory for the unprivileged user (mount a volume here to
+# keep VM disks and backups)
+COPY --from=builder --chown=65532:65532 /out/var/lib/novacron /var/lib/novacron
 
 # Set environment variables
 ENV TZ=UTC

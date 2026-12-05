@@ -104,6 +104,44 @@ Verification, all after the last code change unless noted:
     (the id is now the canonical form of the parsed UUID), the harness download
     refusing non-HTTPS redirects (`shell:S6506`) and a tautological test
     assertion (`go:S1764`). `raft.go:1077` already quotes the candidate id.
+- **Container images and the other workflows** — [ran] "CI green" above means
+  `ci.yml` only, whose single image build is `docker/api.Dockerfile`. The Sonar
+  pass also edited eight other workflows and seven Dockerfiles, checked
+  separately (base images from `public.ecr.aws/docker/library`):
+  - `actionlint` 1.7.7 with shellcheck over all nine workflows: no finding that
+    the pre-pass files did not already have. Pinning actions to SHAs hides
+    actionlint's "runner too old" warning for the v3 artifact actions; they
+    are still retired (`novacron-df5q`).
+  - Every push to `main` also runs Integration Tests (green) and three
+    workflows that fail identically before and after this pass: E2E Tests
+    (the smoke spec cannot find the Dashboard heading; the rewritten install
+    steps succeed), Visual Regression and DWCP Phase 1 (both die at "Set up
+    job" on the retired artifact actions). Filed as `novacron-df5q`.
+  - `deploy-production.yml`, `dwcp-v3-cd.yml`, `e2e-nightly.yml` and
+    `update-code-memory.yml` run only on dispatch or schedule and were NOT
+    executed: linted only.
+  - `database/Dockerfile.migrate`: built; as uid 10001 it applied all 22
+    migrations to a fresh Postgres 17.
+  - `docker/test-runner.Dockerfile`: built; with the compose file's mounts and
+    a fresh module volume it ran `go test` as uid 1000 and wrote its log.
+  - `docker/frontend.Dockerfile` (`npm ci --ignore-scripts`): built; serves
+    `/auth/login` as uid 1001 and its healthcheck reports healthy.
+  - `ai-engine/Dockerfile`: built from the hashed lock on Python 3.13 (numpy
+    2.5.5, tensorflow 2.22.0) and serves as uid 1000. `/health` answers 503
+    until models are trained, which is the app's own rule, so the container
+    healthcheck stays unhealthy on a fresh start.
+  - `docker/api-simple.Dockerfile`: the Sonar pass's `USER 65532` broke it
+    (`mkdir /var: permission denied` at startup, scratch has no writable
+    path). Fixed with a `/var/lib/novacron` owned by that uid; it now starts
+    and `/health` reports database and storage ok.
+  - `docker/api-improved.Dockerfile`: could not build before this pass (Go
+    1.23 base against a 1.25 `go.mod`, `go mod download` before the replaced
+    module trees were copied) and its healthcheck called a `health` subcommand
+    the server does not have. Now builds and starts like `api-simple`. No
+    compose file or workflow references either scratch image.
+  - `backend/core/network/dwcp/v3/Dockerfile.test`: built and runs as uid
+    1000; it never installed the RDMA headers, so three packages did not
+    compile in it. With `rdma-core-dev` all twelve test packages pass.
 
 Open after this pass:
 - Federation and multi-cloud are not built into the product: `backend/core/federation`
@@ -117,7 +155,7 @@ Open after this pass:
   `novacron-e7aj` (seeds), `novacron-x4iv` (000013 down), `novacron-h0d4` (metrics
   tables missing), `novacron-dhkq` (AppArmor profile has no exec rule),
   `novacron-c7ox` (test needs `/var/lib/novacron`), `novacron-5927` (React 19 ref
-  warning).
+  warning), `novacron-df5q` (three push workflows fail on every push).
 
 ## Production-readiness pass — 2026-10-29 (all 8 criteria met; see "Known open items" below)
 

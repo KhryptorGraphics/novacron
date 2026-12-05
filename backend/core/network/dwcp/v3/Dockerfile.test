@@ -3,13 +3,17 @@
 
 FROM golang:1.25-alpine
 
-# Install build essentials for CGO
+# Install build essentials for CGO. rdma-core-dev provides infiniband/verbs.h,
+# which the dwcp RDMA transport (and every package importing it) compiles
+# against; linux-headers supplies the kernel headers verbs.h includes.
 RUN apk add --no-cache \
     gcc \
     g++ \
     musl-dev \
     make \
-    git
+    git \
+    linux-headers \
+    rdma-core-dev
 
 # Tests run as uid 1000 (the usual owner of the bind-mounted test-results
 # directory), which owns the module tree, the module cache it downloads and
