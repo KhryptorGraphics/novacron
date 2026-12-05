@@ -172,6 +172,7 @@ func main() {
 	fabricCtx, fabricCancel := context.WithCancel(context.Background())
 	defer fabricCancel()
 	go clusterHeartbeatLoop(fabricCtx, db, vmManager, newPeerLiveness(services.eventBus))
+	go startVCPUMeter(fabricCtx, db, vmManager)
 
 	server := buildCanonicalServer(cfg, db, authManager, services, vmManager)
 
@@ -284,6 +285,13 @@ func buildCanonicalServer(cfg *config.Config, db *sql.DB, authManager *auth.Simp
 	// seconds, vCPU-seconds per org; metering data comes from the fabric and
 	// is persisted by migration 000010.
 	registerBillingUsageRoutes(apiRouter, db)
+
+	// Cross-node usage collection: the internal read endpoint (off-JWT, shared
+	// secret) and the admin trigger that pulls peers' events before invoicing.
+	registerBillingInternalRoutes(router, db)
+	registerBillingCollectRoutes(apiRouter, db, vmManager)
+	registerBillingInvoiceRoutes(router, apiRouter, db, vmManager, cfg.Email.FrontendURL)
+	registerStripeWebhook(router, db)
 
 	// Node-to-node migration RPC: intentionally OFF the JWT router (the peer is a
 	// node, not a user). Gated by an optional shared secret; see the handler.

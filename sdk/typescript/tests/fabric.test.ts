@@ -504,6 +504,71 @@ describe('FabricClient usage', () => {
   });
 });
 
+describe('FabricClient invoices', () => {
+  const invoice = {
+    id: 'inv-1',
+    number: 'INV-202610-ABCDEF01',
+    organization_id: '00000000-0000-0000-0000-000000000001',
+    period_start: '2026-09-01T00:00:00Z',
+    period_end: '2026-10-01T00:00:00Z',
+    currency: 'usd',
+    total_cents: 1234,
+    status: 'open',
+    issued_at: '2026-10-01T00:00:00Z',
+  };
+
+  it('lists invoices newest first', async () => {
+    const server = await startMockServer(() => ({ body: { invoices: [invoice] } }));
+    const client = new FabricClient({ baseUrl: server.url, token: 'jwt-1' });
+
+    const fetched = await client.listInvoices();
+
+    expect(server.requests[0]).toMatchObject({
+      method: 'GET',
+      path: '/api/billing/invoices',
+    });
+    expect(fetched[0].number).toBe('INV-202610-ABCDEF01');
+    expect(fetched[0].total_cents).toBe(1234);
+  });
+
+  it('scopes the invoice list to a specific org when asked', async () => {
+    const server = await startMockServer(() => ({ body: { invoices: [] } }));
+    const client = new FabricClient({ baseUrl: server.url, token: 'jwt-1' });
+
+    await client.listInvoices('org-9');
+
+    expect(server.requests[0].path).toBe('/api/billing/invoices?org_id=org-9');
+  });
+
+  it('gets one invoice with its priced line items', async () => {
+    const server = await startMockServer(() => ({
+      body: {
+        ...invoice,
+        lines: [
+          {
+            kind: 'vcpu',
+            description: 'Compute',
+            quantity: 20.83,
+            unit: 'vCPU hour',
+            unit_price_usd: 0.027,
+            amount_cents: 56,
+          },
+        ],
+      },
+    }));
+    const client = new FabricClient({ baseUrl: server.url, token: 'jwt-1' });
+
+    const fetched = await client.getInvoice('inv-1');
+
+    expect(server.requests[0]).toMatchObject({
+      method: 'GET',
+      path: '/api/billing/invoices/inv-1',
+    });
+    expect(fetched.lines?.[0].kind).toBe('vcpu');
+    expect(fetched.lines?.[0].amount_cents).toBe(56);
+  });
+});
+
 describe('FabricClient errors', () => {
   it('throws FabricAPIError carrying the 400 status and message', async () => {
     const server = await startMockServer(() => ({

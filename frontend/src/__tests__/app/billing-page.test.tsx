@@ -1,4 +1,5 @@
 import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { axe, toHaveNoViolations } from 'jest-axe';
 
 import BillingPage from '@/app/billing/page';
@@ -8,6 +9,35 @@ expect.extend(toHaveNoViolations);
 jest.mock('@/components/auth/AuthGuard', () => ({
   __esModule: true,
   default: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+}));
+
+// The page reads ?paid=1 to show the payment-confirmed banner.
+const mockSearchParams = { get: (key: string) => (key === 'paid' ? '1' : null) };
+jest.mock('next/navigation', () => ({
+  useSearchParams: () => mockSearchParams,
+}));
+
+// The billing page asks the auth service for the caller's role (to gate the
+// admin-only "Generate last month" control) and the bearer token. Mock it so
+// the test controls both and does not depend on getCurrentUser's JWT-decode
+// side effects (a non-JWT token would otherwise be dropped mid-test).
+jest.mock('@/lib/auth', () => ({
+  authService: {
+    getToken: jest.fn(() => 'test-token'),
+    getCurrentUser: jest.fn(() => ({ role: 'operator', roles: [] })),
+  },
+}));
+
+// Radix Dialog renders through a portal and only mounts its content while
+// open; inline it (honoring `open`) so assertions and axe see the dialog
+// content in the document and nothing when it is closed.
+jest.mock('@/components/ui/dialog', () => ({
+  Dialog: ({ open, children }: { open?: boolean; children: React.ReactNode }) =>
+    open ? <>{children}</> : null,
+  DialogContent: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  DialogHeader: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  DialogTitle: ({ children }: { children: React.ReactNode }) => <h2>{children}</h2>,
+  DialogDescription: ({ children }: { children: React.ReactNode }) => <p>{children}</p>,
 }));
 
 const summaryFixture = {
@@ -58,6 +88,42 @@ function jsonResponse(payload: unknown, status = 200): Response {
     json: async () => payload,
     text: async () => JSON.stringify(payload),
   } as Response;
+}
+
+// An open invoice and a paid one, mirroring the billing API's wire shape.
+const invoiceFixture = {
+  id: 'inv-1',
+  number: 'INV-202610-ABCDEF01',
+  organization_id: '00000000-0000-0000-0000-000000000001',
+  period_start: '2026-09-01T00:00:00Z',
+  period_end: '2026-10-01T00:00:00Z',
+  currency: 'usd',
+  total_cents: 1234,
+  status: 'open',
+  issued_at: '2026-10-01T00:00:00Z',
+};
+
+const paidInvoiceFixture = {
+  ...invoiceFixture,
+  id: 'inv-2',
+  number: 'INV-202609-ZZZZZZZZ',
+  period_start: '2026-08-01T00:00:00Z',
+  period_end: '2026-09-01T00:00:00Z',
+  total_cents: 5000,
+  status: 'paid',
+};
+
+// Routes fetch by URL so the summary and invoice calls answer independently.
+function routingFetch(summary: unknown, invoices: unknown) {
+  return jest.fn(async (url: string) => {
+    if (url.includes('/billing/usage/summary')) {
+      return jsonResponse(summary);
+    }
+    if (url.includes('/billing/invoices')) {
+      return jsonResponse({ invoices });
+    }
+    return jsonResponse({});
+  }) as unknown as typeof fetch;
 }
 
 describe('BillingPage', () => {
@@ -155,5 +221,70 @@ describe('BillingPage', () => {
     });
 
     expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('renders invoices with number, period, total and status', async () => {
+    global.fetch = routingFetch(summaryFixture, [invoiceFixture, paidInvoiceFixture]);
+
+    render(<BillingPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('INV-202610-ABCDEF01')).toBeInTheDocument();
+    });
+
+    expect(screen.getByText('$12.34')).toBeInTheDocument();
+    expect(screen.getByText('2026-09-01 → 2026-10-01')).toBeInTheDocument();
+    expect(screen.getByText('open')).toBeInTheDocument();
+    expect(screen.getByText('paid')).toBeInTheDocument();
+  });
+
+  it('shows the payment-confirmed banner when ?paid=1 is present', async () => {
+    global.fetch = routingFetch(summaryFixture, [invoiceFixture]);
+
+    render(<BillingPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Payment confirmed')).toBeInTheDocument();
+    });
+  });
+
+  it('Pay follows the returned checkout URL', async () => {
+    Object.defineProperty(window, 'location', {
+      writable: true,
+      value: { href: '' },
+    });
+    global.fetch = jest.fn(async (url: string) => {
+      if (url.includes('/billing/usage/summary')) return jsonResponse(summaryFixture);
+      if (url.includes('/pay')) return jsonResponse({ payment_url: 'https://checkout.stripe.com/pay/cs_test_9' });
+      if (url.includes('/billing/invoices')) return jsonResponse({ invoices: [invoiceFixture] });
+      return jsonResponse({});
+    }) as unknown as typeof fetch;
+
+    render(<BillingPage />);
+    await screen.findByText('INV-202610-ABCDEF01');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Pay' }));
+
+    await waitFor(() => {
+      expect(window.location.href).toBe('https://checkout.stripe.com/pay/cs_test_9');
+    });
+  });
+
+  it('shows the gateway message when Pay answers 503', async () => {
+    global.fetch = jest.fn(async (url: string) => {
+      if (url.includes('/billing/usage/summary')) return jsonResponse(summaryFixture);
+      if (url.includes('/pay')) return jsonResponse({ error: 'payment gateway not configured' }, 503);
+      if (url.includes('/billing/invoices')) return jsonResponse({ invoices: [invoiceFixture] });
+      return jsonResponse({});
+    }) as unknown as typeof fetch;
+
+    render(<BillingPage />);
+    await screen.findByText('INV-202610-ABCDEF01');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Pay' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('payment gateway not configured')).toBeInTheDocument();
+    });
   });
 });

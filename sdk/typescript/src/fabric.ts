@@ -197,6 +197,38 @@ export interface FabricUsageSummary {
   note?: string;
 }
 
+// One priced line on an invoice.
+export interface InvoiceLine {
+  kind: 'egress' | 'vcpu' | 'job' | 'migration' | 'marketplace';
+  description: string;
+  quantity: number;
+  unit: string;
+  unit_price_usd: number;
+  amount_cents: number;
+  fee_cents?: number;
+  order_id?: string;
+  offer_id?: string;
+  operator_organization_id?: string;
+}
+
+// A numbered, priced document for one organization and one billing period.
+export interface Invoice {
+  id: string;
+  number: string;
+  organization_id: string;
+  period_start: string;
+  period_end: string;
+  currency: string;
+  total_cents: number;
+  status: 'open' | 'paid' | 'void';
+  payment_provider?: string;
+  payment_reference?: string;
+  payment_url?: string;
+  issued_at: string;
+  paid_at?: string;
+  lines?: InvoiceLine[];
+}
+
 // Fabric client configuration
 export interface FabricClientConfig {
   /** api-server origin, e.g. "http://127.0.0.1:18090". */
@@ -350,6 +382,25 @@ export class FabricClient {
     return this.request<FabricUsageSummary>(
       'GET',
       `/api/billing/usage/summary${query}`
+    );
+  }
+
+  // Invoices generated from measured usage, newest first. Admins see every
+  // org's invoices (or one org with orgId); everyone else sees only their own.
+  async listInvoices(orgId?: string): Promise<Invoice[]> {
+    const query = orgId ? `?org_id=${encodeURIComponent(orgId)}` : '';
+    const data = await this.request<{ invoices: Invoice[] }>(
+      'GET',
+      `/api/billing/invoices${query}`
+    );
+    return data.invoices;
+  }
+
+  // One invoice with its priced line items.
+  async getInvoice(id: string): Promise<Invoice> {
+    return this.request<Invoice>(
+      'GET',
+      `/api/billing/invoices/${encodeURIComponent(id)}`
     );
   }
 

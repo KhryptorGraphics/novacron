@@ -3,6 +3,7 @@
 export const dynamic = 'force-dynamic';
 
 import { useCallback, useEffect, useState } from 'react';
+import { useSearchParams } from 'next/navigation';
 import { Activity, ArrowLeftRight, DollarSign, Gauge, HardDrive, Loader2, Receipt, RefreshCw } from 'lucide-react';
 
 import AuthGuard from '@/components/auth/AuthGuard';
@@ -10,11 +11,29 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { buildApiUrl } from '@/lib/api/origin';
 import { authService } from '@/lib/auth';
+import { billingApi, type Invoice, type InvoiceLine } from '@/lib/api/billing';
 
 const USAGE_SUMMARY_PATH = '/api/billing/usage/summary';
+
+// An admin (or super-admin) may generate invoices and mark them paid; the
+// server enforces the same gate, this check only hides the controls.
+function isAdminRole(): boolean {
+  const user = authService.getCurrentUser();
+  const roles = [user?.role, ...(user?.roles ?? [])].filter((r): r is string => typeof r === 'string');
+  return roles.some((r) => r === 'admin' || r === 'super-admin');
+}
+
+// formatCents renders an integer-cents money value as USD.
+function formatCents(cents: number | null | undefined): string {
+  if (typeof cents !== 'number' || !Number.isFinite(cents)) {
+    return '—';
+  }
+  return (cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+}
 
 // Mirrors usageTotals in backend/cmd/api-server/billing_usage.go.
 type BillingUsageTotals = {
@@ -185,6 +204,30 @@ export default function BillingPage() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
+  const searchParams = useSearchParams();
+  const isAdmin = isAdminRole();
+  const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [invoicesLoading, setInvoicesLoading] = useState(true);
+  const [invoicesError, setInvoicesError] = useState<string | null>(null);
+  const [payError, setPayError] = useState<string | null>(null);
+  const [generating, setGenerating] = useState(false);
+  const [detail, setDetail] = useState<Invoice | null>(null);
+  const paidNotice = searchParams.get('paid') === '1';
+
+  const loadInvoices = useCallback(async () => {
+    try {
+      setInvoices(await billingApi.listInvoices());
+      setInvoicesError(null);
+    } catch (loadError) {
+      setInvoices([]);
+      setInvoicesError(
+        `Failed to load invoices: ${loadError instanceof Error ? loadError.message : 'unknown error'}`,
+      );
+    } finally {
+      setInvoicesLoading(false);
+    }
+  }, []);
+
   const loadSummary = useCallback(async () => {
     try {
       setSummary(await fetchUsageSummary());
@@ -214,12 +257,47 @@ export default function BillingPage() {
     };
   }, [loadSummary]);
 
+  useEffect(() => {
+    void loadInvoices();
+  }, [loadInvoices]);
+
   const refreshSummary = async () => {
     setRefreshing(true);
     try {
       await loadSummary();
     } finally {
       setRefreshing(false);
+    }
+  };
+
+  const handlePay = async (invoice: Invoice) => {
+    setPayError(null);
+    try {
+      const { payment_url } = await billingApi.payInvoice(invoice.id);
+      window.location.href = payment_url;
+    } catch (payErr) {
+      setPayError(payErr instanceof Error ? payErr.message : 'payment failed');
+    }
+  };
+
+  const handleGenerate = async () => {
+    setGenerating(true);
+    setPayError(null);
+    try {
+      await billingApi.generateInvoices({});
+      await loadInvoices();
+    } catch (genErr) {
+      setPayError(genErr instanceof Error ? genErr.message : 'generation failed');
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const openDetail = async (invoice: Invoice) => {
+    try {
+      setDetail(await billingApi.getInvoice(invoice.id));
+    } catch {
+      setDetail(invoice);
     }
   };
 
@@ -378,6 +456,139 @@ export default function BillingPage() {
             </div>
           </>
         ) : null}
+
+        {paidNotice ? (
+          <Alert>
+            <Receipt className="h-4 w-4" />
+            <AlertTitle>Payment confirmed</AlertTitle>
+            <AlertDescription>
+              Stripe reported this invoice paid. The list below has been refreshed.
+            </AlertDescription>
+          </Alert>
+        ) : null}
+
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between space-y-0">
+            <div>
+              <CardTitle className="flex items-center gap-2">
+                <Receipt className="h-4 w-4 text-muted-foreground" />
+                Invoices
+              </CardTitle>
+              <CardDescription>Numbered, priced documents for measured usage.</CardDescription>
+            </div>
+            {isAdmin ? (
+              <Button variant="outline" onClick={handleGenerate} disabled={generating}>
+                {generating ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Receipt className="mr-2 h-4 w-4" />}
+                Generate last month
+              </Button>
+            ) : null}
+          </CardHeader>
+          <CardContent>
+            {payError ? (
+              <Alert variant="destructive" className="mb-4">
+                <AlertTitle>Payment</AlertTitle>
+                <AlertDescription>{payError}</AlertDescription>
+              </Alert>
+            ) : null}
+            {invoicesError ? (
+              <Alert variant="destructive" className="mb-4">
+                <AlertTitle>Invoices load failed</AlertTitle>
+                <AlertDescription>{invoicesError}</AlertDescription>
+              </Alert>
+            ) : null}
+            {invoicesLoading ? (
+              <div className="flex items-center py-4 text-sm text-muted-foreground">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                Loading invoices…
+              </div>
+            ) : invoices.length === 0 ? (
+              <p className="py-4 text-sm text-muted-foreground">No invoices yet.</p>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Number</TableHead>
+                    <TableHead>Period</TableHead>
+                    <TableHead className="text-right">Total</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead className="text-right">Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {invoices.map((invoice) => (
+                    <TableRow key={invoice.id}>
+                      <TableCell className="font-mono text-sm">{invoice.number}</TableCell>
+                      <TableCell className="text-sm">
+                        {invoice.period_start.slice(0, 10)} → {invoice.period_end.slice(0, 10)}
+                      </TableCell>
+                      <TableCell className="text-right font-mono text-sm">
+                        {formatCents(invoice.total_cents)}
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant={invoice.status === 'paid' ? 'success' : invoice.status === 'void' ? 'secondary' : 'outline'}>
+                          {invoice.status}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <div className="flex justify-end gap-2">
+                          <Button variant="outline" size="sm" onClick={() => openDetail(invoice)}>
+                            View
+                          </Button>
+                          {invoice.status === 'open' ? (
+                            <Button size="sm" onClick={() => handlePay(invoice)}>
+                              Pay
+                            </Button>
+                          ) : null}
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </CardContent>
+        </Card>
+
+        <Dialog open={detail !== null} onOpenChange={(open) => !open && setDetail(null)}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>{detail?.number}</DialogTitle>
+              <DialogDescription>
+                {detail ? `${formatCents(detail.total_cents)} · ${detail.status}` : ''}
+              </DialogDescription>
+            </DialogHeader>
+            {detail?.lines && detail.lines.length > 0 ? (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Description</TableHead>
+                    <TableHead className="text-right">Quantity</TableHead>
+                    <TableHead className="text-right">Unit price</TableHead>
+                    <TableHead className="text-right">Amount</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {detail.lines.map((line: InvoiceLine, i: number) => (
+                    <TableRow key={`${line.kind}-${i}`}>
+                      <TableCell className="text-sm">{line.description}</TableCell>
+                      <TableCell className="text-right font-mono text-sm">
+                        {line.quantity.toLocaleString('en-US', { maximumFractionDigits: 6 })} {line.unit}
+                      </TableCell>
+                      <TableCell className="text-right font-mono text-sm">
+                        {formatCents(Math.round(line.unit_price_usd * 100))}
+                      </TableCell>
+                      <TableCell className="text-right font-mono text-sm">
+                        {formatCents(line.amount_cents)}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            ) : (
+              <p className="text-sm text-muted-foreground">No line items.</p>
+            )}
+          </DialogContent>
+        </Dialog>
       </div>
     </AuthGuard>
   );

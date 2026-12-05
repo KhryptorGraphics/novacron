@@ -464,6 +464,50 @@ func TestFabricTransfersOutput(t *testing.T) {
 	}
 }
 
+func TestFabricInvoicesOutput(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		want    string
+	}{
+		{
+			name:    "no invoices",
+			payload: `{"invoices":[]}`,
+			want:    "No invoices found\n",
+		},
+		{
+			name: "open and paid invoices",
+			payload: `{"invoices":[{"id":"inv-1","number":"INV-202610-ABCDEF01",
+				"organization_id":"org-1","period_start":"2026-09-01T00:00:00Z","period_end":"2026-10-01T00:00:00Z",
+				"currency":"usd","total_cents":1234,"status":"open","issued_at":"2026-10-01T00:00:00Z"},
+				{"id":"inv-2","number":"INV-202609-ZZZZZZZZ","period_start":"2026-08-01T00:00:00Z",
+				"period_end":"2026-09-01T00:00:00Z","total_cents":5000,"status":"paid"}]}`,
+			want: "NUMBER               PERIOD                    TOTAL   STATUS\n" +
+				"INV-202610-ABCDEF01  2026-09-01 -> 2026-10-01  $12.34  open\n" +
+				"INV-202609-ZZZZZZZZ  2026-08-01 -> 2026-09-01  $50.00  paid\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, recorded := startFabricServer(t, http.StatusOK, tt.payload)
+
+			out, err := runFabricCommand(t, server, "invoices")
+			if err != nil {
+				t.Fatalf("fabric invoices: %v", err)
+			}
+
+			if recorded.Method != http.MethodGet || recorded.Path != "/api/billing/invoices" {
+				t.Errorf("request = %s %s, want GET /api/billing/invoices", recorded.Method, recorded.Path)
+			}
+
+			if out != tt.want {
+				t.Errorf("output =\n%s\nwant\n%s", out, tt.want)
+			}
+		})
+	}
+}
+
 func TestFabricTransferDetailOutput(t *testing.T) {
 	const payload = `{"transfer_id":"tr-9","status":"running","bytes_total":2147483648,
 		"bytes_moved":1073741824,"measured_bps":12582912,"compression":"zstd-multifd",

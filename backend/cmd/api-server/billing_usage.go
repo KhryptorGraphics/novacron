@@ -157,10 +157,33 @@ func computeUsageTotals(egressBytes, migrations, jobSeconds, vcpuSeconds float64
 	return t
 }
 
+// callerOrganization resolves the caller's organization and user id from the
+// request context: users.organization_id of ctx.Value("user_id"), falling back
+// to the default org for users whose row carries no organization. It is the
+// single source of the "caller's organization" rule shared by the usage,
+// invoice and marketplace scopes.
+func callerOrganization(ctx context.Context, db *sql.DB) (orgID, userID string, err error) {
+	userID, _ = ctx.Value("user_id").(string)
+	if userID == "" {
+		return "", "", errUnauthorizedBilling
+	}
+	if db == nil {
+		return defaultOrganizationID, userID, nil
+	}
+	var org sql.NullString
+	if err := db.QueryRowContext(ctx,
+		`SELECT organization_id FROM users WHERE id = $1`, userID).Scan(&org); err != nil {
+		return "", userID, err
+	}
+	if org.Valid && org.String != "" {
+		return org.String, userID, nil
+	}
+	return defaultOrganizationID, userID, nil
+}
+
 // billingOrgForRequest resolves which org a caller may see: non-admins are
 // forced to their own organization; admins may pass ?org_id= to inspect any.
 func billingOrgForRequest(ctx context.Context, db *sql.DB, r *http.Request) (orgID string, allOrgs bool, err error) {
-	userID, _ := r.Context().Value("user_id").(string)
 	role, _ := r.Context().Value("role").(string)
 	isAdmin := role == "admin" || role == "super-admin"
 
@@ -170,18 +193,11 @@ func billingOrgForRequest(ctx context.Context, db *sql.DB, r *http.Request) (org
 		}
 		return "", true, nil // no filter: all orgs
 	}
-	if userID == "" {
-		return "", false, errUnauthorizedBilling
-	}
-	var org sql.NullString
-	if err := db.QueryRowContext(ctx,
-		`SELECT organization_id FROM users WHERE id = $1`, userID).Scan(&org); err != nil {
+	orgID, _, err = callerOrganization(r.Context(), db)
+	if err != nil {
 		return "", false, err
 	}
-	if org.Valid && org.String != "" {
-		return org.String, false, nil
-	}
-	return defaultOrganizationID, false, nil
+	return orgID, false, nil
 }
 
 var errUnauthorizedBilling = &billingError{code: http.StatusUnauthorized, msg: "authentication required"}

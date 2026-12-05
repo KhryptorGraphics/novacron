@@ -142,3 +142,19 @@ type FabricUsageSummary struct {
 	RateCard FabricUsageRates   `json:"rate_card"`
 	Note     string             `json:"note,omitempty"`
 }
+
+// FabricInvoice is one numbered, priced document for an organization and a
+// billing period, with optional payment provenance.
+type FabricInvoice struct {
+	ID             string `json:"id"`
+	Number         string `json:"number"`
+	OrganizationID string `json:"organization_id"`
+	PeriodStart    string `json:"period_start"`
+	PeriodEnd      string `json:"period_end"`
+	Currency       string `json:"currency"`
+	TotalCents     int64  `json:"total_cents"`
+	Status         string `json:"status"`
+	PaymentURL     string `json:"payment_url,omitempty"`
+	IssuedAt       string `json:"issued_at"`
+	PaidAt         string `json:"paid_at,omitempty"`
+}

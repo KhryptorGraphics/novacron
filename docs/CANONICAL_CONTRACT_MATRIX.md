@@ -74,6 +74,27 @@ Treat older README sections, feature reports, and alternate entrypoints as histo
 | `POST /graphql` | live | Public release GraphQL surface is storage-backed volume operations only: `volumes`, `createVolume`, and `changeVolumeTier`. VM/cluster resolvers, subscriptions and `schema.graphql` were removed. |
 | `/api/orchestration/*` | live | Admin/super-admin only (autoscaling, policies, placement, healing). Healing: only VM targets are healed: restart goes through the VM restart supervisor (honors user stops, restart policy `no`, and exhausted retries); migrate queues a fabric transfer to a reachable peer. Service/node/cluster targets, scaling and failover return an explicit unsupported error. |
 
+## Billing & Invoicing Surface
+
+Metering is real and node-local: each node books its own guests into its own
+`usage_events` table (migration `000010`), and an invoice on the control-plane
+node first pulls the other nodes' events over the internal RPC below. Routes
+are on `/api` (the authenticated router).
+
+| Route | Status | Notes |
+| --- | --- | --- |
+| `GET /api/billing/usage` | live | Authenticated. Raw measured events for the caller's org (admins: all orgs, or `?org_id=`). |
+| `GET /api/billing/usage/summary` | live | Authenticated. Aggregates + estimated cost for the caller's org over a window; the rate card is operator-configured via `NOVACRON_RATE_*` (0 = unpriced, not free). |
+| `POST /api/billing/usage/collect` | live | Admin/super-admin. Pulls every peer's locally-produced usage events into this node (idempotent via `origin_node_id`/`origin_event_id`); returns per-peer `{imported, error}`. |
+| `GET /internal/billing/usage` | live | Node-to-node (shared internal secret, off-JWT). Paged read of this node's local events (`?after=&limit=`, capped 5000). |
+| `POST /api/billing/invoices/generate` | live | Admin/super-admin. Body `{org_id?, period_start?, period_end?}`; empty period = previous UTC month, empty org = every org with usage. Collects peers first. Idempotent per (org, period). |
+| `GET /api/billing/invoices` | live | Authenticated. The caller's org's invoices (admins: all, or `?org_id=`), newest first, `?status=` filter. |
+| `GET /api/billing/invoices/{id}` | live | Authenticated, org-scoped; another org's invoice answers 404. Includes priced `lines`. |
+| `POST /api/billing/invoices/{id}/pay` | live | Authenticated, org-scoped. Stripe checkout session; 503 when no gateway is configured, 409 unless the invoice is open. |
+| `POST /api/billing/invoices/{id}/mark-paid` | live | Admin/super-admin. Body `{reference}` (required); 409 unless open. |
+| `POST /api/billing/invoices/{id}/void` | live | Admin/super-admin. 409 unless open. |
+| `POST /webhooks/stripe` | live | Public (no JWT). Signature-verified (`Stripe-Signature`); a completed checkout session marks the open invoice paid. |
+
 ## WebSocket Surface
 
 WebSocket routes are served on `API_PORT`. Authentication: an `Authorization: Bearer <token>` header, or, for browsers (which cannot set handshake headers), the subprotocol pair `Sec-WebSocket-Protocol: bearer, <token>`; the server echoes `bearer`. Tokens in query strings are not accepted. Same fail-closed rules as HTTP (expired/revoked/pending-2FA tokens → 401 before upgrade). The `Origin` header must be absent, same-origin, or listed in `CORS_ALLOWED_ORIGINS`.

@@ -94,6 +94,7 @@ between nodes as transfers with measured throughput.`,
 		newFabricTransfersCommand(),
 		newFabricTransferCommand(),
 		newFabricUsageCommand(),
+		newFabricInvoicesCommand(),
 	)
 
 	return cmd
@@ -345,6 +346,83 @@ func newFabricTransferCommand() *cobra.Command {
 			return printFabricTransfer(cmd.OutOrStdout(), transfer)
 		},
 	}
+}
+
+// newFabricInvoicesCommand lists the invoices the fabric generated from
+// measured usage. Admins see every organization's invoices (or one org with
+// --org); everyone else sees only their own.
+func newFabricInvoicesCommand() *cobra.Command {
+	var orgID, status string
+	cmd := &cobra.Command{
+		Use:   "invoices",
+		Short: "List invoices generated from measured usage",
+		Long: `List the numbered, priced documents the fabric generated from measured consumption.
+
+Each invoice covers one organization and one billing period. The status is
+open (awaiting payment), paid, or void.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := newFabricService()
+			if err != nil {
+				return err
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), fabricReadTimeout)
+			defer cancel()
+
+			invoices, err := svc.ListInvoices(ctx, orgID, status)
+			if err != nil {
+				return err
+			}
+
+			return printFabricPayload(cmd, invoices, func(w io.Writer) error {
+				return printFabricInvoices(w, invoices)
+			})
+		},
+	}
+	cmd.Flags().StringVar(&orgID, "org", "", "organization id (admin only; default: your own org)")
+	cmd.Flags().StringVar(&status, "status", "", "filter by status (open, paid, void)")
+	return cmd
+}
+
+// printFabricInvoices writes the invoice list as an aligned table.
+func printFabricInvoices(w io.Writer, invoices []api.FabricInvoice) error {
+	if len(invoices) == 0 {
+		_, err := fmt.Fprintln(w, "No invoices found")
+		return err
+	}
+
+	tw := newFabricTable(w)
+	fmt.Fprintln(tw, "NUMBER\tPERIOD\tTOTAL\tSTATUS")
+	for _, invoice := range invoices {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
+			orDash(invoice.Number),
+			orDash(invoiceDate(invoice.PeriodStart)+" -> "+invoiceDate(invoice.PeriodEnd)),
+			formatCents(invoice.TotalCents),
+			orDash(invoice.Status),
+		)
+	}
+
+	return tw.Flush()
+}
+
+// invoiceDate truncates an RFC3339 timestamp to its YYYY-MM-DD date for the
+// period column.
+func invoiceDate(value string) string {
+	if len(value) >= 10 {
+		return value[:10]
+	}
+	return value
+}
+
+// formatCents renders an integer-cents money value as USD.
+func formatCents(cents int64) string {
+	neg := ""
+	if cents < 0 {
+		neg = "-"
+		cents = -cents
+	}
+	return fmt.Sprintf("%s$%d.%02d", neg, cents/100, cents%100)
 }
 
 // newFabricUsageCommand creates the fabric usage summary command. It reads
