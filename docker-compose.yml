@@ -213,6 +213,10 @@ services:
       # related /internal/* endpoints for cross-node migration coordination.
       # Generate a real value with: openssl rand -hex 32
       NOVACRON_MIGRATION_SECRET: ${NOVACRON_MIGRATION_SECRET}
+      # Fabric jobs run unsandboxed here: this hardened container (cap_drop
+      # ALL, no-new-privileges, default seccomp) cannot create the user/mount
+      # namespaces bubblewrap needs. The systemd units run them under bwrap.
+      NOVACRON_PROCESS_SANDBOX: none
     ports:
       - "8090:8090"  # REST API + WebSocket (single listener)
     cap_drop:

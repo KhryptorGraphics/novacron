@@ -106,6 +106,10 @@ type VMConfig struct {
 	Migration             *VMMigrationPolicy           `yaml:"migration,omitempty" json:"migration,omitempty"`
 	Replication           *VMReplicationPolicy         `yaml:"replication,omitempty" json:"replication,omitempty"`
 	WorkDir               string                       `yaml:"work_dir" json:"work_dir"`
+	// Host paths a sandboxed process VM (NOVACRON_PROCESS_SANDBOX=bwrap) sees
+	// read-only / read-write at the same location. Absolute and clean.
+	SandboxROPaths        []string                     `yaml:"sandbox_ro_paths" json:"sandbox_ro_paths,omitempty"`
+	SandboxRWPaths        []string                     `yaml:"sandbox_rw_paths" json:"sandbox_rw_paths,omitempty"`
 	Tags                  map[string]string            `yaml:"tags" json:"tags"`
 	PredictivePrefetching *PredictivePrefetchingConfig `yaml:"predictive_prefetching,omitempty" json:"predictive_prefetching,omitempty"`
 

@@ -263,6 +263,10 @@ type clusterCreateSpec struct {
 	Command string            `json:"command,omitempty"`
 	Args    []string          `json:"args,omitempty"`
 	Env     map[string]string `json:"env,omitempty"`
+	// Host paths a sandboxed fabric job sees read-only / read-write (process
+	// driver with NOVACRON_PROCESS_SANDBOX=bwrap); ignored otherwise.
+	SandboxROPaths []string `json:"sandbox_ro_paths,omitempty"`
+	SandboxRWPaths []string `json:"sandbox_rw_paths,omitempty"`
 }
 
 // createVMLocal provisions a VM on THIS node (manager create + DB row) and returns
@@ -362,6 +366,7 @@ func createVMLocal(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManager
 				VCPUs: spec.VCPUs, CPUShares: spec.CPUShares, MemoryMB: spec.MemoryMB, DiskSizeGB: spec.DiskSizeGB,
 				Image: spec.Image, OwnerID: ownerID, OrganizationID: orgLabelForVM(spec.OrganizationID),
 				Command: spec.Command, Args: spec.Args, Env: spec.Env,
+				SandboxROPaths: spec.SandboxROPaths, SandboxRWPaths: spec.SandboxRWPaths,
 				// Bridges the KVM guest's primary NIC onto the catalog
 				// network (core/vm kvmNICArgs).
 				NetworkID: networkID,

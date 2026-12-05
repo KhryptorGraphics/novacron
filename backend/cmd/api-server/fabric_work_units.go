@@ -403,6 +403,11 @@ func submitWorkUnit(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManage
 		Command:  spec.Command,
 		Args:     spec.Args,
 		Env:      env,
+		// Under the bubblewrap sandbox the unit sees its content-addressed
+		// inputs read-only and only its own work-unit directory (checkpoint
+		// and attempt file) read-write.
+		SandboxROPaths: []string{env[envWorkUnitArtifactDir]},
+		SandboxRWPaths: []string{filepath.Dir(env[envWorkUnitCheckpoint])},
 		Tags: map[string]interface{}{
 			"fabric_job_id":    workUnitID,
 			"fabric_work_unit": true,

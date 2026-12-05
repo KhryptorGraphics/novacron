@@ -122,6 +122,7 @@ req socat        "peer/postgres plumbing in tests and cross-node debugging: apt-
 req tc           "link shaping (the fabric's measured RTT/throughput work is meaningless unshaped): apt-get install -y iproute2"
 req openssl      "HMAC signing for join-cluster.sh and secret generation: apt-get install -y openssl"
 req curl         "post-install /health check and join verification: apt-get install -y curl"
+req bwrap        "sandbox for fabric jobs and work units (the systemd units set NOVACRON_PROCESS_SANDBOX=bwrap): apt-get install -y bubblewrap"
 if [ "$SKIP_BUILD" = "0" ] && [ -z "$PREBUILT" ]; then
   req go         "builds the api-server and migrator from source (or pass --binary/--skip-build): apt-get install -y golang-go"
 fi

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -41,7 +42,17 @@ const defaultProcessBasePath = "/var/lib/novacron/processes"
 type ProcessDriver struct {
 	nodeID   string
 	basePath string
+	// sandbox is "" (run the command directly) or "bwrap" (run it inside
+	// bubblewrap: no network, a cleared environment, and a filesystem view
+	// limited to /usr, the declared paths and the work directory).
+	sandbox   string
+	bwrapPath string
 }
+
+const (
+	processSandboxBwrap = "bwrap"
+	defaultBwrapPath    = "/usr/bin/bwrap"
+)
 
 // processMetadata is the persisted description of a process VM.
 type processMetadata struct {
@@ -53,22 +64,44 @@ type processMetadata struct {
 	WorkDir   string            `json:"work_dir"`
 	CPUShares int               `json:"cpu_shares"`
 	MemoryMB  int               `json:"memory_mb"`
-	CreatedAt time.Time         `json:"created_at"`
+	// ROPaths / RWPaths are host paths a sandboxed process sees read-only /
+	// read-write at the same location. Ignored without a sandbox.
+	ROPaths   []string  `json:"ro_paths,omitempty"`
+	RWPaths   []string  `json:"rw_paths,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // NewProcessDriver creates a real process driver. Recognised config keys:
-// "node_id" (string) and "base_path" (string, defaults to
-// /var/lib/novacron/processes).
+// "node_id" (string), "base_path" (string, defaults to
+// /var/lib/novacron/processes), "sandbox" (string; falls back to the
+// NOVACRON_PROCESS_SANDBOX environment variable; "" or "none" runs commands
+// directly, "bwrap" runs them under bubblewrap) and "bwrap_path" (string,
+// defaults to /usr/bin/bwrap).
 func NewProcessDriver(config map[string]interface{}) (VMDriver, error) {
 	nodeID, _ := config["node_id"].(string)
 	basePath, _ := config["base_path"].(string)
 	if strings.TrimSpace(basePath) == "" {
 		basePath = defaultProcessBasePath
 	}
+	sandbox, ok := config["sandbox"].(string)
+	if !ok {
+		sandbox = os.Getenv("NOVACRON_PROCESS_SANDBOX")
+	}
+	switch sandbox {
+	case "", "none":
+		sandbox = ""
+	case processSandboxBwrap:
+	default:
+		return nil, fmt.Errorf("unknown process sandbox %q", sandbox)
+	}
+	bwrapPath, _ := config["bwrap_path"].(string)
+	if strings.TrimSpace(bwrapPath) == "" {
+		bwrapPath = defaultBwrapPath
+	}
 	if err := makeDirectoryIfNotExists(basePath); err != nil {
 		return nil, fmt.Errorf("failed to create process base path %s: %w", basePath, err)
 	}
-	return &ProcessDriver{nodeID: nodeID, basePath: basePath}, nil
+	return &ProcessDriver{nodeID: nodeID, basePath: basePath, sandbox: sandbox, bwrapPath: bwrapPath}, nil
 }
 
 func (d *ProcessDriver) vmDir(vmID string) string   { return filepath.Join(d.basePath, vmID) }
@@ -156,6 +189,81 @@ func validProcessID(vmID string) bool {
 	return vmID != "" && !processIDUnsafe.MatchString(vmID)
 }
 
+// validSandboxPaths checks that every declared sandbox path is absolute and
+// already in canonical form, so a bind mount names exactly the host path the
+// caller meant ("/a/../b" or "rel" are refused, not silently rewritten).
+func validSandboxPaths(paths []string) error {
+	for _, p := range paths {
+		if !filepath.IsAbs(p) || filepath.Clean(p) != p {
+			return fmt.Errorf("invalid config: sandbox path %q must be absolute and clean", p)
+		}
+	}
+	return nil
+}
+
+// Host-layout probes used by sandboxArgv; variables so a test can pin the
+// layout of /bin, /sbin, /lib and /lib64 for a golden argument list.
+var (
+	sandboxLstat    = os.Lstat
+	sandboxReadlink = os.Readlink
+)
+
+// sandboxArgv returns the bubblewrap arguments that run meta's command with
+// no network, a cleared environment, read-only /usr, the declared RO/RW paths
+// and a private work directory. There is deliberately no --new-session or
+// --die-with-parent: the sandbox stays in the driver's process group (so Stop
+// signals the whole tree) and outlives the request that started it.
+func (d *ProcessDriver) sandboxArgv(vmID string, meta processMetadata) ([]string, error) {
+	workDir := meta.WorkDir
+	if workDir == "" {
+		workDir = filepath.Join(d.vmDir(vmID), "work")
+		if err := os.MkdirAll(workDir, 0700); err != nil {
+			return nil, fmt.Errorf("failed to create sandbox work dir for %s: %w", vmID, err)
+		}
+	}
+	argv := []string{
+		"--unshare-all",
+		"--clearenv",
+		"--ro-bind", "/usr", "/usr",
+		"--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
+		"--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
+	}
+	for _, p := range []string{"/bin", "/sbin", "/lib", "/lib64"} {
+		fi, err := sandboxLstat(p)
+		if err != nil {
+			continue
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			target, err := sandboxReadlink(p)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read host symlink %s: %w", p, err)
+			}
+			argv = append(argv, "--symlink", target, p)
+		} else if fi.IsDir() {
+			argv = append(argv, "--ro-bind", p, p)
+		}
+	}
+	argv = append(argv, "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp")
+	for _, p := range meta.ROPaths {
+		argv = append(argv, "--ro-bind", p, p)
+	}
+	for _, p := range meta.RWPaths {
+		argv = append(argv, "--bind", p, p)
+	}
+	argv = append(argv, "--bind", workDir, workDir, "--chdir", workDir,
+		"--setenv", "PATH", "/usr/bin:/bin")
+	keys := make([]string, 0, len(meta.Env))
+	for k := range meta.Env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		argv = append(argv, "--setenv", k, meta.Env[k])
+	}
+	argv = append(argv, "--", meta.Command)
+	return append(argv, meta.Args...), nil
+}
+
 // Create records a process VM on disk. Like `docker create`, it does not start
 // anything — the VM lands in the stopped state and Start spawns it.
 func (d *ProcessDriver) Create(ctx context.Context, config VMConfig) (string, error) {
@@ -169,6 +277,13 @@ func (d *ProcessDriver) Create(ctx context.Context, config VMConfig) (string, er
 	}
 	if !validProcessID(vmID) {
 		return "", fmt.Errorf("invalid vm id %q: must match [a-zA-Z0-9._-]", vmID)
+	}
+
+	if err := validSandboxPaths(config.SandboxROPaths); err != nil {
+		return "", err
+	}
+	if err := validSandboxPaths(config.SandboxRWPaths); err != nil {
+		return "", err
 	}
 
 	dir := d.vmDir(vmID)
@@ -185,6 +300,8 @@ func (d *ProcessDriver) Create(ctx context.Context, config VMConfig) (string, er
 		WorkDir:   config.WorkDir,
 		CPUShares: config.CPUShares,
 		MemoryMB:  config.MemoryMB,
+		ROPaths:   config.SandboxROPaths,
+		RWPaths:   config.SandboxRWPaths,
 		CreatedAt: time.Now(),
 	}
 	if err := d.writeMetadata(vmID, meta); err != nil {
@@ -211,6 +328,18 @@ func (d *ProcessDriver) Start(ctx context.Context, vmID string) error {
 		return err
 	}
 
+	// The sandbox is resolved before anything is spawned or opened: a missing
+	// bwrap must fail the start, never fall back to an unsandboxed run.
+	var sandboxArgs []string
+	if d.sandbox == processSandboxBwrap {
+		if _, err := os.Stat(d.bwrapPath); err != nil {
+			return fmt.Errorf("process sandbox unavailable: %w", err)
+		}
+		if sandboxArgs, err = d.sandboxArgv(vmID, meta); err != nil {
+			return err
+		}
+	}
+
 	// A restart (work-unit retry) must not let status readers observe the
 	// PREVIOUS run's exit status during the window before the new process is
 	// reaped; the Wait goroutine writes the fresh code on exit.
@@ -229,11 +358,19 @@ func (d *ProcessDriver) Start(ctx context.Context, vmID string) error {
 
 	// ponytail: exec.Command, not CommandContext — the process must outlive the
 	// request ctx passed to Start. Its lifetime is bounded by Stop/Delete.
-	cmd := exec.Command(meta.Command, meta.Args...)
-	cmd.Dir = meta.WorkDir
+	var cmd *exec.Cmd
+	if sandboxArgs != nil {
+		// bwrap sets the working directory (--chdir) and the environment
+		// (--clearenv/--setenv); bwrap itself gets an empty environment.
+		cmd = exec.Command(d.bwrapPath, sandboxArgs...)
+		cmd.Env = []string{}
+	} else {
+		cmd = exec.Command(meta.Command, meta.Args...)
+		cmd.Dir = meta.WorkDir
+		cmd.Env = processEnv(meta.Env)
+	}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	cmd.Env = processEnv(meta.Env)
 	// Own process group so Stop can signal the whole tree (kill -pgid).
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 

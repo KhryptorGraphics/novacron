@@ -228,6 +228,17 @@ fi
 command -v socat >/dev/null || PREREQ_FAIL="socat (required: node B in the netns can only reach host postgres through it)"
 [ -z "$PREREQ_FAIL" ] || { say "missing prerequisite: $PREREQ_FAIL"; exit 2; }
 say "  socat: ok"
+# Work units and jobs run under bubblewrap when this host lets an unprivileged
+# user create namespaces (the same probe the driver's own tests use). Without
+# it the nodes run unsandboxed and the sandbox assertion in 5b is skipped.
+SANDBOX_MODE="none"
+if command -v bwrap >/dev/null && bwrap --unshare-all --ro-bind /usr /usr --symlink usr/bin /bin \
+    --symlink usr/lib /lib --symlink usr/lib64 /lib64 --proc /proc --dev /dev true 2>/dev/null; then
+  SANDBOX_MODE="bwrap"
+  say "  bubblewrap: ok (process VMs run sandboxed)"
+else
+  say "  bubblewrap: cannot create namespaces on this host — work-unit sandbox assertion will be skipped"
+fi
 
 mkdir -p "$WORK"
 
@@ -339,6 +350,7 @@ start_node() { # start_node <a|b>
     NOVACRON_RATE_PER_JOB_SECOND=0.001
     NOVACRON_RATE_PER_MIGRATION=0.50
   )
+  [ "$SANDBOX_MODE" = "bwrap" ] && env_common+=("NOVACRON_PROCESS_SANDBOX=bwrap")
 
   local join_addr
   if [ "$n" = "a" ]; then
@@ -710,36 +722,38 @@ if [ "$WU_SHA_GOT" = "$WU_SHA" ] && [ "$WU_BYTES_GOT" = "$WU_BYTES" ]; then
   # 1 with a checkpoint and complete attempt 2 from that checkpoint. The
   # platform owns the five NOVACRON_* variables and rewrites the attempt file on
   # every retry; resumability is otherwise the workload's own responsibility.
-  WU_SCRIPT="$WORK/work-unit-$RUN_ID.sh"
-  cat > "$WU_SCRIPT" <<'WU'
-#!/bin/sh
-set -u
+  # The script is passed inline to /bin/sh rather than as a file under $WORK:
+  # a sandboxed unit sees only /usr, its declared artifact and checkpoint
+  # paths and its own work directory (/tmp is a private tmpfs), so a host
+  # script path would not exist inside it.
+  WU_SCRIPT='set -u
 expected="$1"
 input="$NOVACRON_ARTIFACT_DIR/$NOVACRON_ARTIFACTS"
-actual="$(sha256sum "$input" | cut -d' ' -f1)"
+actual="$(sha256sum "$input" | cut -d" " -f1)"
 [ "$actual" = "$expected" ] || exit 9
 attempt="$(cat "$NOVACRON_ATTEMPT_FILE")"
 case "$attempt" in
   1)
-    printf 'attempt-1 marker\n' > "$NOVACRON_CHECKPOINT_PATH" || exit 5
+    printf "attempt-1 marker\n" > "$NOVACRON_CHECKPOINT_PATH" || exit 5
     exit 3
     ;;
   2)
-    grep -q 'attempt-1 marker' "$NOVACRON_CHECKPOINT_PATH" || exit 4
-    printf 'resumed after checkpoint\n' > "$NOVACRON_CHECKPOINT_PATH.result" || exit 5
+    grep -q "attempt-1 marker" "$NOVACRON_CHECKPOINT_PATH" || exit 4
+    printf "resumed after checkpoint\n" > "$NOVACRON_CHECKPOINT_PATH.result" || exit 5
     exit 0
     ;;
   *)
     exit 6
     ;;
-esac
-WU
-  chmod 0755 "$WU_SCRIPT"
+esac'
 
   # attempt_limit must be >= 2: submit defaults it to 1, and a retry would then
   # be refused with 409 "attempt limit is exhausted".
-  wu_submit="$(api a POST /api/compute/work-units \
-    "{\"name\":\"fabric-work-unit-$RUN_ID\",\"command\":\"$WU_SCRIPT\",\"args\":[\"$WU_SHA\"],\"artifact_hashes\":[\"$WU_SHA\"],\"node_id\":\"fab-b\",\"attempt_limit\":2}")"
+  wu_body_json="$(python3 -c 'import json,sys
+print(json.dumps({"name": "fabric-work-unit-"+sys.argv[1], "command": "/bin/sh",
+  "args": ["-c", sys.argv[2], "sh", sys.argv[3]], "artifact_hashes": [sys.argv[3]],
+  "node_id": "fab-b", "attempt_limit": 2}))' "$RUN_ID" "$WU_SCRIPT" "$WU_SHA")"
+  wu_submit="$(api a POST /api/compute/work-units "$wu_body_json")"
   WU_ID="$(json_get 'd.get("work_unit_id","")' "$wu_submit")"
   WU_NODE="$(json_get 'd.get("node_id","")' "$wu_submit")"
   if [ -z "$WU_ID" ]; then
@@ -772,6 +786,33 @@ WU
     else
       bad "work unit did not reach failed with attempts=1 and checkpoint.available=true on node $WU_NODE: $(wu_diag "$wu_body")"
       skip "work-unit checkpoint resume" "attempt 1 did not leave the expected failed+checkpoint state"
+    fi
+  fi
+fi
+
+# The sandbox: a unit pinned to node B tries to open a TCP connection to node
+# A's api-server across the veth. Unsandboxed, that connect succeeds (the two
+# netns are routed); under bubblewrap the unit has a private network namespace
+# with no interfaces, so the connect must fail and the unit must end failed.
+if [ "$SANDBOX_MODE" != "bwrap" ]; then
+  skip "work-unit sandbox" "bubblewrap cannot create namespaces on this host"
+elif [ "$WU_SHA_GOT" != "$WU_SHA" ]; then
+  skip "work-unit sandbox" "artifact upload failed (see above)"
+else
+  sb_body_json="$(python3 -c 'import json,sys
+print(json.dumps({"name": "fabric-sandbox-probe-"+sys.argv[1], "command": "/bin/bash",
+  "args": ["-c", "exec 3<>/dev/tcp/"+sys.argv[2]+"/"+sys.argv[3]],
+  "artifact_hashes": [sys.argv[4]], "node_id": "fab-b"}))' "$RUN_ID" "$ADDR_A" "$PORT_A" "$WU_SHA")"
+  sb_submit="$(api a POST /api/compute/work-units "$sb_body_json")"
+  SB_ID="$(json_get 'd.get("work_unit_id","")' "$sb_submit")"
+  if [ -z "$SB_ID" ]; then
+    bad "work-unit sandbox: submit failed: $sb_submit"
+  else
+    sb_body="$(wait_work_unit "$SB_ID" failed 60)"; SB_RC=$?
+    if [ "$SB_RC" = "0" ]; then
+      ok "work-unit sandbox: a unit on node B could not reach $ADDR_A:$PORT_A (no network inside bubblewrap)"
+    else
+      bad "work-unit sandbox: the network probe did not fail as it must under bubblewrap: $(wu_diag "$sb_body")"
     fi
   fi
 fi

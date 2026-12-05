@@ -20,6 +20,11 @@ WorkingDirectory=/opt/novacron
 # operator can move the port without editing the unit. REST and WebSocket
 # share this one listener; there is no separate WebSocket port.
 Environment=API_PORT=8090
+# Fabric jobs and work units (process VMs) run under bubblewrap: no network, a
+# cleared environment, read-only /usr plus their declared paths. Needs
+# /usr/bin/bwrap (install-node.sh requires the bubblewrap package) and
+# unprivileged user namespaces, which nothing in this unit restricts.
+Environment=NOVACRON_PROCESS_SANDBOX=bwrap
 # Written by deploy/scripts/install-node.sh (0600 root:root — systemd reads it
 # as root and passes the variables to the service): DB_URL, AUTH_SECRET,
 # NOVACRON_MIGRATION_SECRET, NOVACRON_NODE_ID, STORAGE_PATH, NOVACRON_JOIN_ADDR,

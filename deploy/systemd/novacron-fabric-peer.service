@@ -20,6 +20,8 @@ WorkingDirectory=/opt/novacron
 # compute-only node from colliding with a control plane on the same host.
 # EnvironmentFile wins, so /etc/novacron/novacron.env still has the last word.
 Environment=API_PORT=9000
+# Process VMs run under bubblewrap; see novacron-api-server.service.
+Environment=NOVACRON_PROCESS_SANDBOX=bwrap
 EnvironmentFile=/etc/novacron/novacron.env
 ExecStart=/opt/novacron/bin/api-server
 

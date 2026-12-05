@@ -371,7 +371,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            qemu-system-x86 qemu-utils socat postgresql-client iproute2 iptables
+            qemu-system-x86 qemu-utils socat postgresql-client iproute2 iptables bubblewrap
+
+      # Ubuntu 24.04 runners forbid unprivileged user namespaces through
+      # AppArmor, which bubblewrap needs for the work-unit sandbox the harness
+      # asserts (5b). Allow them for this job only.
+      - name: Allow unprivileged user namespaces for bubblewrap
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Run two-node fabric acceptance test
         env:
