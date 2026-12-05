@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -19,51 +18,50 @@ import (
 // These tests run the billing SQL against a real PostgreSQL with every
 // migration applied, because sqlmock only matches statement prefixes and
 // cannot catch constraint violations (a NOT NULL column the INSERT omitted
-// passed every sqlmock test). They skip unless NOVACRON_TEST_DATABASE_URL is
-// set, e.g. postgres://postgres:postgres@127.0.0.1:15432/postgres?sslmode=disable.
+// passed every sqlmock test). Like the other real-postgres tests in this
+// package they use the FABRIC_PG* connection (pgAdminDSN/dbDSN, default
+// 127.0.0.1:5432) and skip only when no postgres is reachable.
 
-// openTestDB opens the integration database or skips the test.
+// openTestDB creates a fresh database named after the test, applies every
+// migration (applyMigrations, which needs psql on PATH), and drops it when the
+// test ends. It skips the test when postgres is not reachable.
 func openTestDB(t *testing.T) *sql.DB {
 	t.Helper()
-	dsn := os.Getenv("NOVACRON_TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("NOVACRON_TEST_DATABASE_URL not set")
-	}
-	db, err := sql.Open("postgres", dsn)
+	admin, err := sql.Open("postgres", pgAdminDSN())
 	if err != nil {
-		t.Fatalf("open: %v", err)
+		t.Skipf("skip: cannot open postgres admin connection: %v", err)
 	}
-	if err := db.Ping(); err != nil {
-		t.Fatalf("ping: %v", err)
+	if err := admin.Ping(); err != nil {
+		admin.Close()
+		t.Skipf("skip: postgres not reachable: %v", err)
 	}
-	t.Cleanup(func() { _ = db.Close() })
+	dbName := "novacron_it_" + strings.ToLower(regexp.MustCompile(`[^A-Za-z0-9]+`).ReplaceAllString(t.Name(), "_"))
+	if len(dbName) > 63 {
+		dbName = dbName[:63]
+	}
+	_, _ = admin.Exec(`DROP DATABASE IF EXISTS "` + dbName + `"`)
+	if _, err := admin.Exec(`CREATE DATABASE "` + dbName + `"`); err != nil {
+		admin.Close()
+		t.Fatalf("create database %s: %v", dbName, err)
+	}
+	applyMigrations(t, dbDSN(dbName), dbName)
+	db, err := sql.Open("postgres", dbDSN(dbName))
+	if err != nil {
+		t.Fatalf("open %s: %v", dbName, err)
+	}
+	t.Cleanup(func() {
+		db.Close()
+		_, _ = admin.Exec(`DROP DATABASE IF EXISTS "` + dbName + `"`)
+		admin.Close()
+	})
 	return db
 }
 
-// billingTestWindow is a period no real data lives in; every test cleans it
-// before and after so reruns start from the same state.
+// The billing window the tests write usage and invoices into.
 var (
 	billingTestStart = time.Date(2001, 2, 1, 0, 0, 0, 0, time.UTC)
 	billingTestEnd   = time.Date(2001, 3, 1, 0, 0, 0, 0, time.UTC)
 )
-
-func cleanBillingWindow(t *testing.T, db *sql.DB, originNode string) {
-	t.Helper()
-	ctx := context.Background()
-	if _, err := db.ExecContext(ctx,
-		`DELETE FROM invoices WHERE period_start = $1 AND period_end = $2`, billingTestStart, billingTestEnd); err != nil {
-		t.Fatalf("clean invoices: %v", err)
-	}
-	if _, err := db.ExecContext(ctx,
-		`DELETE FROM usage_events WHERE occurred_at >= $1 AND occurred_at < $2`, billingTestStart, billingTestEnd); err != nil {
-		t.Fatalf("clean usage: %v", err)
-	}
-	if originNode != "" {
-		if _, err := db.ExecContext(ctx, `DELETE FROM usage_events WHERE origin_node_id = $1`, originNode); err != nil {
-			t.Fatalf("clean imported usage: %v", err)
-		}
-	}
-}
 
 // TestBillingDBGenerateInvoiceTwice: a real insert succeeds with a well-formed
 // number and priced lines, and a second generate for the same window returns
@@ -71,8 +69,6 @@ func cleanBillingWindow(t *testing.T, db *sql.DB, originNode string) {
 func TestBillingDBGenerateInvoiceTwice(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()
-	cleanBillingWindow(t, db, "")
-	t.Cleanup(func() { cleanBillingWindow(t, db, "") })
 
 	// recordUsageEvent is the production write path (incl. the jsonb metadata).
 	recordUsageEvent(ctx, db, usageEvent{
@@ -131,8 +127,6 @@ func TestBillingDBGenerateInvoiceTwice(t *testing.T) {
 func TestBillingDBInvoiceRoutes(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()
-	cleanBillingWindow(t, db, "")
-	t.Cleanup(func() { cleanBillingWindow(t, db, "") })
 
 	recordUsageEvent(ctx, db, usageEvent{
 		OrganizationID: defaultOrganizationID, EventType: "migration",
@@ -184,8 +178,6 @@ func TestBillingDBCollectIsIdempotent(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()
 	const peerNode = "itest-peer"
-	cleanBillingWindow(t, db, peerNode)
-	t.Cleanup(func() { cleanBillingWindow(t, db, peerNode) })
 	t.Setenv("NOVACRON_MIGRATION_SECRET", "s3cret")
 
 	events := []collectedUsageEvent{
