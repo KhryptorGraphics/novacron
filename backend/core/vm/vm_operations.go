@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 	// "github.com/khryptorgraphics/novacron/backend/core/scheduler" // Temporarily commented out for testing
 )
 
@@ -1051,14 +1053,14 @@ func setMigrationCredential(req *http.Request, targetNodeID string) {
 // endpoint and returns the destination's listening port.
 func requestIncomingMigration(ctx context.Context, addr string, req IncomingMigrationRequest) (int, error) {
 	body, _ := json.Marshal(req)
-	url := "http://" + addr + "/internal/migrate/incoming"
+	url := netutil.PeerURL(addr, "/internal/migrate/incoming")
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return 0, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	setMigrationCredential(httpReq, req.TargetNodeID)
-	resp, err := http.DefaultClient.Do(httpReq)
+	resp, err := netutil.PeerHTTPClient().Do(httpReq)
 	if err != nil {
 		return 0, fmt.Errorf("incoming RPC to %s: %w", addr, err)
 	}
@@ -1215,7 +1217,7 @@ func abortIncomingDest(addr, vmID string) {
 	var lastErr error
 	for attempt := 1; attempt <= attempts; attempt++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/internal/migrate/abort", bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, netutil.PeerURL(addr, "/internal/migrate/abort"), bytes.NewReader(body))
 		if err != nil {
 			cancel()
 			log.Printf("abort incoming dest %s for %s: build request: %v", addr, vmID, err)
@@ -1225,7 +1227,7 @@ func abortIncomingDest(addr, vmID string) {
 		if secret := os.Getenv("NOVACRON_MIGRATION_SECRET"); secret != "" {
 			req.Header.Set("X-Migration-Secret", secret)
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := netutil.PeerHTTPClient().Do(req)
 		cancel()
 		if err != nil {
 			lastErr = err
@@ -1251,14 +1253,14 @@ func abortIncomingDest(addr, vmID string) {
 // the destination's RAM port and the nbd:// URI to drive-mirror the disk into.
 func requestIncomingBlockMigration(ctx context.Context, addr string, req IncomingMigrationRequest) (int, string, error) {
 	body, _ := json.Marshal(req)
-	url := "http://" + addr + "/internal/migrate/incoming"
+	url := netutil.PeerURL(addr, "/internal/migrate/incoming")
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return 0, "", err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	setMigrationCredential(httpReq, req.TargetNodeID)
-	resp, err := http.DefaultClient.Do(httpReq)
+	resp, err := netutil.PeerHTTPClient().Do(httpReq)
 	if err != nil {
 		return 0, "", fmt.Errorf("incoming block RPC to %s: %w", addr, err)
 	}

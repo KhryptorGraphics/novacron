@@ -28,6 +28,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 	core_vm "github.com/khryptorgraphics/novacron/backend/core/vm"
 )
 
@@ -611,14 +612,14 @@ func fetchRemoteJobStatus(addr, vmID string) (remoteVMStatus, error) {
 	var out remoteVMStatus
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/internal/fabric/vm-status/"+vmID, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, netutil.PeerURL(addr, "/internal/fabric/vm-status/"+vmID), nil)
 	if err != nil {
 		return out, err
 	}
 	if secret := os.Getenv("NOVACRON_MIGRATION_SECRET"); secret != "" {
 		req.Header.Set("X-Migration-Secret", secret)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
 		return out, err
 	}
@@ -788,14 +789,14 @@ func processLogTails(storagePath, vmID string) map[string]string {
 func fetchRemoteJobLogs(addr, vmID string) (map[string]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/internal/fabric/vm-logs/"+vmID, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, netutil.PeerURL(addr, "/internal/fabric/vm-logs/"+vmID), nil)
 	if err != nil {
 		return nil, err
 	}
 	if secret := os.Getenv("NOVACRON_MIGRATION_SECRET"); secret != "" {
 		req.Header.Set("X-Migration-Secret", secret)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -829,7 +830,7 @@ func postInternalVM(addr, path string, payload map[string]string) error {
 	body, _ := json.Marshal(payload)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+path, strings.NewReader(string(body)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, netutil.PeerURL(addr, path), strings.NewReader(string(body)))
 	if err != nil {
 		return err
 	}
@@ -837,7 +838,7 @@ func postInternalVM(addr, path string, payload map[string]string) error {
 	if secret := os.Getenv("NOVACRON_MIGRATION_SECRET"); secret != "" {
 		req.Header.Set("X-Migration-Secret", secret)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
 		return err
 	}

@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 	core_vm "github.com/khryptorgraphics/novacron/backend/core/vm"
 )
 
@@ -566,13 +567,13 @@ func prepareWorkUnitOnNode(node NodeCapacity, storagePath, workUnitID string, ha
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		"http://"+node.Addr+"/internal/fabric/work-units/prepare", bytes.NewReader(body))
+		netutil.PeerURL(node.Addr, "/internal/fabric/work-units/prepare"), bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Migration-Secret", secret)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("prepare work unit on %s: %w", node.NodeID, err)
 	}
@@ -623,12 +624,12 @@ func peerHasWorkUnitArtifact(addr, secret, hash string) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead,
-		"http://"+addr+"/internal/fabric/work-units/artifacts/"+hash, nil)
+		netutil.PeerURL(addr, "/internal/fabric/work-units/artifacts/"+hash), nil)
 	if err != nil {
 		return false, err
 	}
 	req.Header.Set("X-Migration-Secret", secret)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
 		return false, fmt.Errorf("artifact probe %s: %w", hash, err)
 	}
@@ -656,14 +657,14 @@ func uploadWorkUnitArtifact(addr, secret, storagePath, hash string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut,
-		"http://"+addr+"/internal/fabric/work-units/artifacts/"+hash, file)
+		netutil.PeerURL(addr, "/internal/fabric/work-units/artifacts/"+hash), file)
 	if err != nil {
 		return err
 	}
 	req.ContentLength = info.Size()
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Migration-Secret", secret)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
 		return fmt.Errorf("transfer artifact %s: %w", hash, err)
 	}
@@ -679,12 +680,12 @@ func fetchRemoteWorkUnitCheckpoint(addr, secret, workUnitID string) workUnitChec
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"http://"+addr+"/internal/fabric/work-units/"+workUnitID+"/checkpoint", nil)
+		netutil.PeerURL(addr, "/internal/fabric/work-units/"+workUnitID+"/checkpoint"), nil)
 	if err != nil {
 		return workUnitCheckpoint{}
 	}
 	req.Header.Set("X-Migration-Secret", secret)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
 		return workUnitCheckpoint{}
 	}

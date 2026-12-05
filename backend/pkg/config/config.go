@@ -42,6 +42,10 @@ type ServerConfig struct {
 	WriteTimeout    time.Duration `json:"write_timeout" env:"WRITE_TIMEOUT" default:"15s"`
 	IdleTimeout     time.Duration `json:"idle_timeout" env:"IDLE_TIMEOUT" default:"60s"`
 	ShutdownTimeout time.Duration `json:"shutdown_timeout" env:"SHUTDOWN_TIMEOUT" default:"30s"`
+	// TLSEnabled serves the API over HTTPS with TLSCertFile and TLSKeyFile.
+	TLSEnabled  bool   `json:"tls_enabled" env:"TLS_ENABLED" default:"false"`
+	TLSCertFile string `json:"tls_cert_file" env:"TLS_CERT_FILE"`
+	TLSKeyFile  string `json:"tls_key_file" env:"TLS_KEY_FILE"`
 }
 
 // DatabaseConfig holds database configuration
@@ -103,6 +107,9 @@ func Load() (*Config, error) {
 		WriteTimeout:    getEnvDurationOrDefault("WRITE_TIMEOUT", 15*time.Second),
 		IdleTimeout:     getEnvDurationOrDefault("IDLE_TIMEOUT", 60*time.Second),
 		ShutdownTimeout: getEnvDurationOrDefault("SHUTDOWN_TIMEOUT", 30*time.Second),
+		TLSEnabled:      getEnvBoolOrDefault("TLS_ENABLED", false),
+		TLSCertFile:     getEnvOrDefault("TLS_CERT_FILE", ""),
+		TLSKeyFile:      getEnvOrDefault("TLS_KEY_FILE", ""),
 	}
 
 	// Load database configuration
@@ -205,6 +212,10 @@ func (c *Config) Validate() error {
 
 	if c.Database.URL == "" {
 		return fmt.Errorf("DB_URL must be set")
+	}
+
+	if c.Server.TLSEnabled && (c.Server.TLSCertFile == "" || c.Server.TLSKeyFile == "") {
+		return fmt.Errorf("TLS_ENABLED requires TLS_CERT_FILE and TLS_KEY_FILE")
 	}
 
 	if len(c.VM.HypervisorAddrs) == 0 {

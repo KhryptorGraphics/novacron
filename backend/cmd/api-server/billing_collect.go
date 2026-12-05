@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 	core_vm "github.com/khryptorgraphics/novacron/backend/core/vm"
 )
 
@@ -170,13 +171,13 @@ func fetchPeerUsagePage(ctx context.Context, nodeID, addr string, after int64) (
 	if !ok {
 		return nil, 0, fmt.Errorf("no credential for node %q", nodeID)
 	}
-	url := "http://" + addr + "/internal/billing/usage?after=" + strconv.FormatInt(after, 10) + "&limit=" + strconv.Itoa(collectPageLimit)
+	url := netutil.PeerURL(addr, "/internal/billing/usage?after="+strconv.FormatInt(after, 10)+"&limit="+strconv.Itoa(collectPageLimit))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, 0, err
 	}
 	req.Header.Set("X-Migration-Secret", secret)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
 		return nil, 0, fmt.Errorf("fetch usage from %s: %w", addr, err)
 	}

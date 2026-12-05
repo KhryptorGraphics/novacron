@@ -47,3 +47,44 @@ func TestValidate_RejectsInsecureAuthSecret(t *testing.T) {
 		})
 	}
 }
+
+func TestValidate_TLSRequiresCertAndKey(t *testing.T) {
+	const secret = "0123456789abcdef0123456789ABCDEF"
+	cases := []struct {
+		name      string
+		server    ServerConfig
+		wantError bool
+	}{
+		{"disabled without files", ServerConfig{}, false},
+		{"enabled with both files", ServerConfig{TLSEnabled: true, TLSCertFile: "/etc/novacron/tls.crt", TLSKeyFile: "/etc/novacron/tls.key"}, false},
+		{"enabled without key", ServerConfig{TLSEnabled: true, TLSCertFile: "/etc/novacron/tls.crt"}, true},
+		{"enabled without cert", ServerConfig{TLSEnabled: true, TLSKeyFile: "/etc/novacron/tls.key"}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validBaseConfig(secret)
+			cfg.Server = tc.server
+			err := cfg.Validate()
+			if tc.wantError && (err == nil || err.Error() != "TLS_ENABLED requires TLS_CERT_FILE and TLS_KEY_FILE") {
+				t.Errorf("Validate() = %v, want the TLS_ENABLED error", err)
+			}
+			if !tc.wantError && err != nil {
+				t.Errorf("Validate() = %v, want nil", err)
+			}
+		})
+	}
+}
+
+func TestLoad_ReadsTLSSettings(t *testing.T) {
+	t.Setenv("AUTH_SECRET", "0123456789abcdef0123456789ABCDEF")
+	t.Setenv("TLS_ENABLED", "true")
+	t.Setenv("TLS_CERT_FILE", "/etc/novacron/tls.crt")
+	t.Setenv("TLS_KEY_FILE", "/etc/novacron/tls.key")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Server.TLSEnabled || cfg.Server.TLSCertFile != "/etc/novacron/tls.crt" || cfg.Server.TLSKeyFile != "/etc/novacron/tls.key" {
+		t.Errorf("Load() server config = %+v", cfg.Server)
+	}
+}

@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 	core_vm "github.com/khryptorgraphics/novacron/backend/core/vm"
 )
 
@@ -188,11 +189,11 @@ func fetchPeerCapacityWithSecret(addr, secret string) (NodeCapacity, error) {
 	var c NodeCapacity
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/internal/cluster/capacity", nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, netutil.PeerURL(addr, "/internal/cluster/capacity"), nil)
 	if secret != "" {
 		req.Header.Set("X-Migration-Secret", secret)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
 		return c, err
 	}
@@ -433,12 +434,12 @@ func dispatchCreateToPeerAs(nodeID, addr string, spec clusterCreateSpec) (map[st
 	body, _ := json.Marshal(spec)
 	ctx, cancel := context.WithTimeout(context.Background(), vmCreateTimeout())
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/internal/vms/create", bytes.NewReader(body))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, netutil.PeerURL(addr, "/internal/vms/create"), bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	if secret, ok := nodeCredential(nodeID); ok {
 		req.Header.Set("X-Migration-Secret", secret)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("dispatch create to %s: %w", addr, err)
 	}

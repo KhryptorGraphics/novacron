@@ -178,7 +178,11 @@ func main() {
 
 	go func() {
 		appLogger.Info("API Server starting", "port", cfg.Server.APIPort)
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		serve := server.ListenAndServe
+		if cfg.Server.TLSEnabled {
+			serve = func() error { return server.ListenAndServeTLS(cfg.Server.TLSCertFile, cfg.Server.TLSKeyFile) }
+		}
+		if err := serve(); err != nil && err != http.ErrServerClosed {
 			appLogger.Fatal("Server failed to start", "error", err)
 		}
 	}()

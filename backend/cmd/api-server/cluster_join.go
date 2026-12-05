@@ -64,6 +64,7 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 	"github.com/khryptorgraphics/novacron/backend/core/orchestration/events"
 	core_vm "github.com/khryptorgraphics/novacron/backend/core/vm"
 )
@@ -710,14 +711,14 @@ func measurePeerInbound(addr, secret string, n int) (*linkMeasurement, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		fmt.Sprintf("http://%s/internal/cluster/probe?bytes=%d", addr, n), nil)
+		netutil.PeerURL(addr, fmt.Sprintf("/internal/cluster/probe?bytes=%d", n)), nil)
 	if err != nil {
 		return nil, err
 	}
 	if secret != "" {
 		req.Header.Set("X-Migration-Secret", secret)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -753,7 +754,7 @@ func measurePeerOutbound(addr, secret string, n int) (*linkMeasurement, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		fmt.Sprintf("http://%s/internal/cluster/probe", addr), bytes.NewReader(probePayload[:n]))
+		netutil.PeerURL(addr, "/internal/cluster/probe"), bytes.NewReader(probePayload[:n]))
 	if err != nil {
 		return nil, err
 	}
@@ -761,7 +762,7 @@ func measurePeerOutbound(addr, secret string, n int) (*linkMeasurement, error) {
 		req.Header.Set("X-Migration-Secret", secret)
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -800,13 +801,13 @@ func sendJoin(ctx context.Context, targetAddr, selfID, selfAddr, secret string, 
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+targetAddr+"/internal/cluster/join", strings.NewReader(string(payload)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, netutil.PeerURL(targetAddr, "/internal/cluster/join"), strings.NewReader(string(payload)))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Join-Signature", joinSignature(secret, body.NodeID, body.Addr, body.TS))
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
