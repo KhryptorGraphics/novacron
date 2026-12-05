@@ -519,7 +519,7 @@ else
       *)             CIRROS_URL="https://download.cirros-cloud.net/0.6.2/cirros-0.6.2-x86_64-disk.img";;
     esac
   fi
-  if curl -sSL --max-time 300 -o "$IMG" "$CIRROS_URL" && [ -s "$IMG" ]; then
+  if curl -sSL --proto-redir '=https' --max-time 300 -o "$IMG" "$CIRROS_URL" && [ -s "$IMG" ]; then
     vm_json="$(api a POST /api/vms "{\"name\":\"queue-vm-$RUN_ID\",\"image\":\"$IMG\",\"memory_mb\":256,\"vcpus\":1,\"disk_size_gb\":1,\"node_id\":\"fab-a\"}")"
     VM_ID="$(json_get 'd.get("id","")' "$vm_json")"
     if [ -n "$VM_ID" ]; then

@@ -378,7 +378,7 @@ func registerClusterJoinRoutes(root *mux.Router, apiRouter *mux.Router, db *sql.
 		vmManager.RegisterMigrationPeer(req.NodeID, req.Addr)
 		if db != nil {
 			if err := upsertClusterPeer(r.Context(), db, req.NodeID, req.Addr, rttMS, nil, nil); err != nil {
-				log.Printf("cluster_peers upsert failed for %s: %v", req.NodeID, err)
+				log.Printf("cluster_peers upsert failed for %s: %v", logSafe(req.NodeID), err)
 			}
 		}
 
@@ -422,7 +422,7 @@ func registerClusterJoinRoutes(root *mux.Router, apiRouter *mux.Router, db *sql.
 		vmManager.UnregisterMigrationPeer(req.NodeID)
 		if db != nil {
 			if err := deleteClusterPeer(r.Context(), db, req.NodeID); err != nil {
-				log.Printf("cluster_peers delete failed for %s: %v", req.NodeID, err)
+				log.Printf("cluster_peers delete failed for %s: %v", logSafe(req.NodeID), err)
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"left": true, "node_id": req.NodeID})

@@ -103,11 +103,6 @@ func TestVMStateTransitions(t *testing.T) {
 
 // TestVMStateComparison tests state comparison operations
 func TestVMStateComparison(t *testing.T) {
-	// Test state equality
-	if StateRunning != StateRunning {
-		t.Error("StateRunning should equal itself")
-	}
-
 	if StateRunning == StateFailed {
 		t.Error("StateRunning should not equal StateFailed")
 	}

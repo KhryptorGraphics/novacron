@@ -792,9 +792,12 @@ func validateWorkUnitArtifacts(storagePath string, hashes []string) (int64, erro
 // attempt number the workload can read, and returns the environment the VM must
 // be created with. attempt <= 0 means the first run.
 func prepareWorkUnitEnvironment(storagePath, workUnitID string, hashes []string, attempt int, base map[string]string) (map[string]string, error) {
-	if _, err := uuid.Parse(workUnitID); err != nil {
+	parsedID, err := uuid.Parse(workUnitID)
+	if err != nil {
 		return nil, fmt.Errorf("invalid work-unit id")
 	}
+	// Paths are built from the parsed id's canonical form, never the raw input.
+	workUnitID = parsedID.String()
 	if attempt <= 0 {
 		attempt = 1
 	}

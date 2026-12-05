@@ -904,7 +904,7 @@ func registerFabricNodeRPCs(root *mux.Router, db *sql.DB, vmManager *core_vm.VMM
 			if _, err := db.ExecContext(ctx,
 				`UPDATE fabric_jobs SET status = $1, updated_at = NOW() WHERE vm_id = $2 AND status <> $3`,
 				jobStatusCancelled, req.VMID, jobStatusCancelled); err != nil {
-				log.Printf("cancel marking failed for vm %s: %v", req.VMID, err)
+				log.Printf("cancel marking failed for vm %s: %v", logSafe(req.VMID), err)
 			}
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"stopped": true, "vm_id": req.VMID})

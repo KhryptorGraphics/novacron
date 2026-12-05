@@ -691,7 +691,7 @@ func registerClusterRoutes(root, apiRouter *mux.Router, db *sql.DB, vmManager *c
 				VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::uuid, NOW(), NOW())
 				ON CONFLICT (id) DO NOTHING
 			`, jobID, vmID, selfNodeID(), spec.Command, jobStatusRunning, "dispatched", orgLabelForVM(spec.OrganizationID)); jerr != nil {
-				log.Printf("fabric job row for dispatched %s not recorded: %v", jobID, jerr)
+				log.Printf("fabric job row for dispatched %s not recorded: %v", logSafe(jobID), jerr)
 			}
 		}
 		writeJSON(w, http.StatusCreated, map[string]interface{}{
