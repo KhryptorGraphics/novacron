@@ -14,6 +14,7 @@ import { useToast } from '@/components/ui/use-toast';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { VMBackupsCard } from '@/components/vm/VMBackupsCard';
 
 export default function VMDetailPage() {
   const params = useParams<{ id: string }>();
@@ -119,6 +120,7 @@ export default function VMDetailPage() {
           )}
         </CardContent>
       </Card>
+      {vm ? <VMBackupsCard vmId={vm.id} canOperate={!disabled} /> : null}
     </div>
   );
 }

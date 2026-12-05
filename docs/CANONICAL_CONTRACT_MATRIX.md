@@ -56,6 +56,11 @@ Treat older README sections, feature reports, and alternate entrypoints as histo
 | `POST /api/v1/vms/{id}/resume` | live | Canonical VM action route. |
 | `POST /api/v1/vms/{id}/restart` | live | Canonical VM action route. |
 | `GET /api/v1/vms/{id}/metrics` | live | Canonical VM metrics route. |
+| `POST /api/v1/vms/{id}/backups` | live | Operator role, VM in the caller's org scope (404 otherwise). KVM guests on this node only (400 for process VMs, 409 `vm is not on this node`, 409 `vm has no disk image`, 409 while another backup of the VM is running). Answers 202 `{backup_id, status:"running"}`; the guest is paused while `qemu-img convert` copies its disk to `NOVACRON_BACKUP_PATH`. |
+| `GET /api/v1/vms/{id}/backups` | live | `{"backups":[...]}` newest first, org-scoped. |
+| `GET /api/v1/backups` | live | `{"backups":[...]}` newest first, org-scoped; admins see all and the file `path`. |
+| `GET/DELETE /api/v1/backups/{id}` | live | Org-scoped (404 outside it). Delete: operator role; removes the file and the row; 409 while running or when the backup lives on another node. |
+| `POST /api/v1/backups/{id}/restore` | live | Operator role. Body `{name}` (required). 409 unless completed, 409 `backup lives on node <id>` unless held by this node, 409 when the file is missing. Creates a new VM from the backup on this node; 201 with the VM. |
 | `GET /api/v1/monitoring/metrics` | live | Canonical monitoring summary route used by the routed monitoring dashboard. |
 | `GET /api/v1/monitoring/vms` | live | Canonical monitoring VM summary route used by the routed monitoring dashboard. |
 | `GET /api/v1/monitoring/alerts` | live | Recent alerts from the in-process alert store (VM errors, healing events and host CPU/memory/disk threshold alerts), the same events pushed on `/api/ws/alerts`. Each carries `id` and `acknowledged`. |
@@ -128,7 +133,7 @@ WebSocket routes are served on `API_PORT`. Authentication: an `Authorization: Be
 - The routed `/analytics` page is read-only and composed from live dashboard domains; it must not synthesize historical trends or mock charts.
 - The routed `/settings` page is limited to account and security controls, including the canonical 2FA flow.
 - `/core/vms` is a compatibility route that intentionally renders the same canonical implementation as `/vms`.
-- The routed storage surface is volume-only. Pools, snapshots, backups, deletion, and storage realtime channels are intentionally out of scope for the release candidate.
+- The routed storage surface is volume-only. Pools, snapshots, deletion, and storage realtime channels are intentionally out of scope for the release candidate. VM disk backups are full qcow2 copies taken with the guest paused (`/api/v1/vms/{id}/backups`); restores are local to the node that holds the backup file.
 - New backend work should extend canonical paths first and add compat aliases only when required by the gradual cutover plan.
 - If a route or channel is not marked `live` or `compat` here, treat it as unsupported until it is explicitly implemented and promoted.
 - The API server refuses to boot unless golang-migrate's `schema_migrations` reports a clean (non-dirty) version at or above the migration it requires (currently `000018_networks`). Apply `database/migrations` first (the `novacron/migrate` image / `database/migrate.go`).
