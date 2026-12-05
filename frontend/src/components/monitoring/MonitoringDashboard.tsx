@@ -65,6 +65,7 @@ import {
   AlertCorrelation
 } from '@/components/visualizations';
 import { buildApiV1Url, buildWebSocketUrls } from '@/lib/api/origin';
+import { authService } from '@/lib/auth';
 
 // Register Chart.js components
 ChartJS.register(
@@ -99,6 +100,68 @@ export interface Alert {
   value: number;
   resource: string;
 }
+
+// One entry of GET /monitoring/alerts as the server stores it.
+interface StoredAlert {
+  id: string;
+  type: string;
+  data?: Record<string, unknown>;
+  timestamp: string;
+  acknowledged?: boolean;
+}
+
+// Server severities (critical/high/medium/low) onto the dashboard's scale.
+const SEVERITY_MAP: Record<string, Alert['severity']> = {
+  critical: 'critical',
+  high: 'error',
+  error: 'error',
+  medium: 'warning',
+  warning: 'warning',
+  low: 'info',
+  info: 'info',
+};
+
+const toDashboardAlert = (stored: StoredAlert): Alert => {
+  const data = stored.data ?? {};
+  const text = (key: string) => (typeof data[key] === 'string' ? (data[key] as string) : '');
+  let status: Alert['status'] = 'firing';
+  if (text('status') === 'resolved') {
+    status = 'resolved';
+  } else if (stored.acknowledged) {
+    status = 'acknowledged';
+  }
+  const source = text('source');
+  return {
+    id: stored.id,
+    name: text('title') || stored.type,
+    description: text('description'),
+    severity: SEVERITY_MAP[text('severity').toLowerCase()] ?? 'info',
+    status,
+    startTime: stored.timestamp,
+    labels: source ? { source } : {},
+    value: 0,
+    resource: source,
+  };
+};
+
+const authHeaders = (): Record<string, string> => {
+  const token = authService.getToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+};
+
+// The API answers failures with {"error": "..."}; prefer that message.
+const failureMessage = async (response: Response): Promise<string> => {
+  const body = await response.text();
+  try {
+    const parsed = JSON.parse(body) as { error?: unknown };
+    if (typeof parsed.error === 'string' && parsed.error) {
+      return parsed.error;
+    }
+  } catch {
+    // Non-JSON body: fall through.
+  }
+  return body || `HTTP ${response.status}`;
+};
 
 export interface VMMetrics {
   vmId: string;
@@ -377,12 +440,13 @@ const MonitoringDashboard: React.FC = () => {
     refetch: refetchAlerts,
   } = useQuery({
     queryKey: ['alerts'],
-    queryFn: async () => {
-      const response = await fetch(buildApiV1Url('/monitoring/alerts'));
+    queryFn: async (): Promise<Alert[]> => {
+      const response = await fetch(buildApiV1Url('/monitoring/alerts'), { headers: authHeaders() });
       if (!response.ok) {
         throw new Error('Failed to fetch alerts');
       }
-      return response.json();
+      const stored = (await response.json()) as StoredAlert[] | null;
+      return (stored ?? []).map(toDashboardAlert);
     },
     refetchInterval: 15000, // Refetch every 15 seconds
   });
@@ -463,11 +527,26 @@ const MonitoringDashboard: React.FC = () => {
 
   // Handle alert acknowledgment
   const handleAcknowledgeAlert = async (alertId: string) => {
-    toast({
-      title: 'Action Unavailable',
-      description: `Alert acknowledgment for ${alertId} is not available on the canonical monitoring surface yet.`,
-      variant: 'destructive',
-    });
+    try {
+      const response = await fetch(
+        buildApiV1Url(`/monitoring/alerts/${encodeURIComponent(alertId)}/acknowledge`),
+        { method: 'POST', headers: authHeaders() },
+      );
+      if (!response.ok) {
+        throw new Error(await failureMessage(response));
+      }
+      await refetchAlerts();
+      toast({
+        title: 'Alert Acknowledged',
+        description: 'The alert has been marked as acknowledged.',
+      });
+    } catch (error) {
+      toast({
+        title: 'Acknowledge Failed',
+        description: error instanceof Error ? error.message : String(error),
+        variant: 'destructive',
+      });
+    }
   };
 
   // Prepare chart data
@@ -948,7 +1027,7 @@ const MonitoringDashboard: React.FC = () => {
                     <AlertItem 
                       key={alert.id} 
                       alert={alert} 
-                      onAcknowledge={handleAcknowledgeAlert} 
+                      onAcknowledge={(id) => { void handleAcknowledgeAlert(id); }}
                     />
                   ))}
                 </div>

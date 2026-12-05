@@ -173,6 +173,7 @@ func main() {
 	defer fabricCancel()
 	go clusterHeartbeatLoop(fabricCtx, db, vmManager, newPeerLiveness(services.eventBus))
 	go startVCPUMeter(fabricCtx, db, vmManager)
+	go startHostAlerts(fabricCtx, services.websocketHandler, vmBasePath(cfg))
 
 	server := buildCanonicalServer(cfg, db, authManager, services, vmManager)
 
@@ -1301,6 +1302,7 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 	router.HandleFunc("/monitoring/alerts", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, recentAlerts.list())
 	}).Methods(http.MethodGet)
+	router.Handle("/monitoring/alerts/{id}/acknowledge", acknowledgeAlertHandler(recentAlerts)).Methods(http.MethodPost)
 
 	// Networks catalog: registerNetworkRoutes (networks.go), wired next to
 	// this function in buildCanonicalServer with the host provisioner.
@@ -2988,6 +2990,7 @@ func apiInfoHandler() http.HandlerFunc {
 				"/api/v1/monitoring/metrics",
 				"/api/v1/monitoring/vms",
 				"/api/v1/monitoring/alerts",
+				"/api/v1/monitoring/alerts/{id}/acknowledge",
 				"/api/security/threats",
 				"/api/security/vulnerabilities",
 				"/api/security/compliance",

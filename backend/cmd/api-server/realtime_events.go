@@ -4,9 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 
 	websocketapi "github.com/khryptorgraphics/novacron/backend/api/websocket"
@@ -19,9 +22,13 @@ import (
 // --- bounded in-memory alert store backing GET /api/monitoring/alerts -----
 
 type storedAlert struct {
-	Type      string                 `json:"type"`
-	Data      map[string]interface{} `json:"data"`
-	Timestamp time.Time              `json:"timestamp"`
+	ID             string                 `json:"id"`
+	Type           string                 `json:"type"`
+	Data           map[string]interface{} `json:"data"`
+	Timestamp      time.Time              `json:"timestamp"`
+	Acknowledged   bool                   `json:"acknowledged"`
+	AcknowledgedBy string                 `json:"acknowledged_by,omitempty"`
+	AcknowledgedAt *time.Time             `json:"acknowledged_at,omitempty"`
 }
 
 type alertStore struct {
@@ -32,13 +39,39 @@ type alertStore struct {
 
 func newAlertStore(maxKeep int) *alertStore { return &alertStore{maxKeep: maxKeep} }
 
-func (s *alertStore) add(a storedAlert) {
+// add stores a, assigning an id when it has none, and returns the stored copy.
+func (s *alertStore) add(a storedAlert) storedAlert {
+	if a.ID == "" {
+		a.ID = uuid.NewString()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.items = append(s.items, a)
 	if len(s.items) > s.maxKeep {
 		s.items = s.items[len(s.items)-s.maxKeep:]
 	}
+	return a
+}
+
+// acknowledge marks the alert with this id acknowledged by user `by` and
+// returns it. Acknowledging twice keeps the first acknowledgement. False when
+// no stored alert has the id (unknown, or already evicted).
+func (s *alertStore) acknowledge(id, by string) (storedAlert, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.items {
+		if s.items[i].ID != id {
+			continue
+		}
+		if !s.items[i].Acknowledged {
+			now := time.Now().UTC()
+			s.items[i].Acknowledged = true
+			s.items[i].AcknowledgedBy = by
+			s.items[i].AcknowledgedAt = &now
+		}
+		return s.items[i], true
+	}
+	return storedAlert{}, false
 }
 
 // list returns a newest-first snapshot.
@@ -56,7 +89,27 @@ func (s *alertStore) list() []storedAlert {
 // same pattern as the package-level restartSupervisor/transfers vars.
 var recentAlerts = newAlertStore(200)
 
-func publishAndStoreAlert(ws *websocketapi.WebSocketHandler, alertType, severity, title, description, source, status string) {
+// acknowledgeAlertHandler serves POST /monitoring/alerts/{id}/acknowledge:
+// operators and admins mark a stored alert acknowledged; the answer is the
+// alert, or 404 when the store does not hold it.
+func acknowledgeAlertHandler(store *alertStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !hasAnyRole(r.Context(), "operator", "admin", "super-admin") {
+			writeJSONError(w, http.StatusForbidden, "insufficient permissions")
+			return
+		}
+		a, ok := store.acknowledge(mux.Vars(r)["id"], contextUserID(r))
+		if !ok {
+			writeJSONError(w, http.StatusNotFound, "alert not found")
+			return
+		}
+		writeJSON(w, http.StatusOK, a)
+	}
+}
+
+// publishAndStoreAlert pushes an alert on /api/ws/alerts, stores it for
+// GET /api/monitoring/alerts and returns the stored copy (with its id).
+func publishAndStoreAlert(ws *websocketapi.WebSocketHandler, alertType, severity, title, description, source, status string) storedAlert {
 	data := map[string]interface{}{
 		"severity":    severity,
 		"title":       title,
@@ -65,8 +118,9 @@ func publishAndStoreAlert(ws *websocketapi.WebSocketHandler, alertType, severity
 		"status":      status,
 	}
 	ts := time.Now()
+	stored := recentAlerts.add(storedAlert{Type: alertType, Data: data, Timestamp: ts})
 	ws.PublishAlert(websocketapi.AlertMessage{Type: alertType, Data: data, Timestamp: ts})
-	recentAlerts.add(storedAlert{Type: alertType, Data: data, Timestamp: ts})
+	return stored
 }
 
 // --- eventBus -> alerts bridge ---------------------------------------------

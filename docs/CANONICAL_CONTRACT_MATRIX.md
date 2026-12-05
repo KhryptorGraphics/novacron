@@ -58,8 +58,8 @@ Treat older README sections, feature reports, and alternate entrypoints as histo
 | `GET /api/v1/vms/{id}/metrics` | live | Canonical VM metrics route. |
 | `GET /api/v1/monitoring/metrics` | live | Canonical monitoring summary route used by the routed monitoring dashboard. |
 | `GET /api/v1/monitoring/vms` | live | Canonical monitoring VM summary route used by the routed monitoring dashboard. |
-| `GET /api/v1/monitoring/alerts` | live | Recent alerts from the in-process alert store (VM errors and healing events), the same events pushed on `/api/ws/alerts`. |
-| `POST /api/v1/monitoring/alerts/{id}/acknowledge` | deferred | Frontend should present this as unavailable until the canonical server exposes it. |
+| `GET /api/v1/monitoring/alerts` | live | Recent alerts from the in-process alert store (VM errors, healing events and host CPU/memory/disk threshold alerts), the same events pushed on `/api/ws/alerts`. Each carries `id` and `acknowledged`. |
+| `POST /api/v1/monitoring/alerts/{id}/acknowledge` | live | Operator/admin marks a stored alert acknowledged (`acknowledged`, `acknowledged_by`, `acknowledged_at`; a repeat keeps the first). 404 when the alert is no longer held, 403 for viewers. Also on `/api/...`. |
 | `GET /api/v1/networks` | live | Networks catalog (migration `000018_networks`): NovaCron-managed host bridges of this node. `vm_count` is org-scoped for non-admins. |
 | `POST /api/v1/networks` | live | Admin/super-admin. Body `{name, cidr, gateway?, vlan_id?, mtu?}`; inserts the row and provisions the bridge (`ncbr-<id prefix>`, optional 802.1Q port on `NOVACRON_NETWORK_UPLINK`, qemu-bridge-helper ACL) in one transaction. 409 on duplicate name / overlapping CIDR / host conflicts. |
 | `GET/DELETE /api/v1/networks/{id}` | live | Delete is admin-only and refused (409, `vm_ids`) while any VM has `network_id` set to it; otherwise removes the bridge and the row together. |
