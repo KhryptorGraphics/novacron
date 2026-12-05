@@ -48,6 +48,10 @@ Options:
 
 Root is required only when using the default env file (0600 root:root) or when
 the unit is restarted; --env-file plus --no-restart runs unprivileged.
+
+The seed is reached over NOVACRON_PEER_SCHEME (http or https, default http),
+read from the environment or else from the env file; with https,
+NOVACRON_PEER_CA_FILE (same lookup) names a CA bundle for the seed's certificate.
 EOF
 }
 
@@ -112,6 +116,23 @@ then distribute that file to the other nodes."
   fi
 fi
 
+# Same peer transport settings the api-server uses for node-to-node calls.
+PEER_SCHEME="${NOVACRON_PEER_SCHEME:-$(env_get NOVACRON_PEER_SCHEME)}"
+PEER_SCHEME="${PEER_SCHEME:-http}"
+case "$PEER_SCHEME" in
+  http|https) ;;
+  *) die "NOVACRON_PEER_SCHEME must be http or https, got '$PEER_SCHEME'" ;;
+esac
+CURL_TLS=()
+if [ "$PEER_SCHEME" = "https" ]; then
+  CURL_TLS=(--proto '=https')
+  PEER_CA="${NOVACRON_PEER_CA_FILE:-$(env_get NOVACRON_PEER_CA_FILE)}"
+  if [ -n "$PEER_CA" ]; then
+    [ -r "$PEER_CA" ] || die "cannot read NOVACRON_PEER_CA_FILE $PEER_CA"
+    CURL_TLS+=(--cacert "$PEER_CA")
+  fi
+fi
+
 sign() { # sign <node_id> <addr> <ts> — must byte-match the Go side:
          # hmac.New(sha256, secret) over fmt.Sprintf("%s|%s|%d", nodeID, addr, ts)
   printf '%s|%s|%s' "$1" "$2" "$3" \
@@ -125,7 +146,7 @@ PAYLOAD="{\"node_id\":\"$NODE_ID\",\"addr\":\"$JOIN_ADDR\",\"ts\":$TS}"
 if [ "$DRY_RUN" = "1" ]; then
   log "dry-run: node_id=$NODE_ID addr=$JOIN_ADDR ts=$TS"
   log "dry-run: X-Join-Signature: $SIG"
-  log "dry-run: POST http://<seed>/internal/cluster/join -d '$PAYLOAD'"
+  log "dry-run: POST $PEER_SCHEME://<seed>/internal/cluster/join -d '$PAYLOAD'"
   exit 0
 fi
 
@@ -141,7 +162,7 @@ for seed in "${SEED_LIST[@]}"; do
 
   log "joining $seed as $NODE_ID ($JOIN_ADDR)"
   body=""
-  if ! body="$(curl -sS --max-time "$TIMEOUT" -X POST "http://$seed/internal/cluster/join" \
+  if ! body="$(curl -sS "${CURL_TLS[@]}" --max-time "$TIMEOUT" -X POST "$PEER_SCHEME://$seed/internal/cluster/join" \
       -H 'Content-Type: application/json' \
       -H "X-Join-Signature: $SIG" \
       -d "$PAYLOAD" 2>&1)"; then
@@ -203,12 +224,12 @@ log "restarting $UNIT so the node rejoins (and persists the seed) at boot"
 systemctl restart "$UNIT"
 
 log "joined: the node will rejoin by itself after a reboot"
-cat <<'EOF'
+cat <<EOF
 Verify from the seed (operator JWT required):
-  TOKEN=$(curl -sS -X POST http://localhost:8090/api/auth/login \
-            -H 'Content-Type: application/json' \
-            -d '{"email":"you@example.com","password":"..."}' \
+  TOKEN=\$(curl -sS -X POST $PEER_SCHEME://localhost:8090/api/auth/login \\
+            -H 'Content-Type: application/json' \\
+            -d '{"email":"you@example.com","password":"..."}' \\
           | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
-  curl -sS http://<seed>:<port>/api/cluster/links -H "Authorization: Bearer $TOKEN"
+  curl -sS $PEER_SCHEME://<seed>:<port>/api/cluster/links -H "Authorization: Bearer \$TOKEN"
 Measured link RTT/throughput appear within the heartbeat interval (~30s).
 EOF

@@ -1404,9 +1404,9 @@ func (ti *ThreatIntelligence) CheckThreat(packet *Packet) *ThreatInfo {
 // loadThreatData loads initial threat intelligence data
 func (ti *ThreatIntelligence) loadThreatData() {
 	// In a real implementation, this would load from threat feeds
-	// For now, add some example blacklisted IPs
-	ti.blacklistedIPs["192.168.100.100"] = ThreatHigh
-	ti.blacklistedIPs["10.0.0.1"] = ThreatMedium
+	// For now, add some example blacklisted IPs (RFC 5737 documentation addresses)
+	ti.blacklistedIPs["192.0.2.100"] = ThreatHigh
+	ti.blacklistedIPs["198.51.100.1"] = ThreatMedium
 	
 	log.Println("Loaded threat intelligence data")
 }

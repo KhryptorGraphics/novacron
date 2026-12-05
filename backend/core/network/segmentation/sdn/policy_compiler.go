@@ -190,16 +190,16 @@ func (pc *PolicyCompiler) resolveLabelSelector(label, tenantID string) []string 
 	var endpoints []string
 	
 	if strings.Contains(label, "app=web") {
-		endpoints = []string{"10.0.1.10/32", "10.0.1.11/32", "10.0.1.12/32"}
+		endpoints = []string{"192.0.2.10/32", "192.0.2.11/32", "192.0.2.12/32"}
 	} else if strings.Contains(label, "app=db") {
-		endpoints = []string{"10.0.2.10/32", "10.0.2.11/32"}
+		endpoints = []string{"198.51.100.10/32", "198.51.100.11/32"}
 	} else if strings.Contains(label, "tier=frontend") {
-		endpoints = []string{"10.0.1.0/24"}
+		endpoints = []string{"192.0.2.0/24"}
 	} else if strings.Contains(label, "tier=backend") {
-		endpoints = []string{"10.0.2.0/24"}
+		endpoints = []string{"198.51.100.0/24"}
 	} else {
 		// Default fallback - this would query the actual service registry
-		endpoints = []string{"10.0.0.0/16"}
+		endpoints = []string{"203.0.113.0/24"}
 	}
 	
 	log.Printf("Resolved label selector '%s' for tenant %s to endpoints: %v", 
@@ -216,16 +216,16 @@ func (pc *PolicyCompiler) resolveNamespaceSelector(namespace, tenantID string) [
 	
 	switch namespace {
 	case "default":
-		endpoints = []string{"10.0.0.0/24"}
+		endpoints = []string{"192.0.2.0/26"}
 	case "production":
-		endpoints = []string{"10.0.10.0/24"}
+		endpoints = []string{"192.0.2.64/26"}
 	case "staging":
-		endpoints = []string{"10.0.11.0/24"}
+		endpoints = []string{"192.0.2.128/26"}
 	case "development":
-		endpoints = []string{"10.0.12.0/24"}
+		endpoints = []string{"192.0.2.192/26"}
 	default:
 		// Dynamic namespace - would query orchestrator
-		endpoints = []string{fmt.Sprintf("10.0.100.0/24")} // Example subnet
+		endpoints = []string{"198.51.100.0/26"} // Example subnet
 	}
 	
 	log.Printf("Resolved namespace selector '%s' for tenant %s to endpoints: %v", 
@@ -242,16 +242,16 @@ func (pc *PolicyCompiler) resolveServiceSelector(service, tenantID string) []str
 	
 	switch service {
 	case "web":
-		endpoints = []string{"10.0.1.100/32", "10.0.1.101/32"}
+		endpoints = []string{"192.0.2.100/32", "192.0.2.101/32"}
 	case "api":
-		endpoints = []string{"10.0.2.100/32", "10.0.2.101/32"}
+		endpoints = []string{"198.51.100.100/32", "198.51.100.101/32"}
 	case "database":
-		endpoints = []string{"10.0.3.100/32"}
+		endpoints = []string{"203.0.113.100/32"}
 	case "cache":
-		endpoints = []string{"10.0.4.100/32"}
+		endpoints = []string{"203.0.113.101/32"}
 	default:
 		// Would perform actual service discovery lookup
-		endpoints = []string{"10.0.50.100/32"}
+		endpoints = []string{"203.0.113.200/32"}
 	}
 	
 	log.Printf("Resolved service selector '%s' for tenant %s to endpoints: %v", 

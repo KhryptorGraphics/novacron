@@ -434,17 +434,17 @@ func cleanupOrphanedIncoming(kd *core_vm.KVMDriverEnhanced, vmID, destDir string
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err := kd.Stop(ctx, vmID); err != nil {
-		log.Printf("orphan cleanup: stop %s: %v", vmID, err)
+		log.Printf("orphan cleanup: stop %s: %v", logSafe(vmID), err)
 	}
 	if err := kd.Delete(ctx, vmID); err != nil {
-		log.Printf("orphan cleanup: delete %s: %v", vmID, err)
+		log.Printf("orphan cleanup: delete %s: %v", logSafe(vmID), err)
 	}
 	// Defensive: Delete removes the driver's runtime dir; RemoveAll covers a
 	// dest dir created before the driver registered the VM.
 	if err := os.RemoveAll(destDir); err != nil {
-		log.Printf("orphan cleanup: remove %s: %v", destDir, err)
+		log.Printf("orphan cleanup: remove %s: %v", logSafe(destDir), err)
 	}
-	log.Printf("orphan cleanup: removed half-started migration dest %s", vmID)
+	log.Printf("orphan cleanup: removed half-started migration dest %s", logSafe(vmID))
 }
 
 func buildCORSHandler(cfg *config.Config) mux.MiddlewareFunc {
@@ -717,9 +717,9 @@ func registerPublicRoutes(router *mux.Router, authManager *auth.SimpleAuthManage
 		if emailService != nil && email != "" {
 			// Best-effort verification email: never fail the registration over it.
 			if rawToken, err := insertAuthToken(db, user.ID, "email_verification", 24*time.Hour); err != nil {
-				log.Printf("registration: verification token for %s not created: %v", email, err)
+				log.Printf("registration: verification token for %s not created: %v", logSafe(email), err)
 			} else if err := emailService.SendAccountVerification(email, user.Username, rawToken, 24); err != nil {
-				log.Printf("registration: verification email to %s failed: %v", email, err)
+				log.Printf("registration: verification email to %s failed: %v", logSafe(email), err)
 			}
 		}
 	})
@@ -778,10 +778,10 @@ func registerPublicRoutes(router *mux.Router, authManager *auth.SimpleAuthManage
 		if err == nil && userID != "" {
 			// One live reset token per user: invalidate any outstanding one first.
 			if rawToken, terr := insertAuthToken(db, userID, "password_reset", 60*time.Minute); terr != nil {
-				log.Printf("forgot-password: reset token for %s not created: %v", email, terr)
+				log.Printf("forgot-password: reset token for %s not created: %v", logSafe(email), terr)
 			} else if serr := emailService.SendPasswordReset(email, username, rawToken, 60); serr != nil {
 				// Still 200: the response must not leak whether the account exists.
-				log.Printf("forgot-password: reset email to %s failed: %v", email, serr)
+				log.Printf("forgot-password: reset email to %s failed: %v", logSafe(email), serr)
 			}
 		}
 
@@ -942,9 +942,9 @@ func registerPublicRoutes(router *mux.Router, authManager *auth.SimpleAuthManage
 		err := db.QueryRow(`SELECT id, username, email_verified FROM users WHERE email = $1`, email).Scan(&userID, &username, &emailVerified)
 		if err == nil && userID != "" && !emailVerified {
 			if rawToken, terr := insertAuthToken(db, userID, "email_verification", 24*time.Hour); terr != nil {
-				log.Printf("resend-verification: token for %s not created: %v", email, terr)
+				log.Printf("resend-verification: token for %s not created: %v", logSafe(email), terr)
 			} else if serr := emailService.SendAccountVerification(email, username, rawToken, 24); serr != nil {
-				log.Printf("resend-verification: email to %s failed: %v", email, serr)
+				log.Printf("resend-verification: email to %s failed: %v", logSafe(email), serr)
 			}
 		}
 
@@ -1780,7 +1780,11 @@ func registerInternalMigrationRoutes(router *mux.Router, db *sql.DB, vmManager *
 		// node/vmBase, so there is no collision, and reconcile/adoptManagerVM/driver
 		// adoption all key off <id> -- an -incoming suffix would orphan the migrated
 		// qemu on a dest restart (reconcile looks in <id> and marks it stopped).
-		destDir := filepath.Join(vmBase, req.VMID)
+		destDir, jerr := safeJoin(vmBase, req.VMID)
+		if jerr != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid vm_id")
+			return
+		}
 		uri := fmt.Sprintf("tcp:0.0.0.0:%d", port)
 
 		extendWriteDeadline(w, 90*time.Second)
@@ -1873,7 +1877,11 @@ func registerInternalMigrationRoutes(router *mux.Router, db *sql.DB, vmManager *
 			writeJSONError(w, http.StatusConflict, "cannot abort migration for a running VM")
 			return
 		}
-		destDir := filepath.Join(vmBase, req.VMID)
+		destDir, jerr := safeJoin(vmBase, req.VMID)
+		if jerr != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid vm_id")
+			return
+		}
 		if !incomingMigrationMarkerExists(destDir) {
 			writeJSONError(w, http.StatusNotFound, "incoming migration not found")
 			return

@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 )
 
 // NetworkType defines the type of network
@@ -580,7 +581,7 @@ func (m *NetworkManager) createBridgeNetwork(network *Network) error {
 	bridgeName := fmt.Sprintf("br-%s", network.ID[:12])
 	
 	// Create the bridge
-	cmd := exec.Command("ip", "link", "add", "name", bridgeName, "type", "bridge")
+	cmd := exec.Command(netutil.FixedPath("ip"), "link", "add", "name", bridgeName, "type", "bridge")
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to create bridge interface: %w", err)
 	}
@@ -597,7 +598,7 @@ func (m *NetworkManager) createBridgeNetwork(network *Network) error {
 		return fmt.Errorf("invalid gateway IP %s", network.IPAM.Gateway)
 	}
 	
-	cmd = exec.Command("ip", "addr", "add", 
+	cmd = exec.Command(netutil.FixedPath("ip"), "addr", "add", 
 		fmt.Sprintf("%s/%d", gatewayIP.String(), maskBits(ipNet.Mask)), 
 		"dev", bridgeName)
 	if err := cmd.Run(); err != nil {
@@ -605,7 +606,7 @@ func (m *NetworkManager) createBridgeNetwork(network *Network) error {
 	}
 	
 	// Bring up the bridge
-	cmd = exec.Command("ip", "link", "set", "dev", bridgeName, "up")
+	cmd = exec.Command(netutil.FixedPath("ip"), "link", "set", "dev", bridgeName, "up")
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to bring up bridge: %w", err)
 	}
@@ -676,13 +677,13 @@ func (m *NetworkManager) deleteBridgeNetwork(network *Network) error {
 		bridgeName := network.Options["bridge"]
 		
 		// Bring down the bridge
-		cmd := exec.Command("ip", "link", "set", "dev", bridgeName, "down")
+		cmd := exec.Command(netutil.FixedPath("ip"), "link", "set", "dev", bridgeName, "down")
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("failed to bring down bridge: %w", err)
 		}
 		
 		// Delete the bridge
-		cmd = exec.Command("ip", "link", "del", "dev", bridgeName)
+		cmd = exec.Command(netutil.FixedPath("ip"), "link", "del", "dev", bridgeName)
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("failed to delete bridge: %w", err)
 		}
@@ -823,7 +824,7 @@ func (m *NetworkManager) loadNetworks() error {
 }
 
 func (m *NetworkManager) loadDockerNetworks() error {
-	cmd := exec.Command("docker", "network", "ls", "--format", "{{.ID}}|{{.Name}}|{{.Driver}}")
+	cmd := exec.Command(netutil.FixedPath("docker"), "network", "ls", "--format", "{{.ID}}|{{.Name}}|{{.Driver}}")
 	output, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("failed to list docker networks: %w", err)
@@ -850,7 +851,7 @@ func (m *NetworkManager) loadDockerNetworks() error {
 		}
 		
 		// Get more details about the network
-		cmd = exec.Command("docker", "network", "inspect", dockerNetID)
+		cmd = exec.Command(netutil.FixedPath("docker"), "network", "inspect", dockerNetID)
 		inspectOutput, err := cmd.Output()
 		if err != nil {
 			log.Printf("Warning: Failed to inspect docker network %s: %v", dockerNetID, err)
@@ -931,7 +932,7 @@ func (m *NetworkManager) loadDockerNetworks() error {
 
 // Helper to check if docker is available
 func isDockerAvailable() bool {
-	cmd := exec.Command("docker", "version")
+	cmd := exec.Command(netutil.FixedPath("docker"), "version")
 	return cmd.Run() == nil
 }
 
@@ -964,7 +965,7 @@ func createDockerNetwork(network *Network, driver string) error {
 	args = append(args, network.Name)
 	
 	// Create the network
-	cmd := exec.Command("docker", args...)
+	cmd := exec.Command(netutil.FixedPath("docker"), args...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("failed to create docker network: %w, output: %s", err, string(output))
@@ -986,7 +987,7 @@ func createDockerNetwork(network *Network, driver string) error {
 
 // Helper to delete a docker network
 func deleteDockerNetwork(dockerNetID string) error {
-	cmd := exec.Command("docker", "network", "rm", dockerNetID)
+	cmd := exec.Command(netutil.FixedPath("docker"), "network", "rm", dockerNetID)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("failed to delete docker network: %w, output: %s", err, string(output))

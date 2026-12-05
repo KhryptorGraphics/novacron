@@ -155,7 +155,7 @@ export function SecurityDashboard() {
 
   // Initial fetch
   useEffect(() => {
-    fetchSecurityData();
+    void fetchSecurityData();
   }, []);
 
   // Handle WebSocket updates
@@ -166,7 +166,7 @@ export function SecurityDashboard() {
     // Check if it's a summary update
     if (wsData.threats !== undefined || wsData.incidents !== undefined) {
       // This is a summary update from StreamSecurityEvents
-      fetchSecurityData(); // Refresh all data
+      void fetchSecurityData(); // Refresh all data
     } else if (wsData.type) {
       // Handle specific event types if backend is updated to send them
       if (wsData.type === 'threat_detected') {

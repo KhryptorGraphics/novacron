@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"log"
 	"math/big"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -1074,7 +1075,7 @@ func (rn *RaftNode) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 		rn.resetElectionTimer()
 
 		log.Printf("Node %s: Granted vote to %s for term %d",
-			rn.nodeID, args.CandidateID, args.Term)
+			rn.nodeID, strconv.Quote(args.CandidateID), args.Term)
 	}
 
 	return reply

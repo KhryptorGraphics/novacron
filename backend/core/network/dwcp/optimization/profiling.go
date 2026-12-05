@@ -1,6 +1,7 @@
 package optimization
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -9,6 +10,13 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+// errPprofDisabled is returned by every profile writer unless the operator
+// opted in with NOVACRON_PPROF=1.
+var errPprofDisabled = errors.New("profiling disabled: set NOVACRON_PPROF=1 to enable")
+
+// pprofEnabled reports whether NOVACRON_PPROF=1 allows profiling.
+func pprofEnabled() bool { return os.Getenv("NOVACRON_PPROF") == "1" }
 
 // Profiler provides profiling and performance analysis
 type Profiler struct {
@@ -29,6 +37,9 @@ func NewProfiler() *Profiler {
 
 // StartCPUProfile starts CPU profiling
 func (p *Profiler) StartCPUProfile(filename string) error {
+	if !pprofEnabled() {
+		return errPprofDisabled
+	}
 	if p.enabled {
 		return fmt.Errorf("profiler already running")
 	}
@@ -57,6 +68,9 @@ func (p *Profiler) StopCPUProfile() {
 
 // WriteMemProfile writes memory profile
 func (p *Profiler) WriteMemProfile(filename string) error {
+	if !pprofEnabled() {
+		return errPprofDisabled
+	}
 	f, err := os.Create(filename)
 	if err != nil {
 		return err
@@ -69,6 +83,9 @@ func (p *Profiler) WriteMemProfile(filename string) error {
 
 // WriteBlockProfile writes goroutine blocking profile
 func (p *Profiler) WriteBlockProfile(filename string) error {
+	if !pprofEnabled() {
+		return errPprofDisabled
+	}
 	f, err := os.Create(filename)
 	if err != nil {
 		return err
@@ -80,6 +97,9 @@ func (p *Profiler) WriteBlockProfile(filename string) error {
 
 // WriteGoroutineProfile writes goroutine profile
 func (p *Profiler) WriteGoroutineProfile(filename string) error {
+	if !pprofEnabled() {
+		return errPprofDisabled
+	}
 	f, err := os.Create(filename)
 	if err != nil {
 		return err
@@ -91,6 +111,9 @@ func (p *Profiler) WriteGoroutineProfile(filename string) error {
 
 // WriteMutexProfile writes mutex contention profile
 func (p *Profiler) WriteMutexProfile(filename string) error {
+	if !pprofEnabled() {
+		return errPprofDisabled
+	}
 	f, err := os.Create(filename)
 	if err != nil {
 		return err
@@ -102,6 +125,9 @@ func (p *Profiler) WriteMutexProfile(filename string) error {
 
 // StartTrace starts execution trace
 func (p *Profiler) StartTrace(filename string) error {
+	if !pprofEnabled() {
+		return errPprofDisabled
+	}
 	f, err := os.Create(filename)
 	if err != nil {
 		return err

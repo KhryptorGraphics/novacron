@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 )
 
 // StorageManager manages storage volumes and operations
@@ -394,9 +395,9 @@ func (sm *StorageManager) createFilesystemVolume(volume *VolumeInfo) error {
 	var cmd *exec.Cmd
 	switch volume.Format {
 	case VolumeFormatExt4:
-		cmd = exec.Command("mkfs.ext4", "-F", volume.Path)
+		cmd = exec.Command(netutil.FixedPath("mkfs.ext4"), "-F", volume.Path)
 	case VolumeFormatXFS:
-		cmd = exec.Command("mkfs.xfs", "-f", volume.Path)
+		cmd = exec.Command(netutil.FixedPath("mkfs.xfs"), "-f", volume.Path)
 	default:
 		return fmt.Errorf("unsupported filesystem format: %s", volume.Format)
 	}

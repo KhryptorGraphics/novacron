@@ -395,7 +395,7 @@ class SecurityAPIService {
   async getVulnerabilityScans(): Promise<VulnerabilityScan[]> {
     const response = await this.request<RawRecord>('/api/security/vulnerabilities');
     const findings = Array.isArray(response.vulnerabilities)
-      ? response.vulnerabilities.map(normalizeVulnerabilityFinding)
+      ? response.vulnerabilities.map((finding: RawRecord, index: number) => normalizeVulnerabilityFinding(finding, index))
       : [];
     const summary = response.summary || {};
     const lastScan = typeof response.last_scan === 'string' ? response.last_scan : undefined;
@@ -440,7 +440,9 @@ class SecurityAPIService {
   async getScanFindings(scanId: string): Promise<VulnerabilityFinding[]> {
     const response = await this.request<RawRecord>(`/api/security/scan/${scanId}`);
     const findings = response.results?.findings;
-    return Array.isArray(findings) ? findings.map(normalizeVulnerabilityFinding) : [];
+    return Array.isArray(findings)
+      ? findings.map((finding: RawRecord, index: number) => normalizeVulnerabilityFinding(finding, index))
+      : [];
   }
 
   async markFindingResolved(findingId: string): Promise<void> {

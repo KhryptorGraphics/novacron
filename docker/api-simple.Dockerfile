@@ -34,6 +34,9 @@ COPY --from=builder /app/api-server-simple /api-server
 # Set environment variables
 ENV TZ=UTC
 
+# Run as an unprivileged numeric uid (scratch has no /etc/passwd)
+USER 65532:65532
+
 # Expose port
 EXPOSE 8090
 

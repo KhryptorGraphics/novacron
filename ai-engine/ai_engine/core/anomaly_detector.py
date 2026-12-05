@@ -556,7 +556,7 @@ class AnomalyDetectionModel(BaseMLModel):
             low, high = bounds
             return np.clip((scores - low) / (high - low), 0.0, 1.0)
         span = float(np.nanmax(scores) - np.nanmin(scores)) if scores.size else 0.0
-        if not np.isfinite(span) or span == 0.0:
+        if not np.isfinite(span) or span <= 0.0:
             return 1.0 / (1.0 + np.exp(-np.clip(scores, -60.0, 60.0)))
         return (scores - np.nanmin(scores)) / span
     
@@ -817,7 +817,11 @@ class AnomalyDetectionService:
             try:
                 await self._monitoring_task
             except asyncio.CancelledError:
-                pass
+                # The monitoring task ending cancelled is the expected outcome;
+                # a cancellation of this coroutine itself must propagate.
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
         await self._close_novacron_client()
         logger.info("Anomaly monitoring stopped")
     

@@ -72,29 +72,34 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: |
             frontend/package-lock.json
 
+      # The root package.json has no lock file and pulls in unrelated tooling,
+      # so install only what the smoke needs, at exact versions, without
+      # lifecycle scripts, and expose it as the root node_modules.
       - name: Install root Playwright dependencies
-        run: npm install --no-fund --no-audit
+        run: |
+          npm install --prefix "$RUNNER_TEMP/playwright-deps" --ignore-scripts --no-save --no-fund --no-audit \
+            @playwright/test@1.63.0 dotenv@17.2.3
+          ln -s "$RUNNER_TEMP/playwright-deps/node_modules" node_modules
 
       - name: Install frontend dependencies
         working-directory: frontend
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Build frontend
         working-directory: frontend
         run: npm run build
 
       - name: Install Playwright Chromium
-        run: npx playwright install --with-deps chromium
+        run: npx --no-install playwright install --with-deps chromium
 
       - name: Start frontend
         working-directory: frontend
@@ -119,11 +124,11 @@ jobs:
           CI: "true"
           PLAYWRIGHT_BASE_URL: "http://127.0.0.1:3000"
           PLAYWRIGHT_SKIP_AUTH: "true"
-        run: npx playwright test tests/e2e/canonical-release-smoke.spec.ts --project=chromium
+        run: npx --no-install playwright test tests/e2e/canonical-release-smoke.spec.ts --project=chromium
 
       - name: Upload Playwright report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: canonical-release-smoke-report
           path: |

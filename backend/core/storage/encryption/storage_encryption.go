@@ -34,9 +34,6 @@ const (
 	// EncryptionModeGCM uses Galois/Counter Mode
 	EncryptionModeGCM EncryptionMode = "gcm"
 
-	// EncryptionModeCBC uses Cipher Block Chaining
-	EncryptionModeCBC EncryptionMode = "cbc"
-
 	// EncryptionModeCTR uses Counter Mode
 	EncryptionModeCTR EncryptionMode = "ctr"
 )
@@ -190,8 +187,6 @@ func (e *Encryptor) Encrypt(data []byte, volumeID string) (*EncryptedData, error
 	switch e.config.Mode {
 	case EncryptionModeGCM:
 		return e.encryptGCM(data, block, encData)
-	case EncryptionModeCBC:
-		return e.encryptCBC(data, block, encData)
 	case EncryptionModeCTR:
 		return e.encryptCTR(data, block, encData)
 	default:
@@ -222,47 +217,6 @@ func (e *Encryptor) encryptGCM(data []byte, block cipher.Block, encData *Encrypt
 		// Use a fixed plaintext as verification
 		verification := []byte("VERIFIED")
 		encData.Verification = gcm.Seal(nil, nonce, verification, nil)
-	}
-
-	return encData, nil
-}
-
-// encryptCBC encrypts data using CBC mode
-func (e *Encryptor) encryptCBC(data []byte, block cipher.Block, encData *EncryptedData) (*EncryptedData, error) {
-	// Create IV
-	iv := make([]byte, aes.BlockSize)
-	if _, err := io.ReadFull(rand.Reader, iv); err != nil {
-		return nil, err
-	}
-
-	// Pad data to a multiple of the block size
-	paddedData := padData(data, aes.BlockSize)
-
-	// Encrypt the data
-	ciphertext := make([]byte, len(paddedData))
-	mode := cipher.NewCBCEncrypter(block, iv)
-	mode.CryptBlocks(ciphertext, paddedData)
-
-	encData.Data = ciphertext
-	encData.IV = iv
-
-	// Add verification if configured
-	if e.config.IncludeVerification {
-		// Use a fixed plaintext as verification. This MUST use its own fresh
-		// CBCEncrypter seeded with iv, not the "mode" object above: CBC's
-		// cipher.BlockMode is stateful across CryptBlocks calls (each block's
-		// chaining input is the previous block's ciphertext), so reusing
-		// "mode" here would encrypt "VERIFIED" chained off the tail of the
-		// real ciphertext instead of off iv. decryptCBC verifies by decrypting
-		// Verification with a fresh CBCDecrypter seeded with the stored iv, so
-		// that mismatch made every CBC decryption fail with "key verification
-		// failed" even for the correct key.
-		verification := []byte("VERIFIED")
-		paddedVerification := padData(verification, aes.BlockSize)
-		verificationCiphertext := make([]byte, len(paddedVerification))
-		verificationMode := cipher.NewCBCEncrypter(block, iv)
-		verificationMode.CryptBlocks(verificationCiphertext, paddedVerification)
-		encData.Verification = verificationCiphertext
 	}
 
 	return encData, nil
@@ -320,8 +274,6 @@ func (e *Encryptor) Decrypt(encData *EncryptedData, volumeID string) ([]byte, er
 	switch encData.Mode {
 	case EncryptionModeGCM:
 		return e.decryptGCM(encData, block)
-	case EncryptionModeCBC:
-		return e.decryptCBC(encData, block)
 	case EncryptionModeCTR:
 		return e.decryptCTR(encData, block)
 	default:
@@ -360,36 +312,6 @@ func (e *Encryptor) decryptGCM(encData *EncryptedData, block cipher.Block) ([]by
 	return plaintext, nil
 }
 
-// decryptCBC decrypts data using CBC mode
-func (e *Encryptor) decryptCBC(encData *EncryptedData, block cipher.Block) ([]byte, error) {
-	// Check IV size
-	if len(encData.IV) != aes.BlockSize {
-		return nil, fmt.Errorf("invalid IV size")
-	}
-
-	// Verify the key if verification data is included
-	if e.config.IncludeVerification && len(encData.Verification) > 0 {
-		// Create a new CBC decrypter for verification
-		mode := cipher.NewCBCDecrypter(block, encData.IV)
-		verificationPlaintext := make([]byte, len(encData.Verification))
-		mode.CryptBlocks(verificationPlaintext, encData.Verification)
-		verificationPlaintext = unpadData(verificationPlaintext)
-		if string(verificationPlaintext) != "VERIFIED" {
-			return nil, fmt.Errorf("key verification failed")
-		}
-	}
-
-	// Create a new CBC decrypter
-	mode := cipher.NewCBCDecrypter(block, encData.IV)
-	plaintext := make([]byte, len(encData.Data))
-	mode.CryptBlocks(plaintext, encData.Data)
-
-	// Unpad the data
-	plaintext = unpadData(plaintext)
-
-	return plaintext, nil
-}
-
 // decryptCTR decrypts data using CTR mode
 func (e *Encryptor) decryptCTR(encData *EncryptedData, block cipher.Block) ([]byte, error) {
 	// Check IV size
@@ -414,31 +336,6 @@ func (e *Encryptor) decryptCTR(encData *EncryptedData, block cipher.Block) ([]by
 	stream.XORKeyStream(plaintext, encData.Data)
 
 	return plaintext, nil
-}
-
-// padData pads data to a multiple of blockSize using PKCS#7 padding
-func padData(data []byte, blockSize int) []byte {
-	padLength := blockSize - (len(data) % blockSize)
-	padding := make([]byte, padLength)
-	for i := range padding {
-		padding[i] = byte(padLength)
-	}
-	return append(data, padding...)
-}
-
-// unpadData removes PKCS#7 padding from data
-func unpadData(data []byte) []byte {
-	if len(data) == 0 {
-		return data
-	}
-
-	padLength := int(data[len(data)-1])
-	if padLength > len(data) {
-		// Invalid padding, return data as is
-		return data
-	}
-
-	return data[:len(data)-padLength]
 }
 
 // GenerateRandomKey generates a random key of the specified length

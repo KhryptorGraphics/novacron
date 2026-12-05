@@ -14,8 +14,10 @@ ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-}
 # Copy package.json and package-lock.json
 COPY frontend/package.json frontend/package-lock.json* ./
 
-# Install dependencies
-RUN npm ci
+# Install dependencies without lifecycle scripts: sharp, unrs-resolver and
+# the Next.js compiler come as prebuilt optional packages, and puppeteer's
+# browser download and msw's worker copy are not used by the build.
+RUN npm ci --ignore-scripts
 
 # Copy source code
 COPY frontend/ ./

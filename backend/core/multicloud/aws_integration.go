@@ -112,29 +112,18 @@ func NewAWSIntegration(cfg AWSConfig) (*AWSIntegration, error) {
 	}
 
 	// Load AWS SDK configuration
-	var awsCfg aws.Config
-	var err error
-
-	if cfg.Endpoint != "" {
-		// Custom endpoint (LocalStack, etc.)
-		awsCfg, err = config.LoadDefaultConfig(ctx,
-			config.WithRegion(cfg.Region),
-			config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
-				cfg.AccessKeyID,
-				cfg.SecretAccessKey,
-				cfg.SessionToken,
-			)),
-		)
-	} else {
-		// Standard AWS configuration
-		awsCfg, err = config.LoadDefaultConfig(ctx,
-			config.WithRegion(cfg.Region),
-			config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
-				cfg.AccessKeyID,
-				cfg.SecretAccessKey,
-				cfg.SessionToken,
-			)),
-		)
+	awsCfg, err := config.LoadDefaultConfig(ctx,
+		config.WithRegion(cfg.Region),
+		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
+			cfg.AccessKeyID,
+			cfg.SecretAccessKey,
+			cfg.SessionToken,
+		)),
+	)
+	if err == nil && cfg.Endpoint != "" {
+		// Custom endpoint (LocalStack, etc.): every service client built from
+		// awsCfg sends its requests there.
+		awsCfg.BaseEndpoint = aws.String(cfg.Endpoint)
 	}
 
 	if err != nil {

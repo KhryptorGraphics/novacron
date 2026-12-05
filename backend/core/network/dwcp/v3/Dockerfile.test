@@ -11,25 +11,29 @@ RUN apk add --no-cache \
     make \
     git
 
-# Set working directory
-WORKDIR /app
+# Tests run as uid 1000 (the usual owner of the bind-mounted test-results
+# directory), which owns the module tree, the module cache it downloads and
+# its own build cache.
+RUN adduser -D -u 1000 tester \
+    && mkdir -p /app/backend/core /app/test-results \
+    && chown -R tester:tester /app
+USER tester
 
-# Copy go module files
-COPY go.mod go.sum* ./
+# dwcp/v3 belongs to the backend/core module, which has no replace targets:
+# copy only that module, never the whole build context.
+WORKDIR /app/backend/core
+COPY --chown=tester:tester backend/core/go.mod backend/core/go.sum ./
 
 # Download dependencies
 RUN go mod download || true
 
 # Copy source code
-COPY . .
+COPY --chown=tester:tester backend/core/ ./
 
 # Set environment variables
 ENV CGO_ENABLED=1
 ENV GOOS=linux
 ENV GOARCH=amd64
-
-# Create output directory
-RUN mkdir -p /app/test-results
 
 # Default command: run all tests with coverage
 CMD ["sh", "-c", "\

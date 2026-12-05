@@ -567,7 +567,7 @@ const SettingsScreen: React.FC = () => {
   const [refreshInterval, setRefreshInterval] = useState('30');
 
   useEffect(() => {
-    loadSettings();
+    void loadSettings();
   }, []);
 
   const loadSettings = async () => {

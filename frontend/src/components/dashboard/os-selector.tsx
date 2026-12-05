@@ -99,7 +99,7 @@ export function OSSelector({ value, onChange, className }: OSSelectorProps) {
       }
     };
     
-    fetchImages();
+    void fetchImages();
   }, []);
 
   return (

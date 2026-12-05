@@ -439,7 +439,7 @@ export default function NetworkPage() {
                   id="network-cidr"
                   value={networkForm.cidr}
                   onChange={(event) => setNetworkForm((current) => ({ ...current, cidr: event.target.value }))}
-                  placeholder="192.168.10.0/24"
+                  placeholder="192.0.2.0/24"
                 />
               </div>
               <div className="space-y-2">
@@ -448,7 +448,7 @@ export default function NetworkPage() {
                   id="network-gateway"
                   value={networkForm.gateway}
                   onChange={(event) => setNetworkForm((current) => ({ ...current, gateway: event.target.value }))}
-                  placeholder="192.168.10.1"
+                  placeholder="192.0.2.1"
                 />
               </div>
               <div className="grid grid-cols-2 gap-4">
@@ -548,7 +548,7 @@ export default function NetworkPage() {
                   id="interface-ip"
                   value={interfaceForm.ipAddress}
                   onChange={(event) => setInterfaceForm((current) => ({ ...current, ipAddress: event.target.value }))}
-                  placeholder="192.168.10.15"
+                  placeholder="192.0.2.15"
                 />
               </div>
             </div>

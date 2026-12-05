@@ -35,8 +35,10 @@ export const HeatmapChart: React.FC<HeatmapProps> = ({
   yAxisLabel = 'Resource',
 }) => {
   // Process data to get unique resources and timestamps
-  const resources = Array.from(new Set(data.map(d => d.resourceId))).sort();
-  const timestamps = Array.from(new Set(data.map(d => d.timestamp))).sort();
+  const resources = Array.from(new Set(data.map(d => d.resourceId))).sort((a, b) => a.localeCompare(b));
+  const timestamps = Array.from(new Set(data.map(d => d.timestamp))).sort(
+    (a, b) => new Date(a).getTime() - new Date(b).getTime(),
+  );
   
   // Find min and max values for color scaling
   const values = data.map(d => d.value);

@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/khryptorgraphics/novacron/backend/core/network/ovs"
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 )
 
 // TopologyDiscoveryEngine discovers and maintains network topology
@@ -608,7 +609,7 @@ func (tde *TopologyDiscoveryEngine) performFullDiscovery(ctx context.Context) er
 // discoverLocalSystem discovers the local system and its properties
 func (tde *TopologyDiscoveryEngine) discoverLocalSystem() error {
 	// Get hostname
-	hostname, err := exec.Command("hostname").Output()
+	hostname, err := exec.Command(netutil.FixedPath("hostname")).Output()
 	if err != nil {
 		return fmt.Errorf("failed to get hostname: %w", err)
 	}
@@ -620,7 +621,7 @@ func (tde *TopologyDiscoveryEngine) discoverLocalSystem() error {
 	properties := NodeProperties{}
 	
 	// OS information
-	if osInfo, err := exec.Command("uname", "-a").Output(); err == nil {
+	if osInfo, err := exec.Command(netutil.FixedPath("uname"), "-a").Output(); err == nil {
 		properties.OSName = strings.TrimSpace(string(osInfo))
 	}
 	
@@ -717,7 +718,7 @@ func (tde *TopologyDiscoveryEngine) discoverOVSInfrastructure() error {
 // discoverNetworkInterfaces discovers network interfaces on the local system
 func (tde *TopologyDiscoveryEngine) discoverNetworkInterfaces() error {
 	// Get interface list
-	cmd := exec.Command("ip", "link", "show")
+	cmd := exec.Command(netutil.FixedPath("ip"), "link", "show")
 	output, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("failed to get interface list: %w", err)
@@ -782,7 +783,7 @@ func (tde *TopologyDiscoveryEngine) parseInterfaceLine(line string) error {
 // getInterfaceDetails gets detailed information about an interface
 func (tde *TopologyDiscoveryEngine) getInterfaceDetails(iface *NetworkInterface) error {
 	// Get MAC address
-	cmd := exec.Command("ip", "link", "show", iface.Name)
+	cmd := exec.Command(netutil.FixedPath("ip"), "link", "show", iface.Name)
 	output, err := cmd.Output()
 	if err == nil {
 		if mac := tde.extractMACAddress(string(output)); mac != "" {
@@ -791,7 +792,7 @@ func (tde *TopologyDiscoveryEngine) getInterfaceDetails(iface *NetworkInterface)
 	}
 	
 	// Get IP addresses
-	cmd = exec.Command("ip", "addr", "show", iface.Name)
+	cmd = exec.Command(netutil.FixedPath("ip"), "addr", "show", iface.Name)
 	output, err = cmd.Output()
 	if err == nil {
 		iface.IPAddresses = tde.extractIPAddresses(string(output))
@@ -803,7 +804,7 @@ func (tde *TopologyDiscoveryEngine) getInterfaceDetails(iface *NetworkInterface)
 // discoverSubnets discovers network subnets
 func (tde *TopologyDiscoveryEngine) discoverSubnets() error {
 	// Get routing table to discover connected subnets
-	cmd := exec.Command("ip", "route", "show")
+	cmd := exec.Command(netutil.FixedPath("ip"), "route", "show")
 	output, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("failed to get routing table: %w", err)
@@ -877,7 +878,7 @@ func (tde *TopologyDiscoveryEngine) performLLDPDiscovery() error {
 	}
 	
 	// Get LLDP neighbors
-	cmd := exec.Command("lldpctl", "-f", "xml")
+	cmd := exec.Command(netutil.FixedPath("lldpctl"), "-f", "xml")
 	output, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("failed to run lldpctl: %w", err)
@@ -894,7 +895,7 @@ func (tde *TopologyDiscoveryEngine) performARPDiscovery() error {
 	log.Println("Performing ARP-based discovery")
 	
 	// Get ARP table
-	cmd := exec.Command("ip", "neigh", "show")
+	cmd := exec.Command(netutil.FixedPath("ip"), "neigh", "show")
 	output, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("failed to get ARP table: %w", err)

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 )
 
 type QoSPolicy struct {
@@ -205,7 +206,7 @@ func NewTrafficShaper(logger *zap.Logger) *TrafficShaper {
 		interfaces: make(map[string]*InterfaceShaper),
 		logger:     logger,
 		runTC: func(args ...string) error {
-			return exec.Command("tc", args...).Run()
+			return exec.Command(netutil.FixedPath("tc"), args...).Run()
 		},
 	}
 }

@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 )
 
 // dockerNameUnsafe matches any char not allowed in a docker container name
@@ -98,7 +100,7 @@ func (d *ContainerDriver) Create(ctx context.Context, config VMConfig) (string, 
 	}
 
 	// Run the command
-	cmd := exec.CommandContext(ctx, "docker", args...)
+	cmd := exec.CommandContext(ctx, netutil.FixedPath("docker"), args...)
 	output, err := cmd.CombinedOutput()
 
 	if err != nil {
@@ -114,7 +116,7 @@ func (d *ContainerDriver) Create(ctx context.Context, config VMConfig) (string, 
 func (d *ContainerDriver) Start(ctx context.Context, vmID string) error {
 	log.Printf("Starting container VM %s", vmID)
 
-	cmd := exec.CommandContext(ctx, "docker", "start", vmID)
+	cmd := exec.CommandContext(ctx, netutil.FixedPath("docker"), "start", vmID)
 	output, err := cmd.CombinedOutput()
 
 	if err != nil {
@@ -129,7 +131,7 @@ func (d *ContainerDriver) Start(ctx context.Context, vmID string) error {
 func (d *ContainerDriver) Stop(ctx context.Context, vmID string) error {
 	log.Printf("Stopping container VM %s", vmID)
 
-	cmd := exec.CommandContext(ctx, "docker", "stop", vmID)
+	cmd := exec.CommandContext(ctx, netutil.FixedPath("docker"), "stop", vmID)
 	output, err := cmd.CombinedOutput()
 
 	if err != nil {
@@ -147,7 +149,7 @@ func (d *ContainerDriver) Delete(ctx context.Context, vmID string) error {
 	// Stop the container first to ensure it's not running
 	_ = d.Stop(ctx, vmID) // Ignore error, it might already be stopped
 
-	cmd := exec.CommandContext(ctx, "docker", "rm", "-f", vmID)
+	cmd := exec.CommandContext(ctx, netutil.FixedPath("docker"), "rm", "-f", vmID)
 	output, err := cmd.CombinedOutput()
 
 	if err != nil {
@@ -162,7 +164,7 @@ func (d *ContainerDriver) Delete(ctx context.Context, vmID string) error {
 func (d *ContainerDriver) GetStatus(ctx context.Context, vmID string) (State, error) {
 	log.Printf("Getting status of container VM %s", vmID)
 
-	cmd := exec.CommandContext(ctx, "docker", "inspect", "-f", "{{.State.Status}}", vmID)
+	cmd := exec.CommandContext(ctx, netutil.FixedPath("docker"), "inspect", "-f", "{{.State.Status}}", vmID)
 	output, err := cmd.CombinedOutput()
 
 	if err != nil {
@@ -206,7 +208,7 @@ func (d *ContainerDriver) GetInfo(ctx context.Context, vmID string) (*VMInfo, er
 	// below. (The prior template used .State.MemoryStats/.CPUStats — those are
 	// `docker stats` fields, invalid in `docker inspect`, so inspect always errored.)
 	inspectFormat := `{{.Config.Image}}|{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}|{{.HostConfig.CpuShares}}|{{.HostConfig.Memory}}`
-	cmd := exec.CommandContext(ctx, "docker", "inspect", "-f", inspectFormat, vmID)
+	cmd := exec.CommandContext(ctx, netutil.FixedPath("docker"), "inspect", "-f", inspectFormat, vmID)
 	output, err := cmd.CombinedOutput()
 
 	if err != nil {
@@ -238,7 +240,7 @@ func (d *ContainerDriver) GetInfo(ctx context.Context, vmID string) (*VMInfo, er
 
 	// Get container stats for more accurate resource usage
 	if status == StateRunning {
-		statsCmd := exec.CommandContext(ctx, "docker", "stats", "--no-stream", "--format",
+		statsCmd := exec.CommandContext(ctx, netutil.FixedPath("docker"), "stats", "--no-stream", "--format",
 			"{{.CPUPerc}}|{{.MemUsage}}|{{.NetIO}}|{{.BlockIO}}", vmID)
 		statsOutput, statsErr := statsCmd.CombinedOutput()
 
@@ -277,7 +279,7 @@ func (d *ContainerDriver) GetMetrics(ctx context.Context, vmID string) (*VMInfo,
 
 // ListVMs lists all container VMs
 func (d *ContainerDriver) ListVMs(ctx context.Context) ([]VMInfo, error) {
-	cmd := exec.CommandContext(ctx, "docker", "ps", "-a", "--format", "{{.ID}}|{{.Names}}|{{.Status}}")
+	cmd := exec.CommandContext(ctx, netutil.FixedPath("docker"), "ps", "-a", "--format", "{{.ID}}|{{.Names}}|{{.Status}}")
 	output, err := cmd.CombinedOutput()
 
 	if err != nil {
@@ -348,7 +350,7 @@ func (d *ContainerDriver) SupportsMigrate() bool {
 func (d *ContainerDriver) Pause(ctx context.Context, vmID string) error {
 	log.Printf("Pausing container VM %s", vmID)
 
-	cmd := exec.CommandContext(ctx, "docker", "pause", vmID)
+	cmd := exec.CommandContext(ctx, netutil.FixedPath("docker"), "pause", vmID)
 	output, err := cmd.CombinedOutput()
 
 	if err != nil {
@@ -363,7 +365,7 @@ func (d *ContainerDriver) Pause(ctx context.Context, vmID string) error {
 func (d *ContainerDriver) Resume(ctx context.Context, vmID string) error {
 	log.Printf("Resuming container VM %s", vmID)
 
-	cmd := exec.CommandContext(ctx, "docker", "unpause", vmID)
+	cmd := exec.CommandContext(ctx, netutil.FixedPath("docker"), "unpause", vmID)
 	output, err := cmd.CombinedOutput()
 
 	if err != nil {

@@ -100,7 +100,7 @@ export function StepIndicator({
               <motion.h3
                 className={cn(
                   'font-medium transition-colors duration-300',
-                  variant === 'horizontal' ? 'text-sm' : 'text-sm',
+                  'text-sm',
                   isCompleted && 'text-green-700 dark:text-green-400',
                   isCurrent && 'text-blue-700 dark:text-blue-400',
                   isUpcoming && 'text-gray-500 dark:text-gray-400'

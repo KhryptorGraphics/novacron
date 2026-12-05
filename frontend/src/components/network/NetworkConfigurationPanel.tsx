@@ -122,11 +122,11 @@ const NetworkConfigurationPanel: React.FC = () => {
   // Form states
   const [newNetwork, setNewNetwork] = useState({
     name: '',
-    cidr: '10.0.0.0/24',
+    cidr: '192.0.2.0/24',
     vlan: 100,
     type: 'overlay',
     dhcp: true,
-    dns: ['8.8.8.8', '8.8.4.4'],
+    dns: ['192.0.2.53', '192.0.2.54'],
     mtu: 1500
   });
 
@@ -147,49 +147,49 @@ const NetworkConfigurationPanel: React.FC = () => {
       {
         id: 'net-001',
         name: 'Production Network',
-        cidr: '10.0.0.0/16',
+        cidr: '198.51.100.0/24',
         vlan: 100,
         type: 'overlay',
         status: 'active',
         subnets: [
-          { id: 'sub-001', name: 'Web Tier', cidr: '10.0.1.0/24', available: 200, used: 54, gateway: '10.0.1.1' },
-          { id: 'sub-002', name: 'App Tier', cidr: '10.0.2.0/24', available: 200, used: 32, gateway: '10.0.2.1' },
-          { id: 'sub-003', name: 'DB Tier', cidr: '10.0.3.0/24', available: 200, used: 12, gateway: '10.0.3.1' }
+          { id: 'sub-001', name: 'Web Tier', cidr: '198.51.100.0/26', available: 61, used: 54, gateway: '198.51.100.1' },
+          { id: 'sub-002', name: 'App Tier', cidr: '198.51.100.64/26', available: 61, used: 32, gateway: '198.51.100.65' },
+          { id: 'sub-003', name: 'DB Tier', cidr: '198.51.100.128/26', available: 61, used: 12, gateway: '198.51.100.129' }
         ],
         connectedVMs: 98,
-        gateway: '10.0.0.1',
+        gateway: '198.51.100.254',
         dhcp: true,
-        dns: ['10.0.0.2', '10.0.0.3'],
+        dns: ['198.51.100.252', '198.51.100.253'],
         mtu: 1500
       },
       {
         id: 'net-002',
         name: 'Development Network',
-        cidr: '172.16.0.0/16',
+        cidr: '192.0.2.0/24',
         vlan: 200,
         type: 'bridged',
         status: 'active',
         subnets: [
-          { id: 'sub-004', name: 'Dev Subnet', cidr: '172.16.1.0/24', available: 200, used: 25, gateway: '172.16.1.1' }
+          { id: 'sub-004', name: 'Dev Subnet', cidr: '192.0.2.128/25', available: 125, used: 25, gateway: '192.0.2.129' }
         ],
         connectedVMs: 25,
-        gateway: '172.16.0.1',
+        gateway: '192.0.2.1',
         dhcp: true,
-        dns: ['8.8.8.8', '8.8.4.4'],
+        dns: ['192.0.2.53', '192.0.2.54'],
         mtu: 1500
       },
       {
         id: 'net-003',
         name: 'DMZ Network',
-        cidr: '192.168.1.0/24',
+        cidr: '203.0.113.0/24',
         vlan: 300,
         type: 'isolated',
         status: 'active',
         subnets: [],
         connectedVMs: 5,
-        gateway: '192.168.1.1',
+        gateway: '203.0.113.1',
         dhcp: false,
-        dns: ['1.1.1.1'],
+        dns: ['203.0.113.53'],
         mtu: 1500
       }
     ];
@@ -203,7 +203,7 @@ const NetworkConfigurationPanel: React.FC = () => {
         action: 'allow',
         protocol: 'tcp',
         source: 'any',
-        destination: '10.0.1.0/24',
+        destination: '198.51.100.0/26',
         port: '80',
         priority: 100,
         hits: 125432
@@ -216,7 +216,7 @@ const NetworkConfigurationPanel: React.FC = () => {
         action: 'allow',
         protocol: 'tcp',
         source: 'any',
-        destination: '10.0.1.0/24',
+        destination: '198.51.100.0/26',
         port: '443',
         priority: 101,
         hits: 543211
@@ -229,7 +229,7 @@ const NetworkConfigurationPanel: React.FC = () => {
         action: 'deny',
         protocol: 'tcp',
         source: '0.0.0.0/0',
-        destination: '10.0.0.0/16',
+        destination: '198.51.100.0/24',
         port: '22',
         priority: 50,
         hits: 8923
@@ -241,8 +241,8 @@ const NetworkConfigurationPanel: React.FC = () => {
         direction: 'inbound',
         action: 'allow',
         protocol: 'any',
-        source: '10.0.0.0/8',
-        destination: '10.0.0.0/8',
+        source: '198.51.100.0/24',
+        destination: '198.51.100.0/24',
         port: 'any',
         priority: 200,
         hits: 9876543
@@ -256,12 +256,12 @@ const NetworkConfigurationPanel: React.FC = () => {
         type: 'layer7',
         algorithm: 'round-robin',
         status: 'active',
-        vip: '10.0.0.100',
+        vip: '198.51.100.200',
         port: 443,
         backends: [
-          { id: 'be-001', ip: '10.0.1.10', port: 443, weight: 1, status: 'healthy', activeConnections: 234 },
-          { id: 'be-002', ip: '10.0.1.11', port: 443, weight: 1, status: 'healthy', activeConnections: 189 },
-          { id: 'be-003', ip: '10.0.1.12', port: 443, weight: 1, status: 'unhealthy', activeConnections: 0 }
+          { id: 'be-001', ip: '198.51.100.10', port: 443, weight: 1, status: 'healthy', activeConnections: 234 },
+          { id: 'be-002', ip: '198.51.100.11', port: 443, weight: 1, status: 'healthy', activeConnections: 189 },
+          { id: 'be-003', ip: '198.51.100.12', port: 443, weight: 1, status: 'unhealthy', activeConnections: 0 }
         ],
         healthCheck: {
           enabled: true,
@@ -278,11 +278,11 @@ const NetworkConfigurationPanel: React.FC = () => {
         type: 'layer4',
         algorithm: 'least-connections',
         status: 'active',
-        vip: '10.0.3.100',
+        vip: '198.51.100.150',
         port: 5432,
         backends: [
-          { id: 'be-004', ip: '10.0.3.10', port: 5432, weight: 2, status: 'healthy', activeConnections: 45 },
-          { id: 'be-005', ip: '10.0.3.11', port: 5432, weight: 1, status: 'healthy', activeConnections: 23 }
+          { id: 'be-004', ip: '198.51.100.140', port: 5432, weight: 2, status: 'healthy', activeConnections: 45 },
+          { id: 'be-005', ip: '198.51.100.141', port: 5432, weight: 1, status: 'healthy', activeConnections: 23 }
         ],
         healthCheck: {
           enabled: true,
@@ -296,9 +296,9 @@ const NetworkConfigurationPanel: React.FC = () => {
     ];
 
     const mockFlows: NetworkFlow[] = [
-      { source: '10.0.1.10', destination: '10.0.3.10', protocol: 'TCP', port: 5432, bytes: 1024000, packets: 1500, timestamp: '2024-03-21T10:30:00Z' },
-      { source: '192.168.1.5', destination: '10.0.1.10', protocol: 'TCP', port: 443, bytes: 512000, packets: 800, timestamp: '2024-03-21T10:31:00Z' },
-      { source: '10.0.2.15', destination: '10.0.3.11', protocol: 'TCP', port: 5432, bytes: 2048000, packets: 2300, timestamp: '2024-03-21T10:32:00Z' }
+      { source: '198.51.100.10', destination: '198.51.100.140', protocol: 'TCP', port: 5432, bytes: 1024000, packets: 1500, timestamp: '2024-03-21T10:30:00Z' },
+      { source: '203.0.113.5', destination: '198.51.100.10', protocol: 'TCP', port: 443, bytes: 512000, packets: 800, timestamp: '2024-03-21T10:31:00Z' },
+      { source: '198.51.100.79', destination: '198.51.100.141', protocol: 'TCP', port: 5432, bytes: 2048000, packets: 2300, timestamp: '2024-03-21T10:32:00Z' }
     ];
 
     setNetworks(mockNetworks);
@@ -879,7 +879,7 @@ const NetworkConfigurationPanel: React.FC = () => {
                   id="cidr"
                   value={newNetwork.cidr}
                   onChange={(e) => setNewNetwork({ ...newNetwork, cidr: e.target.value })}
-                  placeholder="10.0.0.0/24"
+                  placeholder="192.0.2.0/24"
                 />
               </div>
               <div className="space-y-2">
@@ -1021,7 +1021,7 @@ const NetworkConfigurationPanel: React.FC = () => {
                   id="destination"
                   value={newRule.destination}
                   onChange={(e) => setNewRule({ ...newRule, destination: e.target.value })}
-                  placeholder="10.0.0.0/16 or any"
+                  placeholder="198.51.100.0/24 or any"
                 />
               </div>
             </div>

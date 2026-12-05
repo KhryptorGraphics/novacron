@@ -29,7 +29,7 @@ export default function TwoFactorSettings() {
   const { toast } = useToast();
 
   useEffect(() => {
-    loadStatus();
+    void loadStatus();
   }, []);
 
   const loadStatus = async () => {

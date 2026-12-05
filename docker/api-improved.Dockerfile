@@ -38,6 +38,9 @@ COPY --from=builder /app/backend/cmd/api-server/api-server /api-server
 ENV TZ=UTC
 ENV GIN_MODE=release
 
+# Run as an unprivileged numeric uid (scratch has no /etc/passwd)
+USER 65532:65532
+
 # Expose port
 EXPOSE 8090
 

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 )
 
 // BridgeType represents different types of OVS bridges
@@ -269,7 +270,7 @@ func (bm *BridgeManager) checkOVSAvailability() error {
 	}
 
 	// Test ovs-vsctl connectivity
-	cmd := exec.Command("ovs-vsctl", "show")
+	cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "show")
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("cannot connect to OVS database: %w", err)
 	}
@@ -288,7 +289,7 @@ func (bm *BridgeManager) CreateBridge(ctx context.Context, name string, bridgeTy
 	}
 
 	// Create the bridge using ovs-vsctl
-	cmd := exec.Command("ovs-vsctl", "add-br", name)
+	cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "add-br", name)
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("failed to create bridge %s: %w", name, err)
 	}
@@ -347,7 +348,7 @@ func (bm *BridgeManager) configureBridge(bridge *Bridge) error {
 	if len(bridge.Controller) > 0 {
 		args := []string{"set-controller", name}
 		args = append(args, bridge.Controller...)
-		cmd := exec.Command("ovs-vsctl", args...)
+		cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), args...)
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("failed to set controller: %w", err)
 		}
@@ -356,7 +357,7 @@ func (bm *BridgeManager) configureBridge(bridge *Bridge) error {
 	// Set protocols
 	if len(bridge.Protocols) > 0 {
 		protocols := strings.Join(bridge.Protocols, ",")
-		cmd := exec.Command("ovs-vsctl", "set", "bridge", name,
+		cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "set", "bridge", name,
 			fmt.Sprintf("protocols=%s", protocols))
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("failed to set protocols: %w", err)
@@ -365,7 +366,7 @@ func (bm *BridgeManager) configureBridge(bridge *Bridge) error {
 
 	// Set fail mode
 	if bm.config.FailMode != "" {
-		cmd := exec.Command("ovs-vsctl", "set-fail-mode", name, bm.config.FailMode)
+		cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "set-fail-mode", name, bm.config.FailMode)
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("failed to set fail mode: %w", err)
 		}
@@ -373,14 +374,14 @@ func (bm *BridgeManager) configureBridge(bridge *Bridge) error {
 
 	// Enable/disable STP/RSTP
 	if bm.config.EnableSTP {
-		cmd := exec.Command("ovs-vsctl", "set", "bridge", name, "stp_enable=true")
+		cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "set", "bridge", name, "stp_enable=true")
 		if err := cmd.Run(); err != nil {
 			log.Printf("Warning: Failed to enable STP on bridge %s: %v", name, err)
 		}
 	}
 
 	if bm.config.EnableRSTP {
-		cmd := exec.Command("ovs-vsctl", "set", "bridge", name, "rstp_enable=true")
+		cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "set", "bridge", name, "rstp_enable=true")
 		if err := cmd.Run(); err != nil {
 			log.Printf("Warning: Failed to enable RSTP on bridge %s: %v", name, err)
 		}
@@ -388,7 +389,7 @@ func (bm *BridgeManager) configureBridge(bridge *Bridge) error {
 
 	// Apply custom options
 	for key, value := range bridge.Options {
-		cmd := exec.Command("ovs-vsctl", "set", "bridge", name, fmt.Sprintf("%s=%s", key, value))
+		cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "set", "bridge", name, fmt.Sprintf("%s=%s", key, value))
 		if err := cmd.Run(); err != nil {
 			log.Printf("Warning: Failed to set option %s=%s on bridge %s: %v", key, value, name, err)
 		}
@@ -427,7 +428,7 @@ func (bm *BridgeManager) DeleteBridge(ctx context.Context, name string) error {
 
 // deleteBridgeFromOVS removes bridge from OVS
 func (bm *BridgeManager) deleteBridgeFromOVS(name string) error {
-	cmd := exec.Command("ovs-vsctl", "--if-exists", "del-br", name)
+	cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "--if-exists", "del-br", name)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to delete bridge: %w", err)
 	}
@@ -507,7 +508,7 @@ func (bm *BridgeManager) addPortToOVS(bridgeName, portName string, portType Port
 		}
 	}
 
-	cmd := exec.Command("ovs-vsctl", args...)
+	cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), args...)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to add port: %w", err)
 	}
@@ -541,7 +542,7 @@ func (bm *BridgeManager) DeletePort(ctx context.Context, bridgeName, portName st
 	}
 
 	// Remove from OVS
-	cmd := exec.Command("ovs-vsctl", "del-port", bridgeName, portName)
+	cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "del-port", bridgeName, portName)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to delete port from OVS: %w", err)
 	}
@@ -575,7 +576,7 @@ func (bm *BridgeManager) AddFlowRule(ctx context.Context, bridgeName string, rul
 	ruleStr := bm.flowRuleToString(rule)
 
 	// Add rule to OVS
-	cmd := exec.Command("ovs-ofctl", "add-flow", bridgeName, ruleStr)
+	cmd := exec.Command(netutil.FixedPath("ovs-ofctl"), "add-flow", bridgeName, ruleStr)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to add flow rule: %w", err)
 	}
@@ -752,13 +753,13 @@ func (bm *BridgeManager) DeleteFlowRule(ctx context.Context, bridgeName, ruleID 
 	// Delete from OVS (use cookie to identify the rule)
 	var cmd *exec.Cmd
 	if ruleToDelete.Cookie > 0 {
-		cmd = exec.Command("ovs-ofctl", "del-flows", bridgeName,
+		cmd = exec.Command(netutil.FixedPath("ovs-ofctl"), "del-flows", bridgeName,
 			fmt.Sprintf("cookie=%d/-1", ruleToDelete.Cookie))
 	} else {
 		// Delete by match criteria if no cookie
 		matchStr := bm.flowMatchToString(ruleToDelete.Match)
 		if matchStr != "" {
-			cmd = exec.Command("ovs-ofctl", "del-flows", bridgeName, matchStr)
+			cmd = exec.Command(netutil.FixedPath("ovs-ofctl"), "del-flows", bridgeName, matchStr)
 		} else {
 			log.Printf("Warning: Cannot identify flow rule %s for deletion", ruleID)
 			return nil
@@ -777,7 +778,7 @@ func (bm *BridgeManager) DeleteFlowRule(ctx context.Context, bridgeName, ruleID 
 
 // deleteAllFlowRules removes all flow rules from a bridge
 func (bm *BridgeManager) deleteAllFlowRules(bridgeName string) error {
-	cmd := exec.Command("ovs-ofctl", "del-flows", bridgeName)
+	cmd := exec.Command(netutil.FixedPath("ovs-ofctl"), "del-flows", bridgeName)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to delete all flow rules: %w", err)
 	}
@@ -820,7 +821,7 @@ func (bm *BridgeManager) ListBridges() []*Bridge {
 // loadExistingBridges loads bridges that already exist in OVS
 func (bm *BridgeManager) loadExistingBridges() error {
 	// Get list of bridges from OVS
-	cmd := exec.Command("ovs-vsctl", "list-br")
+	cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "list-br")
 	output, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("failed to list bridges: %w", err)
@@ -912,7 +913,7 @@ func (bm *BridgeManager) loadBridgeDetails(name string) (*Bridge, error) {
 // Helper functions to get bridge information from OVS
 
 func (bm *BridgeManager) getBridgeUUID(name string) (string, error) {
-	cmd := exec.Command("ovs-vsctl", "get", "bridge", name, "_uuid")
+	cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "get", "bridge", name, "_uuid")
 	output, err := cmd.Output()
 	if err != nil {
 		return "", err
@@ -921,7 +922,7 @@ func (bm *BridgeManager) getBridgeUUID(name string) (string, error) {
 }
 
 func (bm *BridgeManager) getBridgeDatapathID(name string) (string, error) {
-	cmd := exec.Command("ovs-vsctl", "get", "bridge", name, "datapath_id")
+	cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "get", "bridge", name, "datapath_id")
 	output, err := cmd.Output()
 	if err != nil {
 		return "", err
@@ -930,7 +931,7 @@ func (bm *BridgeManager) getBridgeDatapathID(name string) (string, error) {
 }
 
 func (bm *BridgeManager) getBridgeControllers(name string) ([]string, error) {
-	cmd := exec.Command("ovs-vsctl", "get-controller", name)
+	cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "get-controller", name)
 	output, err := cmd.Output()
 	if err != nil {
 		return nil, err
@@ -945,7 +946,7 @@ func (bm *BridgeManager) getBridgeControllers(name string) ([]string, error) {
 }
 
 func (bm *BridgeManager) getBridgeProtocols(name string) ([]string, error) {
-	cmd := exec.Command("ovs-vsctl", "get", "bridge", name, "protocols")
+	cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "get", "bridge", name, "protocols")
 	output, err := cmd.Output()
 	if err != nil {
 		return nil, err
@@ -966,7 +967,7 @@ func (bm *BridgeManager) getBridgeProtocols(name string) ([]string, error) {
 
 func (bm *BridgeManager) loadBridgePorts(name string) ([]Port, error) {
 	// Get list of ports
-	cmd := exec.Command("ovs-vsctl", "list-ports", name)
+	cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "list-ports", name)
 	output, err := cmd.Output()
 	if err != nil {
 		return nil, err
@@ -1030,7 +1031,7 @@ func (bm *BridgeManager) loadPortDetails(bridgeName, portName string) (*Port, er
 }
 
 func (bm *BridgeManager) getPortUUID(portName string) (string, error) {
-	cmd := exec.Command("ovs-vsctl", "get", "port", portName, "_uuid")
+	cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "get", "port", portName, "_uuid")
 	output, err := cmd.Output()
 	if err != nil {
 		return "", err
@@ -1039,7 +1040,7 @@ func (bm *BridgeManager) getPortUUID(portName string) (string, error) {
 }
 
 func (bm *BridgeManager) getPortOfPort(bridgeName, portName string) (int, error) {
-	cmd := exec.Command("ovs-vsctl", "get", "interface", portName, "ofport")
+	cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "get", "interface", portName, "ofport")
 	output, err := cmd.Output()
 	if err != nil {
 		return 0, err
@@ -1055,7 +1056,7 @@ func (bm *BridgeManager) getPortOfPort(bridgeName, portName string) (int, error)
 }
 
 func (bm *BridgeManager) getPortType(portName string) (PortType, error) {
-	cmd := exec.Command("ovs-vsctl", "get", "interface", portName, "type")
+	cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "get", "interface", portName, "type")
 	output, err := cmd.Output()
 	if err != nil {
 		return PortTypePhysical, nil
@@ -1118,7 +1119,7 @@ func (bm *BridgeManager) updateBridgeStatistics() {
 }
 
 func (bm *BridgeManager) getBridgeFlowCount(name string) (int, error) {
-	cmd := exec.Command("ovs-ofctl", "dump-flows", name, "-O", "OpenFlow13")
+	cmd := exec.Command(netutil.FixedPath("ovs-ofctl"), "dump-flows", name, "-O", "OpenFlow13")
 	output, err := cmd.Output()
 	if err != nil {
 		return 0, err

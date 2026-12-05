@@ -110,9 +110,14 @@ func sampleImageCompressionRatio(path string, maxBytes int64) (float64, int64, e
 }
 
 // vmDiskImagePath finds the VM's primary disk image (the KVM driver writes
-// <storage>/vms/<vmID>/disk.qcow2). Returns "" when absent.
+// <storage>/vms/<vmID>/disk.qcow2). Returns "" when absent or when vmID is not
+// a single path element.
 func vmDiskImagePath(storagePath, vmID string) string {
-	p := filepath.Join(storagePath, vmID, "disk.qcow2")
+	dir, err := safeJoin(storagePath, vmID)
+	if err != nil {
+		return ""
+	}
+	p := filepath.Join(dir, "disk.qcow2")
 	if _, err := os.Stat(p); err == nil {
 		return p
 	}
@@ -475,7 +480,7 @@ func registerFabricTransferRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *
 			if r, n, serr := sampleImageCompressionRatio(img, compressionSampleMaxBytes); serr == nil {
 				ratio, sampled = r, n
 			} else {
-				log.Printf("compression sample for %s failed: %v", req.VMID, serr)
+				log.Printf("compression sample for %s failed: %v", logSafe(req.VMID), serr)
 			}
 		}
 

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 )
 
 // ContainerdDriver implements VMDriver against a real containerd daemon by
@@ -88,7 +90,7 @@ func isContainerdReachable(address string) bool {
 // first use, so no explicit namespace setup is needed.
 func (d *ContainerdDriver) ctr(ctx context.Context, args ...string) ([]byte, error) {
 	full := append([]string{"-a", d.address, "-n", d.namespace}, args...)
-	cmd := exec.CommandContext(ctx, "ctr", full...)
+	cmd := exec.CommandContext(ctx, netutil.FixedPath("ctr"), full...)
 	return cmd.CombinedOutput()
 }
 

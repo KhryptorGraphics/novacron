@@ -31,10 +31,6 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
-function isFullAuthResponse(payload: AuthResponse | CurrentUserResponse): payload is AuthResponse {
-  return 'token' in payload;
-}
-
 function applyAuthPayload(
   payload: AuthResponse | CurrentUserResponse | null,
   setUser: (value: UserResponse | null) => void,
@@ -50,11 +46,7 @@ function applyAuthPayload(
     return;
   }
 
-  if (isFullAuthResponse(payload)) {
-    authService.setSession(payload);
-  } else {
-    authService.setSession(payload);
-  }
+  authService.setSession(payload);
 
   setUser(payload.user);
   setMemberships(payload.memberships || []);

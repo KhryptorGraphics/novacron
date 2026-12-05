@@ -58,7 +58,7 @@ export function RolePermissionManager() {
       }
     }
 
-    loadCatalog();
+    void loadCatalog();
     return () => {
       cancelled = true;
     };
@@ -76,7 +76,7 @@ export function RolePermissionManager() {
         permissionSet.add(permission);
       }
     }
-    return Array.from(permissionSet).sort();
+    return Array.from(permissionSet).sort((a, b) => a.localeCompare(b));
   }, [selectedRoleDefinitions]);
 
   const selectedPermissionDefinitions = useMemo(

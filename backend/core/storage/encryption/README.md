@@ -18,7 +18,6 @@ The encryption system provides multiple encryption algorithms and modes, allowin
 ### Encryption Modes
 
 - **GCM (Galois/Counter Mode)**: Authenticated encryption with associated data (AEAD)
-- **CBC (Cipher Block Chaining)**: Traditional block cipher mode
 - **CTR (Counter)**: Converts a block cipher into a stream cipher
 
 ### Security Features
@@ -113,7 +112,6 @@ Enum defining the available encryption algorithms:
 
 Enum defining encryption modes:
 - `EncryptionModeGCM`: Authenticated encryption with associated data
-- `EncryptionModeCBC`: Cipher Block Chaining mode
 - `EncryptionModeCTR`: Counter mode
 
 ### 4. EncryptedData
@@ -143,7 +141,7 @@ Structure containing encrypted data and metadata:
 ### Mode Selection
 
 - GCM is recommended for most use cases as it provides authenticated encryption
-- CBC requires proper padding and careful IV management
+- CBC is not supported: it is unauthenticated, so a payload or config naming `cbc` is rejected
 - CTR is fast but requires careful nonce management
 
 ### Nonce/IV Management
@@ -162,14 +160,6 @@ Structure containing encrypted data and metadata:
 config := encryption.DefaultEncryptionConfig()
 config.Algorithm = encryption.EncryptionAES256
 config.Mode = encryption.EncryptionModeGCM
-```
-
-#### AES-128 with CBC
-
-```go
-config := encryption.DefaultEncryptionConfig()
-config.Algorithm = encryption.EncryptionAES128
-config.Mode = encryption.EncryptionModeCBC
 ```
 
 #### ChaCha20
@@ -215,12 +205,6 @@ When using GCM mode:
 - Data authenticity is verified during decryption
 - Tampering will cause decryption to fail
 - Associated data can be included for additional verification
-
-### Padding
-
-For block cipher modes that require padding (CBC):
-- PKCS#7 padding is used
-- Padding is automatically handled during encryption/decryption
 
 ### Performance Optimization
 

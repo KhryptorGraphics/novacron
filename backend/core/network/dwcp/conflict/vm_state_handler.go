@@ -224,14 +224,9 @@ func (h *VMStateConflictHandler) ResolveNetworkConfig(local, remote *VMState) (m
 		merged[k] = v
 	}
 
-	// Overlay remote config
+	// Overlay remote config: remote wins for keys both sides set
 	for k, v := range remote.NetworkConfig {
-		if _, exists := merged[k]; !exists {
-			merged[k] = v
-		} else {
-			// For existing keys, prefer remote
-			merged[k] = v
-		}
+		merged[k] = v
 	}
 
 	return merged, nil

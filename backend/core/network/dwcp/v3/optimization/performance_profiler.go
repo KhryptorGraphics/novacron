@@ -3,6 +3,7 @@ package optimization
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +16,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
+
+// errPprofDisabled is returned by every profile writer unless the operator
+// opted in with NOVACRON_PPROF=1, whatever ProfilerConfig enables.
+var errPprofDisabled = errors.New("profiling disabled: set NOVACRON_PPROF=1 to enable")
+
+// pprofEnabled reports whether NOVACRON_PPROF=1 allows profiling.
+func pprofEnabled() bool { return os.Getenv("NOVACRON_PPROF") == "1" }
 
 // ProfilerConfig defines configuration for performance profiling.
 type ProfilerConfig struct {
@@ -341,6 +349,9 @@ func (p *PerformanceProfiler) StartCPUProfile() error {
 	if !p.config.EnableCPUProfile {
 		return fmt.Errorf("CPU profiling disabled")
 	}
+	if !pprofEnabled() {
+		return errPprofDisabled
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -390,6 +401,9 @@ func (p *PerformanceProfiler) WriteMemoryProfile() error {
 	if !p.config.EnableMemoryProfile {
 		return fmt.Errorf("memory profiling disabled")
 	}
+	if !pprofEnabled() {
+		return errPprofDisabled
+	}
 
 	filename := filepath.Join(p.config.ProfileOutputDir,
 		fmt.Sprintf("memory-%s.prof", time.Now().Format("20060102-150405")))
@@ -412,6 +426,9 @@ func (p *PerformanceProfiler) WriteMemoryProfile() error {
 func (p *PerformanceProfiler) WriteGoroutineProfile() error {
 	if !p.config.EnableGoroutineProfile {
 		return fmt.Errorf("goroutine profiling disabled")
+	}
+	if !pprofEnabled() {
+		return errPprofDisabled
 	}
 
 	filename := filepath.Join(p.config.ProfileOutputDir,

@@ -23,6 +23,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -406,5 +407,5 @@ func maybeMeterJobOnce(db *sql.DB, job *fabricJob, terminalStatus string, vmMana
 
 // isFiniteFloat guards against time arithmetic NaN/Inf.
 func isFiniteFloat(f float64) bool {
-	return f == f && f-f == 0 // NaN check + Inf check (Inf-Inf=NaN, Inf==Inf is true in Go)
+	return !math.IsNaN(f) && !math.IsInf(f, 0)
 }

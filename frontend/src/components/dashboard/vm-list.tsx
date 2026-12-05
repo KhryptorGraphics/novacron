@@ -604,7 +604,7 @@ export function VMList({ title = 'Virtual Machines', limit, filter, onVMClick }:
                               <DropdownMenuItem
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  handleVMOperation(vm.id, 'pause');
+                                  void handleVMOperation(vm.id, 'pause');
                                 }}
                               >
                                 <Pause className="mr-2 h-4 w-4" />
@@ -616,7 +616,7 @@ export function VMList({ title = 'Virtual Machines', limit, filter, onVMClick }:
                             <DropdownMenuItem
                               onClick={(e) => {
                                 e.stopPropagation();
-                                handleVMOperation(vm.id, 'start');
+                                void handleVMOperation(vm.id, 'start');
                               }}
                             >
                               <Play className="mr-2 h-4 w-4" />
@@ -635,12 +635,17 @@ export function VMList({ title = 'Virtual Machines', limit, filter, onVMClick }:
                           <DropdownMenuItem
                             onClick={(e) => {
                               e.stopPropagation();
-                              // Copy VM ID to clipboard
-                              navigator.clipboard.writeText(vm.id);
-                              toast({
-                                title: 'Copied',
-                                description: 'VM ID copied to clipboard',
-                              });
+                              navigator.clipboard.writeText(vm.id).then(
+                                () => toast({
+                                  title: 'Copied',
+                                  description: 'VM ID copied to clipboard',
+                                }),
+                                () => toast({
+                                  title: 'Copy failed',
+                                  description: 'The browser refused clipboard access',
+                                  variant: 'destructive',
+                                }),
+                              );
                             }}
                           >
                             <Copy className="mr-2 h-4 w-4" />
@@ -870,7 +875,7 @@ export function VMList({ title = 'Virtual Machines', limit, filter, onVMClick }:
               variant={confirmDialog.action === 'delete' ? 'destructive' : 'default'}
               onClick={() => {
                 if (confirmDialog.vmId && confirmDialog.action) {
-                  handleVMOperation(confirmDialog.vmId, confirmDialog.action);
+                  void handleVMOperation(confirmDialog.vmId, confirmDialog.action);
                 }
               }}
               disabled={isLoading}

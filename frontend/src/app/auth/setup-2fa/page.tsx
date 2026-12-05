@@ -57,7 +57,7 @@ export default function Setup2FAPage() {
       }
     };
 
-    initSetup();
+    void initSetup();
   }, [router, toast]);
 
   const handleSkip = () => {

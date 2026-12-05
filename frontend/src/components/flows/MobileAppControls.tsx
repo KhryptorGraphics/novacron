@@ -278,10 +278,10 @@ export function MobileAppControls() {
 
     switch (gesture) {
       case 'swipeLeft':
-        if (vmId) performQuickAction(vmId, 'stop');
+        if (vmId) void performQuickAction(vmId, 'stop');
         break;
       case 'swipeRight':
-        if (vmId) performQuickAction(vmId, 'start');
+        if (vmId) void performQuickAction(vmId, 'start');
         break;
       case 'pinch':
         // Zoom/focus on VM details

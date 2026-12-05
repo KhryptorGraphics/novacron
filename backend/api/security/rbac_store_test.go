@@ -123,8 +123,8 @@ func TestCreateRoleDuplicateIDIsRejected(t *testing.T) {
 func TestUpdateRolePartialUpdate(t *testing.T) {
 	store, mock := newRBACTestStore(t)
 
-	mock.ExpectQuery("UPDATE roles SET name = \\$1, updated_at = NOW\\(\\) WHERE id = \\$2").
-		WithArgs("New Name", "admin").
+	mock.ExpectQuery(`UPDATE roles SET\s+name = COALESCE\(\$1::text, name\),\s+description = COALESCE\(\$2::text, description\),\s+permissions = COALESCE\(\$3::jsonb, permissions\),\s+updated_at = NOW\(\)\s+WHERE id = \$4`).
+		WithArgs("New Name", nil, nil, "admin").
 		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "description", "permissions"}).
 			AddRow("admin", "New Name", "old desc", []byte(`["read"]`)))
 

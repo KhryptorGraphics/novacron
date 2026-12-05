@@ -157,38 +157,37 @@ func (s *PostgresRBACStore) UpdateRole(ctx context.Context, id string, updates R
 		return RoleDefinition{}, errors.New("role id is required")
 	}
 
-	setClauses := make([]string, 0, 3)
-	args := make([]interface{}, 0, 4)
-
-	if name := strings.TrimSpace(updates.Name); name != "" {
-		args = append(args, name)
-		setClauses = append(setClauses, fmt.Sprintf("name = $%d", len(args)))
+	// One fixed statement: a NULL parameter keeps the column's current value,
+	// so no SQL text is assembled from the request.
+	var name, description, permissions interface{}
+	if v := strings.TrimSpace(updates.Name); v != "" {
+		name = v
 	}
-	if description := strings.TrimSpace(updates.Description); description != "" {
-		args = append(args, description)
-		setClauses = append(setClauses, fmt.Sprintf("description = $%d", len(args)))
+	if v := strings.TrimSpace(updates.Description); v != "" {
+		description = v
 	}
 	if updates.Permissions != nil {
 		permissionsJSON, err := json.Marshal(updates.Permissions)
 		if err != nil {
 			return RoleDefinition{}, fmt.Errorf("failed to encode role permissions: %w", err)
 		}
-		args = append(args, permissionsJSON)
-		setClauses = append(setClauses, fmt.Sprintf("permissions = $%d", len(args)))
+		permissions = permissionsJSON
 	}
-	if len(setClauses) == 0 {
+	if name == nil && description == nil && permissions == nil {
 		return RoleDefinition{}, errors.New("no fields to update")
 	}
-	setClauses = append(setClauses, "updated_at = NOW()")
-	args = append(args, id)
 
-	query := fmt.Sprintf(`
-		UPDATE roles SET %s
-		WHERE id = $%d
+	const query = `
+		UPDATE roles SET
+			name = COALESCE($1::text, name),
+			description = COALESCE($2::text, description),
+			permissions = COALESCE($3::jsonb, permissions),
+			updated_at = NOW()
+		WHERE id = $4
 		RETURNING id, name, description, permissions
-	`, strings.Join(setClauses, ", "), len(args))
+	`
 
-	updated, err := scanRole(s.db.QueryRowContext(ctx, query, args...))
+	updated, err := scanRole(s.db.QueryRowContext(ctx, query, name, description, permissions, id))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return RoleDefinition{}, sql.ErrNoRows

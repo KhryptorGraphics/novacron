@@ -29,7 +29,7 @@ jobs:
     name: Setup Visual Baseline
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -44,7 +44,7 @@ jobs:
 
       - name: Download baseline from artifacts
         if: steps.check-baseline.outputs.exists == 'false'
-        uses: dawidd6/action-download-artifact@v2
+        uses: dawidd6/action-download-artifact@268677152d06ba59fcec7a7f0b5d961b6ccd7e1e # v2
         with:
           workflow: e2e-visual-regression.yml
           name: visual-baseline
@@ -52,7 +52,7 @@ jobs:
           if_no_artifact_found: warn
 
       - name: Upload baseline
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3
         with:
           name: visual-baseline-current
           path: tests/e2e/visual/baseline/
@@ -70,24 +70,23 @@ jobs:
         theme: ['light', 'dark']
 
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: 'npm'
 
       - name: Install dependencies
         run: |
-          npm ci
-          cd tests/e2e && npm ci
+          npm ci --ignore-scripts
+          cd tests/e2e && npm ci --ignore-scripts
 
       - name: Install Playwright
-        run: cd tests/e2e && npx playwright install --with-deps chromium
+        run: cd tests/e2e && npx --no-install playwright install --with-deps chromium
 
       - name: Download baseline
-        uses: actions/download-artifact@v3
+        uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3
         with:
           name: visual-baseline-current
           path: tests/e2e/visual/baseline
@@ -109,7 +108,7 @@ jobs:
       - name: Run visual tests
         run: |
           cd tests/e2e
-          npx playwright test visual/ \
+          npx --no-install playwright test visual/ \
             --project=chromium \
             --grep "@visual" \
             --reporter=html,json
@@ -128,7 +127,7 @@ jobs:
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3
         with:
           name: visual-test-results-${{ matrix.viewport }}-${{ matrix.theme }}
           path: |
@@ -139,7 +138,7 @@ jobs:
 
       - name: Upload diff images
         if: failure()
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3
         with:
           name: visual-diff-${{ matrix.viewport }}-${{ matrix.theme }}
           path: tests/e2e/visual/diff/
@@ -160,15 +159,14 @@ jobs:
       (github.event_name == 'workflow_dispatch' && github.event.inputs.update_baseline == 'true') ||
       (github.ref == 'refs/heads/main' && github.event_name == 'push')
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Download all visual results
-        uses: actions/download-artifact@v3
+        uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3
         with:
           path: visual-results
 
@@ -192,7 +190,7 @@ jobs:
           git push
 
       - name: Upload new baseline
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3
         with:
           name: visual-baseline
           path: tests/e2e/visual/baseline/
@@ -205,15 +203,14 @@ jobs:
     needs: visual-tests
     if: always()
     steps:
-      - uses: actions/checkout@v4
-
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v3
+        uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3
         with:
           path: all-visual-results
 
@@ -225,7 +222,7 @@ jobs:
           RESULTS_PATH: all-visual-results
 
       - name: Upload visual report
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3
         with:
           name: visual-regression-report
           path: reports/visual/
@@ -273,19 +270,19 @@ jobs:
       pull-requests: write
     steps:
       - name: Download visual report
-        uses: actions/download-artifact@v3
+        uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3
         with:
           name: visual-regression-report
           path: visual-report
 
       - name: Download diff images
-        uses: actions/download-artifact@v3
+        uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3
         with:
           path: visual-diffs
         continue-on-error: true
 
       - name: Create PR comment
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const fs = require('fs');

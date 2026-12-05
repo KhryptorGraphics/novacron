@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 )
 
 // deleteLocalVolume deletes a local volume
@@ -138,7 +139,7 @@ func (m *StorageManager) createLocalSnapshot(volume *VolumeInfo, snapshot *Volum
 	snapshotPath := filepath.Join(snapshotsDir, snapshot.ID)
 
 	// Create the snapshot using qemu-img
-	cmd := exec.Command("qemu-img", "snapshot", "-c", snapshot.Name, volume.Path)
+	cmd := exec.Command(netutil.FixedPath("qemu-img"), "snapshot", "-c", snapshot.Name, volume.Path)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to create snapshot: %w", err)
 	}
@@ -248,7 +249,7 @@ func (m *StorageManager) DeleteSnapshot(volumeID, snapshotID string) error {
 // deleteLocalSnapshot deletes a snapshot of a local volume
 func (m *StorageManager) deleteLocalSnapshot(volume *VolumeInfo, snapshot *VolumeSnapshot) error {
 	// Delete the snapshot using qemu-img
-	cmd := exec.Command("qemu-img", "snapshot", "-d", snapshot.Name, volume.Path)
+	cmd := exec.Command(netutil.FixedPath("qemu-img"), "snapshot", "-d", snapshot.Name, volume.Path)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to delete snapshot: %w", err)
 	}
@@ -290,7 +291,7 @@ func (m *StorageManager) deleteCephSnapshot(volume *VolumeInfo, snapshot *Volume
 // restoreLocalSnapshot restores a local volume from a snapshot
 func (m *StorageManager) restoreLocalSnapshot(volume *VolumeInfo, snapshot *VolumeSnapshot) error {
 	// Restore the snapshot using qemu-img
-	cmd := exec.Command("qemu-img", "snapshot", "-a", snapshot.Name, volume.Path)
+	cmd := exec.Command(netutil.FixedPath("qemu-img"), "snapshot", "-a", snapshot.Name, volume.Path)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to restore snapshot: %w", err)
 	}
@@ -323,7 +324,7 @@ func (m *StorageManager) restoreCephSnapshot(volume *VolumeInfo, snapshot *Volum
 // resizeLocalVolume resizes a local volume
 func (m *StorageManager) resizeLocalVolume(volume *VolumeInfo, newSizeMB int) error {
 	// Resize the volume file
-	cmd := exec.Command("qemu-img", "resize", volume.Path, fmt.Sprintf("%dM", newSizeMB))
+	cmd := exec.Command(netutil.FixedPath("qemu-img"), "resize", volume.Path, fmt.Sprintf("%dM", newSizeMB))
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to resize volume: %w", err)
 	}

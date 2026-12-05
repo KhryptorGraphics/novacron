@@ -482,17 +482,10 @@ func (m *DeltaSyncManager) hashFileBlocksWithOptions(ctx context.Context, filePa
 					hash = make([]byte, 32)
 					copy(hash, unusedBlockMarkerHash)
 				} else {
-					// Calculate hash based on configured algorithm
-					if m.config.HashAlgorithm == "sha256" {
-						hasher := sha256.New()
-						hasher.Write(job.data)
-						hash = hasher.Sum(nil)
-					} else {
-						// Default to sha256 if algorithm not recognized
-						hasher := sha256.New()
-						hasher.Write(job.data)
-						hash = hasher.Sum(nil)
-					}
+					// SHA-256 is the only block hash; HashAlgorithm values
+					// other than "sha256" fall back to it.
+					sum := sha256.Sum256(job.data)
+					hash = sum[:]
 				}
 
 				// Send result

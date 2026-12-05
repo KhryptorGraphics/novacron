@@ -32,12 +32,12 @@ func TestEncryption(t *testing.T) {
 			description: "Small text data with AES-256 GCM",
 		},
 		{
-			name:        "Medium Text AES-192 CBC",
+			name:        "Medium Text AES-192 GCM",
 			data:        bytes.Repeat([]byte("Medium sized text for encryption testing. "), 10),
 			volumeID:    "vol-2",
 			algorithm:   EncryptionAES192,
-			mode:        EncryptionModeCBC,
-			description: "Medium text data with AES-192 CBC",
+			mode:        EncryptionModeGCM,
+			description: "Medium text data with AES-192 GCM",
 		},
 		{
 			name:        "Large Text AES-128 CTR",
@@ -288,7 +288,6 @@ func TestEncryptionModes(t *testing.T) {
 	// Test each mode
 	modes := []EncryptionMode{
 		EncryptionModeGCM,
-		EncryptionModeCBC,
 		EncryptionModeCTR,
 	}
 
@@ -332,6 +331,51 @@ func TestEncryptionModes(t *testing.T) {
 				t.Errorf("Decrypted data doesn't match original")
 			}
 		})
+	}
+}
+
+// TestCBCModeIsRejected: CBC was removed (unauthenticated, padding-oracle
+// prone); a config or stored payload naming it must fail, not fall back.
+func TestCBCModeIsRejected(t *testing.T) {
+	masterKey, err := GenerateRandomKey(32)
+	if err != nil {
+		t.Fatalf("Failed to generate master key: %v", err)
+	}
+	encryptor, err := NewEncryptor(EncryptionConfig{Algorithm: EncryptionAES256, Mode: "cbc", MasterKey: masterKey, MinSizeBytes: 1})
+	if err != nil {
+		t.Fatalf("Failed to create encryptor: %v", err)
+	}
+	if _, err := encryptor.Encrypt([]byte("data"), "vol-cbc"); err == nil {
+		t.Fatal("Encrypt with mode cbc succeeded, want unsupported mode error")
+	}
+	if _, err := encryptor.Decrypt(&EncryptedData{Algorithm: EncryptionAES256, Mode: "cbc", Data: make([]byte, 16), IV: make([]byte, 16)}, "vol-cbc"); err == nil {
+		t.Fatal("Decrypt with mode cbc succeeded, want unsupported mode error")
+	}
+}
+
+// TestGCMNonceIsRandom: two encryptions of the same plaintext under the same
+// volume key never reuse a nonce.
+func TestGCMNonceIsRandom(t *testing.T) {
+	masterKey, err := GenerateRandomKey(32)
+	if err != nil {
+		t.Fatalf("Failed to generate master key: %v", err)
+	}
+	cfg := DefaultEncryptionConfig()
+	cfg.MasterKey = masterKey
+	encryptor, err := NewEncryptor(cfg)
+	if err != nil {
+		t.Fatalf("Failed to create encryptor: %v", err)
+	}
+	a, err := encryptor.Encrypt([]byte("same plaintext"), "vol-nonce")
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	b, err := encryptor.Encrypt([]byte("same plaintext"), "vol-nonce")
+	if err != nil {
+		t.Fatalf("Encrypt: %v", err)
+	}
+	if bytes.Equal(a.IV, b.IV) || bytes.Equal(a.Data, b.Data) {
+		t.Fatal("two GCM encryptions reused a nonce")
 	}
 }
 

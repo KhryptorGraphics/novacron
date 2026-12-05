@@ -369,17 +369,10 @@ func (p *MigrationPlanner) PlanMigration(
 	}
 
 	if scheduledStartTime.IsZero() {
-		// Find an optimal window
-		enhancedProfile, err := p.GetEnhancedProfile(vmID)
-		if err == nil && enhancedProfile.IsStableWorkload() {
-			// For stable workloads, find a time during preferred hours
-			now := time.Now()
-			window = p.findPreferredMigrationWindow(now, now.Add(p.config.LookAheadPeriod))
-		} else {
-			// If no profile or unstable workload, use preferred hours
-			now := time.Now()
-			window = p.findPreferredMigrationWindow(now, now.Add(p.config.LookAheadPeriod))
-		}
+		// No window requested: pick one inside the preferred hours, whatever
+		// the workload profile says.
+		now := time.Now()
+		window = p.findPreferredMigrationWindow(now, now.Add(p.config.LookAheadPeriod))
 	}
 
 	// Create the migration plan

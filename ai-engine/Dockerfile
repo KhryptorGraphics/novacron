@@ -1,6 +1,7 @@
 # AI Operations Engine Dockerfile
-# AI Operations Engine Dockerfile - Python 3.12 for Ubuntu 24.04
-FROM python:3.12-slim
+# Python 3.13: requirements.txt cannot be satisfied on 3.12, where
+# alibi-detect is selected and needs numpy<2 while the core set needs >=2.1.
+FROM python:3.13-slim
 
 # Set environment variables
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -30,19 +31,15 @@ RUN groupadd -r -g 1000 aiengine && useradd -r -u 1000 -g aiengine aiengine
 # Set working directory
 WORKDIR /app
 
-# Copy requirements first for better caching
-# (requirements.txt includes requirements-{core,ml,dev}.txt, so all four ship)
-COPY requirements*.txt ./
+# Install Python dependencies from the hashed lock of requirements.txt
+# (core, ml and dev sets), wheels only, so no package runs build scripts.
+COPY requirements.lock ./
+RUN pip install --no-cache-dir --only-binary :all: --require-hashes -r requirements.lock
 
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
-
-# Copy application code
+# Copy application code. The package is imported from /app rather than
+# installed, so building it (and fetching its build backend) is not needed.
 COPY ai_engine/ ./ai_engine/
-COPY pyproject.toml .
-
-# Install the package in development mode
-RUN pip install -e .
+ENV PYTHONPATH=/app
 
 # Create directories for models and logs
 RUN mkdir -p /var/lib/novacron/ai-models /var/log/novacron-ai && \

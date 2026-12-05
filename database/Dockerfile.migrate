@@ -1,4 +1,4 @@
-FROM golang:1.19-alpine
+FROM golang:1.25-alpine
 
 # Install required packages
 RUN apk add --no-cache \
@@ -6,8 +6,9 @@ RUN apk add --no-cache \
     bash \
     make
 
-# Install golang-migrate
-RUN go install -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@latest
+# Install golang-migrate at an exact version (resolved through that release's
+# go.sum, so every dependency is fixed too)
+RUN go install -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@v4.20.1
 
 # Set working directory
 WORKDIR /app
@@ -19,6 +20,10 @@ COPY seeds/ ./seeds/
 
 # Make scripts executable
 RUN chmod +x ./scripts/*.sh
+
+# Migrations need only a database connection, not root
+RUN adduser -D -u 10001 migrate
+USER migrate
 
 # Default command
 CMD ["./scripts/migrate.sh", "up"]

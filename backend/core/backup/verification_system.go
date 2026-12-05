@@ -2,7 +2,6 @@ package backup
 
 import (
 	"context"
-	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -870,7 +869,6 @@ func NewVerificationReportGenerator() *VerificationReportGenerator {
 func createChecksumAlgorithms() map[string]ChecksumAlgorithm {
 	return map[string]ChecksumAlgorithm{
 		"SHA256": &SHA256ChecksumAlgorithm{},
-		"MD5":    &MD5ChecksumAlgorithm{},
 		"CRC32":  &CRC32ChecksumAlgorithm{},
 	}
 }
@@ -878,7 +876,6 @@ func createChecksumAlgorithms() map[string]ChecksumAlgorithm {
 func createChecksumCalculators() map[string]ChecksumCalculator {
 	return map[string]ChecksumCalculator{
 		"SHA256": &SHA256Calculator{},
-		"MD5":    &MD5Calculator{},
 		"CRC32":  &CRC32Calculator{},
 	}
 }
@@ -929,21 +926,6 @@ func (s *SHA256ChecksumAlgorithm) Verify(data []byte, expectedChecksum string) b
 	return actualChecksum == expectedChecksum
 }
 
-type MD5ChecksumAlgorithm struct{}
-
-func (m *MD5ChecksumAlgorithm) Name() string {
-	return "MD5"
-}
-
-func (m *MD5ChecksumAlgorithm) Calculate(data []byte) string {
-	hash := md5.Sum(data)
-	return hex.EncodeToString(hash[:])
-}
-
-func (m *MD5ChecksumAlgorithm) Verify(data []byte, expectedChecksum string) bool {
-	return m.Calculate(data) == expectedChecksum
-}
-
 type CRC32ChecksumAlgorithm struct{}
 
 func (c *CRC32ChecksumAlgorithm) Name() string {
@@ -959,7 +941,6 @@ func (c *CRC32ChecksumAlgorithm) Verify(data []byte, expectedChecksum string) bo
 }
 
 type SHA256Calculator struct{}
-type MD5Calculator struct{}
 type CRC32Calculator struct{}
 type LocalChecksumStore struct{}
 type ChecksumCache struct{}
@@ -1020,19 +1001,6 @@ func (s *SHA256Calculator) GetAlgorithm() string {
 
 func (s *SHA256Calculator) GetType() ChecksumType {
 	return ChecksumTypeSHA256
-}
-
-func (m *MD5Calculator) Calculate(ctx context.Context, data []byte) (string, error) {
-	hash := md5.Sum(data)
-	return hex.EncodeToString(hash[:]), nil
-}
-
-func (m *MD5Calculator) GetAlgorithm() string {
-	return "MD5"
-}
-
-func (m *MD5Calculator) GetType() ChecksumType {
-	return ChecksumTypeMD5
 }
 
 func (c *CRC32Calculator) Calculate(ctx context.Context, data []byte) (string, error) {

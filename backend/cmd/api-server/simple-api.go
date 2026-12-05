@@ -51,7 +51,7 @@ var mockVMs = []VM{
 		CPU:       2,
 		Memory:    4096,
 		Disk:      50,
-		IP:        "10.0.1.10",
+		IP:        "192.0.2.10",
 		CreatedAt: time.Now().Add(-24 * time.Hour),
 	},
 	{
@@ -61,7 +61,7 @@ var mockVMs = []VM{
 		CPU:       4,
 		Memory:    8192,
 		Disk:      100,
-		IP:        "10.0.1.11",
+		IP:        "192.0.2.11",
 		CreatedAt: time.Now().Add(-48 * time.Hour),
 	},
 	{
@@ -71,7 +71,7 @@ var mockVMs = []VM{
 		CPU:       1,
 		Memory:    2048,
 		Disk:      20,
-		IP:        "10.0.1.12",
+		IP:        "192.0.2.12",
 		CreatedAt: time.Now().Add(-72 * time.Hour),
 	},
 }

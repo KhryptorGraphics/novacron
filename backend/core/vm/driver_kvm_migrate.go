@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 )
 
 // kvmMigDiskNode is the stable -blockdev node-name given to a block-migration
@@ -955,7 +957,7 @@ func pollBlockJobGone(ctx context.Context, q *qmpConn, jobID string, timeout tim
 // createEmptyQcow2 creates an empty qcow2 of exactly virtualSizeBytes -- the
 // source disk's virtual size, which a sync=full drive-mirror into it requires.
 func createEmptyQcow2(ctx context.Context, path string, virtualSizeBytes int64) error {
-	cmd := exec.CommandContext(ctx, "qemu-img", "create", "-f", "qcow2", path, strconv.FormatInt(virtualSizeBytes, 10))
+	cmd := exec.CommandContext(ctx, netutil.FixedPath("qemu-img"), "create", "-f", "qcow2", path, strconv.FormatInt(virtualSizeBytes, 10))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("create dest disk: %w: %s", err, string(out))
 	}
@@ -967,7 +969,7 @@ func createEmptyQcow2(ctx context.Context, path string, virtualSizeBytes int64) 
 func sourceDiskVirtualSize(ctx context.Context, diskPath string) (int64, error) {
 	// -U (force-share): the source qemu holds the disk's write lock while running;
 	// virtual-size is static header metadata, safe to read without the lock.
-	out, err := exec.CommandContext(ctx, "qemu-img", "info", "--output=json", "-U", diskPath).Output()
+	out, err := exec.CommandContext(ctx, netutil.FixedPath("qemu-img"), "info", "--output=json", "-U", diskPath).Output()
 	if err != nil {
 		return 0, fmt.Errorf("qemu-img info %s: %w", diskPath, err)
 	}

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 )
 
 // QoSManager manages Quality of Service policies for OVS bridges
@@ -446,7 +447,7 @@ func (qm *QoSManager) applyPolicyToOVS(policy *QoSPolicyConfig) error {
 	
 	for _, port := range bridge.Ports {
 		// Set QoS on port
-		cmd := exec.Command("ovs-vsctl", "set", "port", port.Name, fmt.Sprintf("qos=@newqos"))
+		cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "set", "port", port.Name, fmt.Sprintf("qos=@newqos"))
 		args := append(cmd.Args, "--", "--id=@newqos", "create", "qos", qosRecord)
 		
 		// Add queue creation commands
@@ -731,7 +732,7 @@ func (qm *QoSManager) removePolicyFromOVS(policy *QoSPolicyConfig) error {
 	}
 	
 	for _, port := range bridge.Ports {
-		cmd := exec.Command("ovs-vsctl", "clear", "port", port.Name, "qos")
+		cmd := exec.Command(netutil.FixedPath("ovs-vsctl"), "clear", "port", port.Name, "qos")
 		if err := cmd.Run(); err != nil {
 			log.Printf("Warning: Failed to clear QoS from port %s: %v", port.Name, err)
 		}

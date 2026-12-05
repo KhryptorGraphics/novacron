@@ -23,7 +23,7 @@ func ExampleGlobalDeployment() {
 				City:      "San Francisco",
 			},
 			Endpoints: []NetworkEndpoint{
-				{Address: "10.0.1.1", Port: 8080, Protocol: "tcp", PublicIP: "203.0.113.1"},
+				{Address: "198.51.100.1", Port: 8080, Protocol: "tcp", PublicIP: "203.0.113.1"},
 			},
 			Capacity: RegionCapacity{
 				MaxInstances:     1000,
@@ -43,7 +43,7 @@ func ExampleGlobalDeployment() {
 				City:      "Dublin",
 			},
 			Endpoints: []NetworkEndpoint{
-				{Address: "10.0.2.1", Port: 8080, Protocol: "tcp", PublicIP: "203.0.113.2"},
+				{Address: "198.51.100.2", Port: 8080, Protocol: "tcp", PublicIP: "203.0.113.2"},
 			},
 			Capacity: RegionCapacity{
 				MaxInstances:     800,
@@ -63,7 +63,7 @@ func ExampleGlobalDeployment() {
 				City:      "Mumbai",
 			},
 			Endpoints: []NetworkEndpoint{
-				{Address: "10.0.3.1", Port: 8080, Protocol: "tcp", PublicIP: "203.0.113.3"},
+				{Address: "198.51.100.3", Port: 8080, Protocol: "tcp", PublicIP: "203.0.113.3"},
 			},
 			Capacity: RegionCapacity{
 				MaxInstances:     600,
@@ -381,21 +381,21 @@ func setupTestTopology() *GlobalTopology {
 			ID:        "us-east-1",
 			Name:      "US East",
 			Location:  GeoLocation{Latitude: 37.7749, Longitude: -122.4194, Country: "USA", City: "San Francisco"},
-			Endpoints: []NetworkEndpoint{{Address: "10.0.1.1", Port: 8080}},
+			Endpoints: []NetworkEndpoint{{Address: "198.51.100.1", Port: 8080}},
 			Capacity:  RegionCapacity{MaxInstances: 1000, MaxBandwidthMbps: 10000},
 		},
 		{
 			ID:        "eu-west-1",
 			Name:      "EU West",
 			Location:  GeoLocation{Latitude: 51.5074, Longitude: -0.1278, Country: "UK", City: "London"},
-			Endpoints: []NetworkEndpoint{{Address: "10.0.2.1", Port: 8080}},
+			Endpoints: []NetworkEndpoint{{Address: "198.51.100.2", Port: 8080}},
 			Capacity:  RegionCapacity{MaxInstances: 800, MaxBandwidthMbps: 8000},
 		},
 		{
 			ID:        "ap-south-1",
 			Name:      "Asia Pacific South",
 			Location:  GeoLocation{Latitude: 19.0760, Longitude: 72.8777, Country: "India", City: "Mumbai"},
-			Endpoints: []NetworkEndpoint{{Address: "10.0.3.1", Port: 8080}},
+			Endpoints: []NetworkEndpoint{{Address: "198.51.100.3", Port: 8080}},
 			Capacity:  RegionCapacity{MaxInstances: 600, MaxBandwidthMbps: 6000},
 		},
 	}

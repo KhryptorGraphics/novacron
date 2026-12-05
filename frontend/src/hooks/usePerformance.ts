@@ -93,7 +93,7 @@ export function usePerformance() {
 
     const cleanupPromise = measureWebVitals();
     return () => {
-      cleanupPromise.then(cleanupFn => cleanupFn?.());
+      void cleanupPromise.then(cleanupFn => cleanupFn?.());
     };
   }, [isSupported]);
 

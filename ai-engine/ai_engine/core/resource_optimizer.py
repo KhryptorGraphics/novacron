@@ -843,7 +843,11 @@ class ResourceOptimizationService:
             try:
                 await self._optimization_task
             except asyncio.CancelledError:
-                pass
+                # The optimization task ending cancelled is the expected
+                # outcome; a cancellation of this coroutine itself must propagate.
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
         await self._close_novacron_client()
         logger.info("Resource optimization monitoring stopped")
     

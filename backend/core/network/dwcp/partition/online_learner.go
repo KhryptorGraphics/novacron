@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"sync"
 	"time"
+
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 )
 
 // OnlineLearner manages continuous learning and model updates
@@ -198,7 +200,7 @@ func (ol *OnlineLearner) exportExperiences(path string) error {
 // runTraining executes the Python training script
 func (ol *OnlineLearner) runTraining() error {
 	// Prepare training command
-	cmd := exec.Command("python3", ol.trainingScript,
+	cmd := exec.Command(netutil.FixedPath("python3"), ol.trainingScript,
 		"--load-experiences", fmt.Sprintf("%s_experiences.json", ol.modelPath),
 		"--output-model", ol.modelPath,
 		"--episodes", "100", // Quick online update

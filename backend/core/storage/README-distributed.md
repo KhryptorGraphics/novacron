@@ -231,7 +231,7 @@ fmt.Printf("Total blocks: %d\n", stats.TotalBlocks)
 The distributed storage system now includes robust end-to-end encryption capabilities:
 
 - **Multiple Encryption Algorithms**: Support for AES-256, AES-192, and AES-128
-- **Multiple Encryption Modes**: Support for GCM (authenticated), CBC, and CTR modes
+- **Multiple Encryption Modes**: Support for GCM (authenticated) and CTR modes
 - **Volume-Specific Keys**: Each volume has a unique encryption key derived from the master key
 - **Transparent Operation**: Encryption and decryption happen automatically during reads and writes
 - **Key Verification**: Includes verification data to detect incorrect keys

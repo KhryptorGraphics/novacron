@@ -84,7 +84,7 @@ func TestUpdateRoleHandlerRoundTrip(t *testing.T) {
 	router, mock := newRBACTestRouter(t)
 
 	mock.ExpectQuery("UPDATE roles SET").
-		WithArgs("Updated Name", "admin").
+		WithArgs("Updated Name", nil, nil, "admin").
 		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "description", "permissions"}).
 			AddRow("admin", "Updated Name", "desc", []byte(`["read"]`)))
 

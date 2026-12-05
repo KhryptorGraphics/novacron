@@ -109,7 +109,7 @@ export function PasswordStrengthIndicator({
               )}
               initial={{ scaleX: 0 }}
               animate={{ 
-                scaleX: level <= strength.score ? 1 : 1,
+                scaleX: 1,
                 opacity: level <= strength.score ? 1 : 0.3
               }}
               transition={{ 

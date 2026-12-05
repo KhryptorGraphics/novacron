@@ -147,9 +147,9 @@ func (p *AWSProvider) CreateVM(ctx context.Context, request *multicloud.VMCreate
 	vm.MonthlyEstimate = vm.HourlyRate * 24 * 30
 
 	// Set public/private IPs (mock)
-	vm.PrivateIP = "10.0.1.100"
+	vm.PrivateIP = "198.51.100.100"
 	if request.Tags["private_only"] != "true" {
-		vm.PublicIP = "54.123.45.67"
+		vm.PublicIP = "203.0.113.67"
 	}
 
 	// Simulate instance startup delay
@@ -173,8 +173,8 @@ func (p *AWSProvider) GetVM(ctx context.Context, vmID string) (*multicloud.VMIns
 		Region:       p.config.DefaultRegion,
 		InstanceType: "t3.micro",
 		State:        multicloud.VMStateRunning,
-		PublicIP:     "54.123.45.67",
-		PrivateIP:    "10.0.1.100",
+		PublicIP:     "203.0.113.67",
+		PrivateIP:    "198.51.100.100",
 		CreatedAt:    time.Now().Add(-time.Hour),
 		UpdatedAt:    time.Now(),
 	}, nil
@@ -190,8 +190,8 @@ func (p *AWSProvider) ListVMs(ctx context.Context, filters map[string]string) ([
 			Region:       "us-east-1",
 			InstanceType: "t3.medium",
 			State:        multicloud.VMStateRunning,
-			PublicIP:     "54.123.45.67",
-			PrivateIP:    "10.0.1.100",
+			PublicIP:     "203.0.113.67",
+			PrivateIP:    "198.51.100.100",
 			CreatedAt:    time.Now().Add(-2 * time.Hour),
 			UpdatedAt:    time.Now(),
 		},
@@ -203,7 +203,7 @@ func (p *AWSProvider) ListVMs(ctx context.Context, filters map[string]string) ([
 			InstanceType: "r5.large",
 			State:        multicloud.VMStateRunning,
 			PublicIP:     "",
-			PrivateIP:    "10.0.1.101",
+			PrivateIP:    "198.51.100.101",
 			CreatedAt:    time.Now().Add(-4 * time.Hour),
 			UpdatedAt:    time.Now(),
 		},
@@ -336,7 +336,7 @@ func (p *AWSProvider) GetNetwork(ctx context.Context, networkID string) (*multic
 	return &multicloud.Network{
 		ID:        networkID,
 		Name:      "default-vpc",
-		CIDR:      "10.0.0.0/16",
+		CIDR:      "198.51.100.0/24",
 		Region:    p.config.DefaultRegion,
 		State:     "available",
 		CreatedAt: time.Now().Add(-24 * time.Hour),
@@ -348,7 +348,7 @@ func (p *AWSProvider) ListNetworks(ctx context.Context) ([]*multicloud.Network, 
 		{
 			ID:        "vpc-12345678",
 			Name:      "default",
-			CIDR:      "10.0.0.0/16",
+			CIDR:      "198.51.100.0/24",
 			Region:    p.config.DefaultRegion,
 			State:     "available",
 			CreatedAt: time.Now().Add(-24 * time.Hour),
@@ -522,7 +522,7 @@ func (p *AWSProvider) GetSecurityGroups(ctx context.Context) ([]*multicloud.Secu
 			Rules: []multicloud.SecurityGroupRule{
 				{Direction: "ingress", Protocol: "tcp", FromPort: 80, ToPort: 80, Source: "0.0.0.0/0", Action: "allow"},
 				{Direction: "ingress", Protocol: "tcp", FromPort: 443, ToPort: 443, Source: "0.0.0.0/0", Action: "allow"},
-				{Direction: "ingress", Protocol: "tcp", FromPort: 22, ToPort: 22, Source: "10.0.0.0/16", Action: "allow"},
+				{Direction: "ingress", Protocol: "tcp", FromPort: 22, ToPort: 22, Source: "198.51.100.0/24", Action: "allow"},
 			},
 			CreatedAt: time.Now().Add(-24 * time.Hour),
 		},

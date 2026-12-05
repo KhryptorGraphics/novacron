@@ -39,8 +39,8 @@ fetch_verified() {
     local url=$1 destination=$2 sums_url=$3 filename digest
     filename=$(basename "$destination")
     mkdir -p "$(dirname "$destination")"
-    if [[ ! -s $destination ]]; then curl -fL --retry 3 "$url" -o "$destination.tmp" && mv "$destination.tmp" "$destination"; fi
-    curl -fL --retry 3 "$sums_url" -o "$destination.SHA256SUMS"
+    if [[ ! -s $destination ]]; then curl -fL --proto '=https' --proto-redir '=https' --retry 3 "$url" -o "$destination.tmp" && mv "$destination.tmp" "$destination"; fi
+    curl -fL --proto '=https' --proto-redir '=https' --retry 3 "$sums_url" -o "$destination.SHA256SUMS"
     digest=$(awk -v n="$filename" '$2 == n || $2 == "./" n || $2 == "*" n {print $1; exit}' "$destination.SHA256SUMS")
     [[ -n $digest ]] || { echo "lab: $filename absent from upstream SHA256SUMS" >&2; return 1; }
     printf '%s  %s\n' "$digest" "$destination" | sha256sum -c -
@@ -71,12 +71,12 @@ up() {
     for i in kernel initramfs; do
         if ! curl -fsSI "$cirros_base-$i" >/dev/null; then
             local archive=$IMAGE_DIR/cirros-0.6.2-$arch-uec.tar.gz
-            curl -fL --retry 3 "$cirros_base-uec.tar.gz" -o "$archive"
+            curl -fL --proto '=https' --proto-redir '=https' --retry 3 "$cirros_base-uec.tar.gz" -o "$archive"
             tar -tzf "$archive" >/dev/null
             tar -xzf "$archive" -C "$IMAGE_DIR"
             break
         fi
-        curl -fL --retry 3 "$cirros_base-$i" -o "$IMAGE_DIR/cirros-$i"
+        curl -fL --proto '=https' --proto-redir '=https' --retry 3 "$cirros_base-$i" -o "$IMAGE_DIR/cirros-$i"
     done
     if [[ ! -s $cirros_kernel ]]; then
         local candidate

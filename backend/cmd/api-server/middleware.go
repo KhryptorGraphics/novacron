@@ -3,9 +3,11 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -282,4 +284,31 @@ const writeDeadlineSlack = 15 * time.Second
 // (and any wrapper without a deadline setter) returns http.ErrNotSupported.
 func extendWriteDeadline(w http.ResponseWriter, work time.Duration) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(work + writeDeadlineSlack))
+}
+
+// logLineBreaks flattens CR and LF for logSafe.
+var logLineBreaks = strings.NewReplacer("\r", " ", "\n", " ")
+
+// logSafe flattens CR and LF so a request-derived value cannot forge extra
+// lines in the server log.
+func logSafe(s string) string {
+	return logLineBreaks.Replace(s)
+}
+
+// safeJoin returns base/elem when elem is exactly one path element that stays
+// inside base: no separator, not "." or "..". Request-supplied ids pass through
+// it before they name a file or directory.
+func safeJoin(base, elem string) (string, error) {
+	if elem == "" || elem == "." || elem == ".." || elem != filepath.Base(elem) {
+		return "", fmt.Errorf("invalid path element %q", elem)
+	}
+	prefix := filepath.Clean(base)
+	p := filepath.Join(prefix, elem)
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	if !strings.HasPrefix(p, prefix) {
+		return "", fmt.Errorf("invalid path element %q", elem)
+	}
+	return p, nil
 }
