@@ -17,10 +17,11 @@ import (
 
 // These tests drive the real netlink provisioner and therefore need
 // CAP_NET_ADMIN. They only create links with fresh random names, but run them
-// in a throwaway network namespace anyway:
+// in a throwaway network namespace anyway. Where unprivileged user namespaces
+// are allowed no sudo is needed:
 //
 //	cd backend/core && go test -c -o /tmp/provision.test ./network/provision/
-//	sudo unshare --net /tmp/provision.test -test.run Linux -test.v
+//	unshare -rn /tmp/provision.test -test.run Linux -test.v
 func requireNetAdmin(t *testing.T) {
 	t.Helper()
 	status, err := os.ReadFile("/proc/self/status")
@@ -35,7 +36,7 @@ func requireNetAdmin(t *testing.T) {
 			}
 		}
 	}
-	t.Skip("needs CAP_NET_ADMIN (e.g. sudo unshare --net <test binary>)")
+	t.Skip("needs CAP_NET_ADMIN (run the test binary under `unshare -rn` or `sudo unshare --net`)")
 }
 
 // testSpec returns a fresh network spec plus cleanup of anything left behind.

@@ -427,7 +427,7 @@ func (o *WANMigrationOptimizer) SupportsEBPF() bool {
 //     Pass empty string to use host namespace (fallback mode).
 //
 // When namespacePath is provided and accessible, the filter operates in the guest's
-// namespace context, providing 20-30% improvement in unused page detection accuracy.
+// namespace context, so page accesses are attributed to the guest rather than QEMU.
 //
 // Returns an error if:
 // - eBPF is not configured to be enabled (config.EnableEBPFFiltering is false)

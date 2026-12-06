@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 // TestSV9RoundTripBlockMigration reproduces novacron-sv9: migrate a VM
@@ -26,11 +25,11 @@ func TestSV9RoundTripBlockMigration(t *testing.T) {
 	// vmBase directories, exactly like two separate api-server processes.
 	nodeABase := filepath.Join(base, "node-a", "vms")
 	nodeBBase := filepath.Join(base, "node-b", "vms")
-	drvA, err := newKVMDriverEnhanced(qemuBin, nodeABase, 3*time.Second)
+	drvA, err := newKVMDriverEnhanced(qemuBin, nodeABase, realQEMUStartupTimeout)
 	if err != nil {
 		t.Skipf("skip: KVM driver init failed: %v", err)
 	}
-	drvB, err := newKVMDriverEnhanced(qemuBin, nodeBBase, 3*time.Second)
+	drvB, err := newKVMDriverEnhanced(qemuBin, nodeBBase, realQEMUStartupTimeout)
 	if err != nil {
 		t.Skipf("skip: KVM driver init failed: %v", err)
 	}

@@ -875,6 +875,16 @@ func (m *VMManager) migrateVM(ctx context.Context, vm *VM, driver VMDriver, para
 		uri = resolved
 		params["uri"] = uri
 	}
+	// The URI reaches QMP `migrate` verbatim: refuse anything but
+	// tcp:<host>:<port> (exec:, unix:, fd:, file: would run commands or touch
+	// host paths on this node).
+	if err := ValidateMigrationURI(uri); err != nil {
+		return &VMOperationResponse{
+			Success:      false,
+			ErrorMessage: err.Error(),
+			VM:           vm,
+		}, err
+	}
 
 	// (VM was already claimed as StateMigrating by the concurrency guard above.)
 
@@ -952,7 +962,9 @@ type IncomingMigrationRequest struct {
 	// Block requests non-shared-storage (block) migration: the target creates its
 	// OWN disk of DiskSizeBytes and returns an nbd:// URI (built with AdvertiseHost,
 	// the address the source reaches it on) for the source to drive-mirror into.
-	// DiskPath is unused in block mode.
+	// DiskPath is unused in block mode. AdvertiseHost is also the only address
+	// the target should bind its incoming migration listener (and NBD export)
+	// to, in both modes: never all interfaces.
 	Block         bool   `json:"block,omitempty"`
 	DiskSizeBytes int64  `json:"disk_size_bytes,omitempty"`
 	AdvertiseHost string `json:"advertise_host,omitempty"`
@@ -996,6 +1008,9 @@ func (m *VMManager) resolveMigrationURI(ctx context.Context, vm *VM, driver VMDr
 	if err != nil {
 		return "", fmt.Errorf("bad migration_addr %q: %w", addr, err)
 	}
+	if err := checkSplitMigrationHost(host); err != nil {
+		return "", fmt.Errorf("bad migration_addr %q: %w", addr, err)
+	}
 
 	info, err := driver.GetInfo(ctx, vm.ID())
 	if err != nil {
@@ -1015,34 +1030,41 @@ func (m *VMManager) resolveMigrationURI(ctx context.Context, vm *VM, driver VMDr
 		Config:         destCfg,
 		TargetNodeID:   targetNode,
 		OrganizationID: orgID,
+		AdvertiseHost:  migrationHostLiteral(host),
 	})
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("tcp:%s:%d", host, port), nil
+	return fmt.Sprintf("tcp:%s:%d", migrationHostLiteral(host), port), nil
 }
 
-// migrationCredentialForTarget follows the migration sender contract: an
-// explicitly configured cluster secret takes precedence; otherwise use the
-// credential assigned to the destination node.
+// migrationCredentialForTarget is the credential for a node-to-node request
+// to targetNodeID, in the api-server's nodeCredential order: the target's own
+// NOVACRON_NODE_SECRETS entry (last entry wins on duplicates), else the
+// fabric-wide NOVACRON_MIGRATION_SECRET. ok=false means none is configured.
 func migrationCredentialForTarget(targetNodeID string) (string, bool) {
-	if secret := os.Getenv("NOVACRON_MIGRATION_SECRET"); secret != "" {
-		return secret, true
-	}
 	targetNodeID = strings.TrimSpace(targetNodeID)
-
+	var nodeSecret string
 	for _, entry := range strings.Split(os.Getenv("NOVACRON_NODE_SECRETS"), ",") {
 		id, secret, ok := strings.Cut(strings.TrimSpace(entry), "=")
 		if !ok || strings.TrimSpace(id) != targetNodeID {
 			continue
 		}
 		if secret = strings.TrimSpace(secret); secret != "" {
-			return secret, true
+			nodeSecret = secret
 		}
+	}
+	if nodeSecret != "" {
+		return nodeSecret, true
+	}
+	if secret := os.Getenv("NOVACRON_MIGRATION_SECRET"); secret != "" {
+		return secret, true
 	}
 	return "", false
 }
 
+// setMigrationCredential sets X-Migration-Secret on every node-to-node request
+// backend/core sends; all such requests must go through it.
 func setMigrationCredential(req *http.Request, targetNodeID string) {
 	if secret, ok := migrationCredentialForTarget(targetNodeID); ok {
 		req.Header.Set("X-Migration-Secret", secret)
@@ -1108,6 +1130,9 @@ func (m *VMManager) migrateBlockCrossNode(ctx context.Context, vm *VM, driver VM
 	if err != nil {
 		return &VMOperationResponse{Success: false, ErrorMessage: fmt.Sprintf("bad target addr %q: %v", addr, err), VM: vm}, err
 	}
+	if err := checkSplitMigrationHost(host); err != nil {
+		return &VMOperationResponse{Success: false, ErrorMessage: fmt.Sprintf("bad target addr %q: %v", addr, err), VM: vm}, err
+	}
 
 	info, err := driver.GetInfo(ctx, vm.ID())
 	if err != nil {
@@ -1119,13 +1144,13 @@ func (m *VMManager) migrateBlockCrossNode(ctx context.Context, vm *VM, driver VM
 	}
 
 	port, nbdURI, err := requestIncomingBlockMigration(ctx, addr, IncomingMigrationRequest{
-		VMID: vm.ID(), Config: migrationDestConfig(vm.config, kd, vm.ID(), params), Block: true, DiskSizeBytes: sizeBytes, AdvertiseHost: host,
+		VMID: vm.ID(), Config: migrationDestConfig(vm.config, kd, vm.ID(), params), Block: true, DiskSizeBytes: sizeBytes, AdvertiseHost: migrationHostLiteral(host),
 		TargetNodeID: targetNode,
 	})
 	if err != nil {
 		return &VMOperationResponse{Success: false, ErrorMessage: fmt.Sprintf("target incoming (block): %v", err), VM: vm}, err
 	}
-	ramURI := fmt.Sprintf("tcp:%s:%d", host, port)
+	ramURI := fmt.Sprintf("tcp:%s:%d", migrationHostLiteral(host), port)
 
 	vm.mutex.Lock()
 	vm.state = StateMigrating
@@ -1140,7 +1165,7 @@ func (m *VMManager) migrateBlockCrossNode(ctx context.Context, vm *VM, driver VM
 		// The dest already stood up its own disk + qemu; a source-side failure
 		// (bad compression parameters, mirror error) must release it NOW rather
 		// than leaving a locked, unreferenced dest until the 10-minute watchdog.
-		abortIncomingDest(addr, vm.ID())
+		abortIncomingDest(addr, targetNode, vm.ID())
 		msg := fmt.Sprintf("Failed to block-migrate VM: %v", err)
 		m.emitEvent(VMEvent{Type: VMEventError, VM: vm, Timestamp: time.Now(), NodeID: vm.NodeID(), Message: msg})
 		return &VMOperationResponse{Success: false, ErrorMessage: msg, VM: vm}, err
@@ -1210,7 +1235,7 @@ func migrationDestConfig(cfg VMConfig, kd *KVMDriverEnhanced, vmID string, param
 // a dest-side pre-flight that no longer needs the abort to have landed
 // before a retry). Still best-effort: the watchdog remains the backstop if
 // every attempt is lost.
-func abortIncomingDest(addr, vmID string) {
+func abortIncomingDest(addr, targetNodeID, vmID string) {
 	body, _ := json.Marshal(map[string]string{"vm_id": vmID})
 	const attempts = 3
 	backoff := time.Second
@@ -1224,9 +1249,7 @@ func abortIncomingDest(addr, vmID string) {
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if secret := os.Getenv("NOVACRON_MIGRATION_SECRET"); secret != "" {
-			req.Header.Set("X-Migration-Secret", secret)
-		}
+		setMigrationCredential(req, targetNodeID)
 		resp, err := netutil.PeerHTTPClient().Do(req)
 		cancel()
 		if err != nil {

@@ -1,12 +1,9 @@
 package migration
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"net/http"
 	"os"
@@ -220,7 +217,7 @@ func NewLiveMigrationOrchestratorWithAI(config MigrationConfig, aiConfig *AIConf
 	// Initialize AI configuration
 	defaultAIConfig := AIConfig{
 		Enabled:                     false,
-		Endpoint:                    "http://localhost:8000",
+		Endpoint:                    "http://localhost:8093", // ai-engine port (ai-engine/ai_engine/config.py)
 		Timeout:                     30 * time.Second,
 		ConfidenceThreshold:         0.8,
 		RetryAttempts:               3,
@@ -1147,325 +1144,80 @@ func (o *LiveMigrationOrchestrator) performGlobalAnomalyDetection() {
 	}
 }
 
-// NewHTTPMigrationAIProvider creates a new HTTP-based AI provider
-func NewHTTPMigrationAIProvider(endpoint string, timeout time.Duration, retries int) *HTTPMigrationAIProvider {
-	client := &http.Client{
-		Timeout: timeout,
-	}
+// ErrMigrationAICapabilityUnsupported is returned, without any HTTP call, by
+// every HTTPMigrationAIProvider method: the NovaCron ai-engine
+// (ai-engine/ai_engine/api/main.py) serves no migration, bandwidth, path,
+// compression or failure-risk model, and its anomaly model is trained on host
+// metrics, not migration metrics. SafeMigrationAIProvider falls back at once.
+var ErrMigrationAICapabilityUnsupported = errors.New("not supported by ai-engine")
 
+// NewHTTPMigrationAIProvider creates the ai-engine-backed migration provider.
+func NewHTTPMigrationAIProvider(endpoint string, timeout time.Duration, retries int) *HTTPMigrationAIProvider {
 	return &HTTPMigrationAIProvider{
-		client:   client,
+		client:   &http.Client{Timeout: timeout},
 		endpoint: endpoint,
 		timeout:  timeout,
 		retries:  retries,
 	}
 }
 
-// PredictMigrationTime predicts migration time using AI
+func migrationAIUnsupported(capability string) error {
+	return fmt.Errorf("%s: %w", capability, ErrMigrationAICapabilityUnsupported)
+}
+
+// PredictMigrationTime: no migration-time model in the ai-engine.
 func (p *HTTPMigrationAIProvider) PredictMigrationTime(sourceNode, destNode, vmSize string) (time.Duration, float64, error) {
-	reqData := map[string]interface{}{
-		"source_node": sourceNode,
-		"dest_node":   destNode,
-		"vm_size":     vmSize,
-	}
-
-	resp, err := p.makeRequest("/predict/migration_time", reqData)
-	if err != nil {
-		return 0, 0, err
-	}
-
-	duration := time.Duration(resp["duration_seconds"].(float64)) * time.Second
-	confidence := resp["confidence"].(float64)
-
-	return duration, confidence, nil
+	return 0, 0, migrationAIUnsupported("migration time prediction")
 }
 
-// PredictBandwidthRequirements predicts bandwidth requirements
+// PredictBandwidthRequirements: no bandwidth model in the ai-engine.
 func (p *HTTPMigrationAIProvider) PredictBandwidthRequirements(vmSize, networkConditions string) (int64, error) {
-	reqData := map[string]interface{}{
-		"vm_size":            vmSize,
-		"network_conditions": networkConditions,
-	}
-
-	resp, err := p.makeRequest("/predict/bandwidth", reqData)
-	if err != nil {
-		return 0, err
-	}
-
-	bandwidth := int64(resp["bandwidth"].(float64))
-	return bandwidth, nil
+	return 0, migrationAIUnsupported("bandwidth prediction")
 }
 
-// PredictOptimalPath predicts optimal migration path
+// PredictOptimalPath: no path model in the ai-engine.
 func (p *HTTPMigrationAIProvider) PredictOptimalPath(sourceNode, destNode string, networkTopology map[string]interface{}) ([]string, error) {
-	reqData := map[string]interface{}{
-		"source_node":      sourceNode,
-		"dest_node":        destNode,
-		"network_topology": networkTopology,
-	}
-
-	resp, err := p.makeRequest("/predict/optimal_path", reqData)
-	if err != nil {
-		return nil, err
-	}
-
-	pathInterface := resp["path"].([]interface{})
-	path := make([]string, len(pathInterface))
-	for i, p := range pathInterface {
-		path[i] = p.(string)
-	}
-
-	return path, nil
+	return nil, migrationAIUnsupported("optimal path prediction")
 }
 
-// OptimizeMigrationStrategy optimizes migration strategy
+// OptimizeMigrationStrategy: no strategy model in the ai-engine.
 func (p *HTTPMigrationAIProvider) OptimizeMigrationStrategy(vmData, networkData map[string]interface{}) (MigrationStrategy, error) {
-	reqData := map[string]interface{}{
-		"vm_data":      vmData,
-		"network_data": networkData,
-	}
-
-	resp, err := p.makeRequest("/optimize/migration_strategy", reqData)
-	if err != nil {
-		return MigrationStrategy{}, err
-	}
-
-	strategy := MigrationStrategy{
-		Type:                MigrationType(resp["type"].(string)),
-		MemoryIterations:    int(resp["memory_iterations"].(float64)),
-		CompressionLevel:    int(resp["compression_level"].(float64)),
-		BandwidthAllocation: int64(resp["bandwidth_allocation"].(float64)),
-		Confidence:          resp["confidence"].(float64),
-	}
-
-	return strategy, nil
+	return MigrationStrategy{}, migrationAIUnsupported("migration strategy optimization")
 }
 
-// OptimizeCompressionSettings optimizes compression settings
+// OptimizeCompressionSettings: no compression model in the ai-engine.
 func (p *HTTPMigrationAIProvider) OptimizeCompressionSettings(dataProfile map[string]interface{}) (CompressionConfig, error) {
-	reqData := map[string]interface{}{
-		"data_profile": dataProfile,
-	}
-
-	resp, err := p.makeRequest("/optimize/compression", reqData)
-	if err != nil {
-		return CompressionConfig{}, err
-	}
-
-	config := CompressionConfig{
-		Type:       parseCompressionType(resp["type"].(string)),
-		Level:      int(resp["level"].(float64)),
-		ChunkSize:  int(resp["chunk_size"].(float64)),
-		Confidence: resp["confidence"].(float64),
-	}
-
-	return config, nil
+	return CompressionConfig{}, migrationAIUnsupported("compression optimization")
 }
 
-// OptimizeMemoryIterations optimizes memory iterations
+// OptimizeMemoryIterations: no pre-copy model in the ai-engine.
 func (p *HTTPMigrationAIProvider) OptimizeMemoryIterations(vmMemoryPattern map[string]interface{}) (int, error) {
-	reqData := map[string]interface{}{
-		"vm_memory_pattern": vmMemoryPattern,
-	}
-
-	resp, err := p.makeRequest("/optimize/memory_iterations", reqData)
-	if err != nil {
-		return 0, err
-	}
-
-	iterations := int(resp["iterations"].(float64))
-	return iterations, nil
+	return 0, migrationAIUnsupported("memory iteration optimization")
 }
 
-// AnalyzeNetworkConditions analyzes current network conditions
+// AnalyzeNetworkConditions: no network model in the ai-engine.
 func (p *HTTPMigrationAIProvider) AnalyzeNetworkConditions(nodeID string) (NetworkConditions, error) {
-	reqData := map[string]interface{}{
-		"node_id": nodeID,
-	}
-
-	resp, err := p.makeRequest("/analyze/network_conditions", reqData)
-	if err != nil {
-		return NetworkConditions{}, err
-	}
-
-	conditions := NetworkConditions{
-		Bandwidth:          int64(resp["bandwidth"].(float64)),
-		Latency:            int(resp["latency"].(float64)),
-		PacketLoss:         resp["packet_loss"].(float64),
-		Jitter:             int(resp["jitter"].(float64)),
-		CongestionLevel:    resp["congestion_level"].(float64),
-		PredictedStability: resp["predicted_stability"].(float64),
-	}
-
-	return conditions, nil
+	return NetworkConditions{}, migrationAIUnsupported("network condition analysis")
 }
 
-// DetectAnomalies detects anomalies in migration metrics
+// DetectAnomalies: the ai-engine's anomaly model is not trained on migration metrics.
 func (p *HTTPMigrationAIProvider) DetectAnomalies(migrationMetrics map[string]interface{}) ([]AnomalyAlert, error) {
-	reqData := map[string]interface{}{
-		"metrics": migrationMetrics,
-	}
-
-	resp, err := p.makeRequest("/analyze/anomalies", reqData)
-	if err != nil {
-		return nil, err
-	}
-
-	anomaliesInterface := resp["anomalies"].([]interface{})
-	anomalies := make([]AnomalyAlert, len(anomaliesInterface))
-
-	for i, a := range anomaliesInterface {
-		anomalyMap := a.(map[string]interface{})
-		recommendationsInterface := anomalyMap["recommendations"].([]interface{})
-		recommendations := make([]string, len(recommendationsInterface))
-		for j, r := range recommendationsInterface {
-			recommendations[j] = r.(string)
-		}
-
-		anomalies[i] = AnomalyAlert{
-			Type:            anomalyMap["type"].(string),
-			Severity:        anomalyMap["severity"].(string),
-			Message:         anomalyMap["message"].(string),
-			Confidence:      anomalyMap["confidence"].(float64),
-			Timestamp:       time.Now(), // Would parse from response in real implementation
-			Recommendations: recommendations,
-		}
-	}
-
-	return anomalies, nil
+	return nil, migrationAIUnsupported("migration anomaly detection")
 }
 
-// RecommendDynamicAdjustments recommends dynamic adjustments
+// RecommendDynamicAdjustments: no adjustment model in the ai-engine.
 func (p *HTTPMigrationAIProvider) RecommendDynamicAdjustments(migrationID string, currentMetrics map[string]interface{}) ([]AdjustmentRecommendation, error) {
-	reqData := map[string]interface{}{
-		"migration_id":    migrationID,
-		"current_metrics": currentMetrics,
-	}
-
-	resp, err := p.makeRequest("/recommend/adjustments", reqData)
-	if err != nil {
-		return nil, err
-	}
-
-	recommendationsInterface := resp["recommendations"].([]interface{})
-	recommendations := make([]AdjustmentRecommendation, len(recommendationsInterface))
-
-	for i, r := range recommendationsInterface {
-		recMap := r.(map[string]interface{})
-		recommendations[i] = AdjustmentRecommendation{
-			Parameter:        recMap["parameter"].(string),
-			CurrentValue:     recMap["current_value"],
-			RecommendedValue: recMap["recommended_value"],
-			Reason:           recMap["reason"].(string),
-			Confidence:       recMap["confidence"].(float64),
-			Impact:           recMap["impact"].(string),
-		}
-	}
-
-	return recommendations, nil
+	return nil, migrationAIUnsupported("dynamic adjustment recommendation")
 }
 
-// AnalyzeMigrationPatterns analyzes migration patterns
+// AnalyzeMigrationPatterns: no pattern model in the ai-engine.
 func (p *HTTPMigrationAIProvider) AnalyzeMigrationPatterns(historicalData []MigrationRecord) ([]PatternInsight, error) {
-	reqData := map[string]interface{}{
-		"historical_data": historicalData,
-	}
-
-	resp, err := p.makeRequest("/analyze/patterns", reqData)
-	if err != nil {
-		return nil, err
-	}
-
-	patternsInterface := resp["patterns"].([]interface{})
-	patterns := make([]PatternInsight, len(patternsInterface))
-
-	for i, p := range patternsInterface {
-		patternMap := p.(map[string]interface{})
-		recommendationsInterface := patternMap["recommendations"].([]interface{})
-		recommendations := make([]string, len(recommendationsInterface))
-		for j, r := range recommendationsInterface {
-			recommendations[j] = r.(string)
-		}
-
-		patterns[i] = PatternInsight{
-			Pattern:         patternMap["pattern"].(string),
-			Frequency:       int(patternMap["frequency"].(float64)),
-			SuccessRate:     patternMap["success_rate"].(float64),
-			AvgDuration:     time.Duration(patternMap["avg_duration"].(float64)) * time.Second,
-			Recommendations: recommendations,
-		}
-	}
-
-	return patterns, nil
+	return nil, migrationAIUnsupported("migration pattern analysis")
 }
 
-// PredictFailureRisk predicts migration failure risk
+// PredictFailureRisk: no migration failure-risk model in the ai-engine.
 func (p *HTTPMigrationAIProvider) PredictFailureRisk(migrationParams map[string]interface{}) (float64, error) {
-	reqData := map[string]interface{}{
-		"migration_params": migrationParams,
-	}
-
-	resp, err := p.makeRequest("/predict/failure_risk", reqData)
-	if err != nil {
-		return 0, err
-	}
-
-	risk := resp["risk"].(float64)
-	return risk, nil
-}
-
-// makeRequest makes an HTTP request to the AI service
-func (p *HTTPMigrationAIProvider) makeRequest(endpoint string, data map[string]interface{}) (map[string]interface{}, error) {
-	var lastErr error
-
-	for attempt := 0; attempt < p.retries; attempt++ {
-
-		jsonData, err := json.Marshal(data)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal request data: %w", err)
-		}
-
-		req, err := http.NewRequest("POST", p.endpoint+endpoint, bytes.NewBuffer(jsonData))
-		if err != nil {
-			return nil, fmt.Errorf("failed to create request: %w", err)
-		}
-
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, err := p.client.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("request failed (attempt %d): %w", attempt+1, err)
-			if attempt < p.retries-1 {
-				time.Sleep(time.Duration(math.Pow(2, float64(attempt))) * time.Second)
-				continue
-			}
-			break
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("AI service returned status %d", resp.StatusCode)
-			if attempt < p.retries-1 {
-				time.Sleep(time.Duration(math.Pow(2, float64(attempt))) * time.Second)
-				continue
-			}
-			break
-		}
-
-		var result map[string]interface{}
-		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-			lastErr = fmt.Errorf("failed to decode response: %w", err)
-			if attempt < p.retries-1 {
-				time.Sleep(time.Duration(math.Pow(2, float64(attempt))) * time.Second)
-				continue
-			}
-			break
-		}
-
-		return result, nil
-	}
-
-	return nil, lastErr
+	return 0, migrationAIUnsupported("migration failure risk prediction")
 }
 
 // GetAIMetrics returns AI-related metrics

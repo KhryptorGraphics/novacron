@@ -1,6 +1,7 @@
 package prediction
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"os"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 )
 
 func TestDataCollector(t *testing.T) {
@@ -22,6 +24,7 @@ func TestDataCollector(t *testing.T) {
 
 	t.Run("CollectSamples", func(t *testing.T) {
 		collector := NewDataCollector(100*time.Millisecond, 100)
+		collector.SetProbeTargets([]string{localListener(t)})
 		collector.Start()
 		defer collector.Stop()
 
@@ -119,88 +122,157 @@ func TestDataCollectorStopRacingPersistence(t *testing.T) {
 	assert.ErrorIs(t, decoder.Decode(&extra), io.EOF)
 }
 
-func TestPredictionService(t *testing.T) {
-	t.Run("CreateService", func(t *testing.T) {
-		// Note: This test requires a valid ONNX model file
-		// In production, you would have a test model
-		t.Skip("Requires ONNX model file")
+// newFixtureService builds a PredictionService on the fixture model (see
+// lstm_predictor_test.go), skipping when ONNX Runtime is not usable here.
+func newFixtureService(t *testing.T) *PredictionService {
+	t.Helper()
+	newFixturePredictor(t) // probe: skips without ONNX Runtime
+	service, err := NewPredictionService(fixtureModel, time.Minute)
+	require.NoError(t, err)
+	// Keep Stop's final save out of /var/lib.
+	service.collector.dataPath = filepath.Join(t.TempDir(), "samples.jsonl")
+	t.Cleanup(func() { _ = service.Stop() })
+	return service
+}
 
-		service, err := NewPredictionService("test_model.onnx", 1*time.Minute)
-		require.NoError(t, err)
-		require.NotNil(t, service)
-		defer service.Stop()
+func TestPredictionService(t *testing.T) {
+	t.Run("TwoServicesInOneProcess", func(t *testing.T) {
+		// Per-instance metric registration used to panic on the second one.
+		newFixtureService(t)
+		newFixtureService(t)
+	})
+
+	t.Run("StartStopLifecycle", func(t *testing.T) {
+		service := newFixtureService(t)
+		assert.False(t, service.IsRunning(), "a new service must not report running")
+		require.NoError(t, service.Start(context.Background()))
+		assert.True(t, service.IsRunning())
+		assert.Error(t, service.Start(context.Background()), "second Start must fail")
+		require.NoError(t, service.Stop())
+		assert.False(t, service.IsRunning())
+	})
+
+	t.Run("UpdatePredictionUsesNewestSamples", func(t *testing.T) {
+		service := newFixtureService(t)
+		service.updatePrediction()
+		assert.Nil(t, service.GetPrediction(), "no prediction before 10 samples")
+
+		history := sampleHistory(12)
+		for _, s := range history {
+			service.collector.addSample(s)
+		}
+		service.updatePrediction()
+		pred := service.GetPrediction()
+		require.NotNil(t, pred)
+		assert.InDelta(t, history[11].BandwidthMbps, pred.PredictedBandwidthMbps, 0.5)
+		assert.InDelta(t, history[11].LatencyMs, pred.PredictedLatencyMs, 0.01)
+		assert.Equal(t, "v1", pred.ModelVersion)
 	})
 
 	t.Run("OptimalStreamCount", func(t *testing.T) {
-		t.Skip("Requires ONNX model file")
+		service := &PredictionService{}
+		assert.Equal(t, 4, service.GetOptimalStreamCount(), "default without a prediction")
 
-		service, err := NewPredictionService("test_model.onnx", 1*time.Minute)
-		require.NoError(t, err)
-		defer service.Stop()
-
-		// Manually set a prediction for testing
-		service.mu.Lock()
 		service.currentPrediction = &BandwidthPrediction{
 			PredictedBandwidthMbps: 200.0,
 			PredictedLatencyMs:     30.0,
 			PredictedPacketLoss:    0.01,
 			Confidence:             0.85,
-			ValidUntil:             time.Now().Add(15 * time.Minute),
 		}
-		service.mu.Unlock()
+		assert.Equal(t, 10, service.GetOptimalStreamCount()) // 200/20 - 30/50
 
-		streamCount := service.GetOptimalStreamCount()
-		assert.Greater(t, streamCount, 0)
-		assert.LessOrEqual(t, streamCount, 16)
+		service.currentPrediction.PredictedPacketLoss = 0.05
+		assert.Equal(t, 7, service.GetOptimalStreamCount()) // 10 * 3/4
+
+		service.currentPrediction.Confidence = 0.4
+		assert.Equal(t, 4, service.GetOptimalStreamCount(), "low confidence uses the default")
 	})
 
 	t.Run("OptimalBufferSize", func(t *testing.T) {
-		t.Skip("Requires ONNX model file")
+		service := &PredictionService{}
+		assert.Equal(t, 65536, service.GetOptimalBufferSize(), "default without a prediction")
 
-		service, err := NewPredictionService("test_model.onnx", 1*time.Minute)
-		require.NoError(t, err)
-		defer service.Stop()
-
-		service.mu.Lock()
 		service.currentPrediction = &BandwidthPrediction{
 			PredictedBandwidthMbps: 100.0,
 			PredictedLatencyMs:     50.0,
 			PredictedJitterMs:      5.0,
 			Confidence:             0.8,
 		}
-		service.mu.Unlock()
+		// BDP 12.5 MB/s * 50 ms = 625000, jitter 5 ms * 12.5 MB/s = 62500.
+		assert.Equal(t, 687500, service.GetOptimalBufferSize())
 
-		bufferSize := service.GetOptimalBufferSize()
-		assert.GreaterOrEqual(t, bufferSize, 16384) // Min 16KB
-		assert.LessOrEqual(t, bufferSize, 1048576)  // Max 1MB
+		service.currentPrediction.PredictedBandwidthMbps = 10000
+		assert.Equal(t, 1048576, service.GetOptimalBufferSize(), "capped at 1 MiB")
 	})
+}
+
+func newTestOptimizer(pred *BandwidthPrediction) *AMSTOptimizer {
+	return NewAMSTOptimizer(&PredictionService{currentPrediction: pred}, zap.NewNop())
 }
 
 func TestAMSTOptimizer(t *testing.T) {
 	t.Run("CreateOptimizer", func(t *testing.T) {
-		t.Skip("Requires prediction service")
-
-		// Would need a mock prediction service
-		// optimizer := NewAMSTOptimizer(mockService, logger)
-		// assert.NotNil(t, optimizer)
+		o := newTestOptimizer(nil)
+		params := o.GetCurrentParameters()
+		assert.Equal(t, 16, params.NumStreams)
+		assert.Equal(t, 65536, params.BufferSize)
+		assert.Zero(t, params.Confidence)
 	})
 
 	t.Run("CalculateOptimalParameters", func(t *testing.T) {
-		t.Skip("Requires prediction service")
+		o := newTestOptimizer(nil)
+		cases := []struct {
+			pred           BandwidthPrediction
+			streams, chunk int
+			buffer         int
+		}{
+			// 10 streams, BDP 12.5 MB/s * 20 ms = 250000.
+			{BandwidthPrediction{PredictedBandwidthMbps: 100, PredictedLatencyMs: 20}, 10, 25000, 250000},
+			// 50 streams * 3/4 for loss; BDP capped at 1 MiB; chunk halved for loss.
+			{BandwidthPrediction{PredictedBandwidthMbps: 500, PredictedLatencyMs: 100, PredictedPacketLoss: 0.05}, 37, 14169, 1048576},
+			// 5 * 1.3 = 6, * 3/4 = 4; chunk floor 8 KiB.
+			{BandwidthPrediction{PredictedBandwidthMbps: 50, PredictedLatencyMs: 10, PredictedPacketLoss: 0.05}, 4, 8192, 62500},
+		}
+		for _, c := range cases {
+			p := o.calculateOptimalParameters(&c.pred)
+			assert.Equal(t, c.streams, p.NumStreams, "streams for %+v", c.pred)
+			assert.Equal(t, c.buffer, p.BufferSize, "buffer for %+v", c.pred)
+			assert.Equal(t, c.chunk, p.ChunkSize, "chunk for %+v", c.pred)
+			assert.Equal(t, p.BufferSize*p.NumStreams, p.WindowSize)
+		}
+	})
 
-		// Test parameter calculation with various predictions
-		// predictions := []BandwidthPrediction{
-		//     {PredictedBandwidthMbps: 100, PredictedLatencyMs: 20},
-		//     {PredictedBandwidthMbps: 500, PredictedLatencyMs: 100},
-		//     {PredictedBandwidthMbps: 50, PredictedLatencyMs: 10, PredictedPacketLoss: 0.05},
-		// }
+	t.Run("OptimizeAppliesOnlyConfidentPredictions", func(t *testing.T) {
+		pred := &BandwidthPrediction{PredictedBandwidthMbps: 100, PredictedLatencyMs: 20, Confidence: 0.7}
+		o := newTestOptimizer(pred)
+		o.optimizeParameters()
+		history := o.GetOptimizationHistory()
+		require.Len(t, history, 1)
+		assert.False(t, history[0].Applied, "0.7 is recorded but not applied")
+		assert.Equal(t, 16, o.GetCurrentParameters().NumStreams)
+
+		pred.Confidence = 0.9
+		o.optimizeParameters()
+		assert.True(t, o.GetOptimizationHistory()[1].Applied)
+		assert.Equal(t, 10, o.GetCurrentParameters().NumStreams)
+
+		pred.Confidence = 0.5
+		o.optimizeParameters()
+		assert.Len(t, o.GetOptimizationHistory(), 2, "below 0.6 nothing is recorded")
 	})
 
 	t.Run("PreemptiveOptimization", func(t *testing.T) {
-		t.Skip("Requires prediction service")
+		pred := &BandwidthPrediction{PredictedBandwidthMbps: 50, PredictedLatencyMs: 50, Confidence: 0.84}
+		o := newTestOptimizer(pred)
+		assert.Nil(t, o.PreemptiveOptimization(), "needs confidence >= 0.85")
 
-		// Test that preemptive optimization only triggers with high confidence
-		// and significant parameter changes
+		pred.Confidence = 0.9
+		params := o.PreemptiveOptimization()
+		require.NotNil(t, params, "5 streams vs current 16 is a significant change")
+		assert.Equal(t, 5, params.NumStreams)
+
+		pred.PredictedBandwidthMbps = 160 // 16 streams: matches current
+		assert.Nil(t, o.PreemptiveOptimization())
 	})
 }
 
@@ -311,13 +383,30 @@ func BenchmarkCalculateStatistics(b *testing.B) {
 
 func TestIntegrationPredictionPipeline(t *testing.T) {
 	t.Run("EndToEndPrediction", func(t *testing.T) {
-		t.Skip("Requires full setup with ONNX model")
+		// collector samples -> LSTM (fixture model) -> AMST parameters
+		service := newFixtureService(t)
+		for i := range 10 {
+			service.collector.addSample(NetworkSample{
+				Timestamp:     time.Now().Add(time.Duration(i-10) * time.Minute),
+				BandwidthMbps: 400,
+				LatencyMs:     40,
+				PacketLoss:    0.001,
+				JitterMs:      2,
+				TimeOfDay:     10,
+				DayOfWeek:     2,
+			})
+		}
+		service.updatePrediction()
+		pred := service.GetPrediction()
+		require.NotNil(t, pred)
+		assert.InDelta(t, 400, pred.PredictedBandwidthMbps, 0.5)
 
-		// This would test the full pipeline:
-		// 1. Data collector gathers samples
-		// 2. Prediction service uses LSTM to predict
-		// 3. AMST optimizer calculates parameters
-		// 4. Parameters are applied to transport
+		o := NewAMSTOptimizer(service, zap.NewNop())
+		params := o.calculateOptimalParameters(pred)
+		// 400 Mbps -> 40 streams; BDP 50 MB/s * 40 ms = 2 MB, capped at 1 MiB.
+		assert.Equal(t, 40, params.NumStreams)
+		assert.Equal(t, 1048576, params.BufferSize)
+		assert.InDelta(t, 400*1e6*0.95/8, float64(params.PacingRate), 100)
 	})
 }
 

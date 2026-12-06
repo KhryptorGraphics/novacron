@@ -108,6 +108,16 @@ func (d *KVMDriverEnhanced) evictStaleIncomingDestLocked(destID string) {
 // be reachable on this host (shared storage / same filesystem as the source)
 // and the source must run with file.locking=off. Returns the dest VM ID.
 func (d *KVMDriverEnhanced) StartIncomingWithDisk(ctx context.Context, destID, destDir, incomingURI, diskPath string, config VMConfig) (string, error) {
+	if err := ValidateIncomingMigrationURI(incomingURI); err != nil {
+		return "", err
+	}
+	// The shared disk is opened as -blockdev ...,file.filename=<path>: refuse
+	// relative paths, protocol strings and option separators.
+	if diskPath != "" {
+		if err := validateQEMUHostPath("incoming migration disk", diskPath); err != nil {
+			return "", err
+		}
+	}
 	d.vmLock.Lock()
 	defer d.vmLock.Unlock()
 	d.evictStaleIncomingDestLocked(destID)
@@ -171,9 +181,12 @@ func (d *KVMDriverEnhanced) completeDeferredIncoming(dest *KVMVMInfo) error {
 	if dest.IncomingURI == "" {
 		return nil
 	}
+	if err := ValidateIncomingMigrationURI(dest.IncomingURI); err != nil {
+		return err
+	}
 	q, err := qmpDial(filepath.Join(d.runtimeDir(dest), "qmp.sock"), 10*time.Second)
 	if err != nil {
-		return fmt.Errorf("dest QMP for deferred incoming: %w", err)
+		return fmt.Errorf("dest QMP for deferred incoming: %w; qemu stderr: %s", err, tailQEMUStderr(d.runtimeDir(dest)))
 	}
 	defer q.Close()
 
@@ -248,6 +261,9 @@ func (d *KVMDriverEnhanced) migrateWithStats(ctx context.Context, vmID, target s
 	}
 	if uri == "" {
 		return 0, 0, fmt.Errorf("migration target URI required (target_node is a node id, not a QEMU URI)")
+	}
+	if err := ValidateMigrationURI(uri); err != nil {
+		return 0, 0, err
 	}
 	// dest_vm_id (optional) lets a same-host caller name the destination so a
 	// failed migration can abort the half-started dest qemu (see rollback below).
@@ -583,6 +599,12 @@ func (d *KVMDriverEnhanced) rollbackFailedMigration(q *qmpConn, srcVMID, destID 
 // the source must drive-mirror into (advertiseHost is the address the source
 // reaches this host on: 127.0.0.1 for same-host, the node IP for cross-node).
 func (d *KVMDriverEnhanced) StartIncomingBlock(ctx context.Context, destID, destDir, incomingURI, advertiseHost string, virtualSizeBytes int64, config VMConfig) (string, string, error) {
+	if err := ValidateIncomingMigrationURI(incomingURI); err != nil {
+		return "", "", err
+	}
+	if err := validMigrationHost(advertiseHost); err != nil {
+		return "", "", fmt.Errorf("block-migration advertise host rejected: %w", err)
+	}
 	d.vmLock.Lock()
 	defer d.vmLock.Unlock()
 	d.evictStaleIncomingDestLocked(destID)
@@ -640,7 +662,7 @@ func (d *KVMDriverEnhanced) StartIncomingBlock(ctx context.Context, destID, dest
 		delete(d.vms, destID)
 		return "", "", err
 	}
-	if err := nbdExportDisk(qmpSock, nbdPort); err != nil {
+	if err := nbdExportDisk(qmpSock, advertiseHost, nbdPort); err != nil {
 		_ = d.stopVMInternal(dest)
 		delete(d.vms, destID)
 		return "", "", fmt.Errorf("dest %s NBD export failed: %w", destID, err)
@@ -671,6 +693,12 @@ func (d *KVMDriverEnhanced) migrateBlockWithStats(ctx context.Context, vmID, ram
 	d.vmLock.RUnlock()
 	if ramURI == "" || nbdURI == "" {
 		return 0, 0, fmt.Errorf("block migration requires both a RAM URI and an NBD target URI")
+	}
+	if err := ValidateMigrationURI(ramURI); err != nil {
+		return 0, 0, err
+	}
+	if err := ValidateNBDMirrorTarget(nbdURI); err != nil {
+		return 0, 0, err
 	}
 
 	sock := filepath.Join(d.runtimeDir(vmInfo), "qmp.sock")
@@ -854,7 +882,19 @@ func (d *KVMDriverEnhanced) AwaitFinishIncomingBlock(destID string, timeout time
 
 // nbdExportDisk starts the QEMU NBD server on the dest QMP socket and exports the
 // migration disk node writable, so a source can drive-mirror into this dest.
-func nbdExportDisk(qmpSock string, nbdPort int) error {
+//
+// The export is unauthenticated (QEMU's only NBD client authorisation is TLS
+// x509 tls-authz, which the fabric does not provision), so it is narrowed as
+// far as QEMU allows: it listens only on bindHost -- the address the source was
+// told to connect to -- instead of every interface, and max-connections=1
+// lets exactly one client (the source's drive-mirror) attach; a second
+// connection, from anyone, is refused while the mirror holds the slot. QEMU
+// cannot filter NBD clients by source IP.
+func nbdExportDisk(qmpSock, bindHost string, nbdPort int) error {
+	host := strings.TrimSuffix(strings.TrimPrefix(bindHost, "["), "]")
+	if host == "" {
+		return fmt.Errorf("nbd export needs the address the source connects to")
+	}
 	q, err := qmpDial(qmpSock, 10*time.Second)
 	if err != nil {
 		return fmt.Errorf("connect dest QMP: %w", err)
@@ -864,8 +904,9 @@ func nbdExportDisk(qmpSock string, nbdPort int) error {
 	if _, err := q.execute("nbd-server-start", map[string]interface{}{
 		"addr": map[string]interface{}{
 			"type": "inet",
-			"data": map[string]interface{}{"host": "0.0.0.0", "port": strconv.Itoa(nbdPort)},
+			"data": map[string]interface{}{"host": host, "port": strconv.Itoa(nbdPort)},
 		},
+		"max-connections": 1,
 	}); err != nil {
 		return fmt.Errorf("nbd-server-start: %w", err)
 	}

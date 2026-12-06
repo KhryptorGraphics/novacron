@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 // TestMigrationCPUHintsFallsBackToLiveProcess reproduces novacron-z59: a
@@ -21,7 +20,7 @@ func TestMigrationCPUHintsFallsBackToLiveProcess(t *testing.T) {
 	}
 
 	base := t.TempDir()
-	drv, err := newKVMDriverEnhanced(qemuBin, filepath.Join(base, "vms"), 3*time.Second)
+	drv, err := newKVMDriverEnhanced(qemuBin, filepath.Join(base, "vms"), realQEMUStartupTimeout)
 	if err != nil {
 		t.Skipf("skip: KVM driver init failed: %v", err)
 	}
@@ -71,7 +70,7 @@ func TestMigrationCPUHintsNilWhenProcessGone(t *testing.T) {
 		t.Skip("skip: no qemu-system for this arch")
 	}
 	base := t.TempDir()
-	drv, err := newKVMDriverEnhanced(qemuBin, filepath.Join(base, "vms"), 3*time.Second)
+	drv, err := newKVMDriverEnhanced(qemuBin, filepath.Join(base, "vms"), realQEMUStartupTimeout)
 	if err != nil {
 		t.Skipf("skip: KVM driver init failed: %v", err)
 	}

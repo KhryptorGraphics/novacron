@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
-	"math/rand"
 	"net"
+	"net/http"
 	"os"
+	"sort"
 	"sync"
 	"time"
 
@@ -70,9 +72,14 @@ type DataCollector struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// Network measurement tools
-	pingTargets   []string
-	bandwidthTest string
+	// Network measurement targets. probeTargets are "host:port" TCP endpoints
+	// whose connect time is the latency sample; bandwidthURL, when set, is an
+	// HTTP(S) URL whose body is downloaded (up to bandwidthProbeBytes) to
+	// measure throughput. With no bandwidthURL, bandwidth is not measured and
+	// samples carry 0.
+	probeTargets []string
+	probeTimeout time.Duration
+	bandwidthURL string
 
 	// Data persistence
 	dataPath     string
@@ -99,12 +106,12 @@ func NewDataCollector(collectInterval time.Duration, maxSamples int) *DataCollec
 		cancel:          cancel,
 		dataPath:        "/var/lib/novacron/dwcp/network_samples.jsonl",
 		saveInterval:    5 * time.Minute,
-		pingTargets: []string{
-			"8.8.8.8",        // Google DNS
-			"1.1.1.1",        // Cloudflare DNS
-			"208.67.222.222", // OpenDNS
+		probeTargets: []string{
+			"8.8.8.8:53",        // Google DNS over TCP
+			"1.1.1.1:53",        // Cloudflare DNS over TCP
+			"208.67.222.222:53", // OpenDNS over TCP
 		},
-		bandwidthTest: "speedtest.net",
+		probeTimeout: 2 * time.Second,
 	}
 
 	// Initialize Prometheus metrics
@@ -161,97 +168,120 @@ func (c *DataCollector) collectLoop() {
 	}
 }
 
+// SetProbeTargets replaces the "host:port" TCP endpoints used for latency
+// and loss probes. Call before Start.
+func (c *DataCollector) SetProbeTargets(targets []string) {
+	c.probeTargets = append([]string(nil), targets...)
+}
+
+// SetBandwidthURL sets the HTTP(S) URL downloaded to measure throughput; an
+// empty URL disables bandwidth measurement. Call before Start.
+func (c *DataCollector) SetBandwidthURL(url string) {
+	c.bandwidthURL = url
+}
+
+// bandwidthProbeBytes caps how much of bandwidthURL one sample downloads.
+const bandwidthProbeBytes = 8 << 20
+
 // collectSample performs network measurements
 func (c *DataCollector) collectSample() NetworkSample {
 	now := time.Now()
+	latency, loss := c.probeTargetsOnce()
 
-	sample := NetworkSample{
+	return NetworkSample{
 		Timestamp:     now,
 		BandwidthMbps: c.measureBandwidth(),
-		LatencyMs:     c.measureLatency(),
-		PacketLoss:    c.measurePacketLoss(),
+		LatencyMs:     latency,
+		PacketLoss:    loss,
 		JitterMs:      c.measureJitter(),
 		TimeOfDay:     now.Hour(),
 		DayOfWeek:     int(now.Weekday()),
 		NodeID:        c.getNodeID(),
-		PeerID:        c.selectPeer(),
+		PeerID:        c.bandwidthURL,
 	}
-
-	return sample
 }
 
-// measureBandwidth performs bandwidth measurement
+// measureBandwidth downloads up to bandwidthProbeBytes from bandwidthURL and
+// returns the observed throughput in Mbps. It returns 0 when no URL is
+// configured or the download fails: an unmeasured sample is never invented.
 func (c *DataCollector) measureBandwidth() float64 {
-	// In production, this would use actual bandwidth testing
-	// For now, simulate with realistic patterns
-
-	hour := time.Now().Hour()
-	baseBandwidth := 100.0 // Base 100 Mbps
-
-	// Time-of-day patterns
-	var multiplier float64
-	switch {
-	case hour >= 9 && hour <= 17: // Business hours
-		multiplier = 0.7
-	case hour >= 19 && hour <= 23: // Evening peak
-		multiplier = 0.5
-	default: // Night/early morning
-		multiplier = 0.9
+	if c.bandwidthURL == "" {
+		return 0
 	}
-
-	// Add some random variation
-	variation := (rand.Float64() - 0.5) * 20
-	bandwidth := baseBandwidth*multiplier + variation
-
-	return math.Max(10, bandwidth) // Minimum 10 Mbps
+	ctx, cancel := context.WithTimeout(c.ctx, c.probeWindow())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.bandwidthURL, nil)
+	if err != nil {
+		return 0
+	}
+	start := time.Now()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return 0
+	}
+	n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, bandwidthProbeBytes))
+	elapsed := time.Since(start).Seconds()
+	if n == 0 || elapsed <= 0 {
+		return 0
+	}
+	return float64(n) * 8 / elapsed / 1e6
 }
 
-// measureLatency measures network latency
-func (c *DataCollector) measureLatency() float64 {
-	latencies := make([]float64, 0, len(c.pingTargets))
+// probeWindow bounds one measurement so a sample finishes within the
+// collection interval.
+func (c *DataCollector) probeWindow() time.Duration {
+	if c.collectInterval > 0 && c.collectInterval < c.probeTimeout {
+		return c.collectInterval
+	}
+	return c.probeTimeout
+}
 
-	for _, target := range c.pingTargets {
-		if lat := c.pingHost(target); lat > 0 {
-			latencies = append(latencies, lat)
+// probeTargetsOnce dials every probe target concurrently over TCP. Latency
+// is the median connect time of the targets that answered; loss is the
+// fraction of targets that did not answer within the probe window (a
+// connect-failure ratio, not ICMP packet loss). With no targets both are 0.
+func (c *DataCollector) probeTargetsOnce() (latencyMs, loss float64) {
+	if len(c.probeTargets) == 0 {
+		return 0, 0
+	}
+	window := c.probeWindow()
+	results := make([]float64, len(c.probeTargets))
+	var wg sync.WaitGroup
+	for i, target := range c.probeTargets {
+		wg.Add(1)
+		go func(i int, target string) {
+			defer wg.Done()
+			results[i] = c.pingHost(target, window)
+		}(i, target)
+	}
+	wg.Wait()
+
+	latencies := make([]float64, 0, len(results))
+	for _, r := range results {
+		if r >= 0 {
+			latencies = append(latencies, r)
 		}
 	}
-
-	if len(latencies) == 0 {
-		// Fallback to simulated value
-		return 20.0 + rand.Float64()*10
-	}
-
-	// Return median latency
-	return median(latencies)
+	loss = float64(len(results)-len(latencies)) / float64(len(results))
+	return median(latencies), loss
 }
 
-// pingHost performs a simple ping measurement
-func (c *DataCollector) pingHost(host string) float64 {
-	timeout := 2 * time.Second
+// pingHost returns the TCP connect time to target ("host:port") in
+// milliseconds, or -1 when the connection fails within timeout.
+func (c *DataCollector) pingHost(target string, timeout time.Duration) float64 {
+	dialer := net.Dialer{Timeout: timeout}
 	start := time.Now()
-
-	conn, err := net.DialTimeout("udp", host+":53", timeout)
+	conn, err := dialer.DialContext(c.ctx, "tcp", target)
 	if err != nil {
 		return -1
 	}
-	defer conn.Close()
-
 	elapsed := time.Since(start)
-	return float64(elapsed.Milliseconds())
-}
-
-// measurePacketLoss measures packet loss rate
-func (c *DataCollector) measurePacketLoss() float64 {
-	// In production, send multiple packets and measure loss
-	// For now, simulate realistic values
-
-	// Most of the time, packet loss is very low
-	if rand.Float64() < 0.95 {
-		return rand.Float64() * 0.01 // 0-1% loss
-	}
-
-	// Occasionally higher loss
-	return rand.Float64() * 0.05 // 0-5% loss
+	conn.Close()
+	return float64(elapsed.Microseconds()) / 1000
 }
 
 // measureJitter estimates network jitter as the standard deviation of recently
@@ -474,25 +504,19 @@ func (c *DataCollector) getNodeID() string {
 	return hostname
 }
 
-// selectPeer selects a peer for measurement
-func (c *DataCollector) selectPeer() string {
-	peers := []string{"peer1", "peer2", "peer3", "peer4"}
-	return peers[rand.Intn(len(peers))]
-}
-
 // Helper functions
 
 func median(values []float64) float64 {
 	if len(values) == 0 {
 		return 0
 	}
-
-	// Simple median calculation (not fully sorted)
-	sum := 0.0
-	for _, v := range values {
-		sum += v
+	sorted := append([]float64(nil), values...)
+	sort.Float64s(sorted)
+	mid := len(sorted) / 2
+	if len(sorted)%2 == 1 {
+		return sorted[mid]
 	}
-	return sum / float64(len(values))
+	return (sorted[mid-1] + sorted[mid]) / 2
 }
 
 func average(values []float64) float64 {

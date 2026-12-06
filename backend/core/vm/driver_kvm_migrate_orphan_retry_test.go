@@ -28,7 +28,7 @@ func TestStaleIncomingDestEvictedOnRetry(t *testing.T) {
 
 	base := t.TempDir()
 	vmBase := filepath.Join(base, "vms")
-	drv, err := newKVMDriverEnhanced(qemuBin, vmBase, 3*time.Second)
+	drv, err := newKVMDriverEnhanced(qemuBin, vmBase, realQEMUStartupTimeout)
 	if err != nil {
 		t.Skipf("skip: KVM driver init failed: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestAbortIncomingDestRetriesTransientFailures(t *testing.T) {
 
 	addr := srv.Listener.Addr().String()
 	start := time.Now()
-	abortIncomingDest(addr, "vm-nxy-retry")
+	abortIncomingDest(addr, "dest-node", "vm-nxy-retry")
 	elapsed := time.Since(start)
 
 	if calls != 3 {
@@ -145,7 +145,7 @@ func TestAbortIncomingDestGivesUpAfterExhaustingRetries(t *testing.T) {
 	addr := srv.Listener.Addr().String()
 	done := make(chan struct{})
 	go func() {
-		abortIncomingDest(addr, "vm-nxy-give-up")
+		abortIncomingDest(addr, "dest-node", "vm-nxy-give-up")
 		close(done)
 	}()
 	select {

@@ -1,11 +1,17 @@
 package auth
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -15,20 +21,30 @@ import (
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
 	"github.com/skip2/go-qrcode"
+	"golang.org/x/crypto/bcrypt"
 )
 
-// TwoFactorService manages 2FA operations
+// TwoFactorService manages 2FA operations.
+//
+// At rest a TOTP secret is AES-256-GCM encrypted under a key derived from
+// encryptionKey ("enc:v1:" prefix) and every backup code is stored only as an
+// HMAC-SHA256 digest ("h1:" prefix); rows written by earlier releases in
+// plaintext are converted the first time they are read. Each user's last
+// accepted TOTP time step is recorded, so a code is accepted at most once.
 type TwoFactorService struct {
 	mu            sync.RWMutex
 	userSecrets   map[string]*UserTwoFactor
-	backupCodes   map[string][]string
 	rateLimiter   map[string]*RateLimit
 	issuer        string
 	encryptionKey []byte
 	db            *sql.DB
+	// passwordVerifier checks a user's password for step-up confirmation.
+	// With a database it defaults to bcrypt against users.password_hash.
+	passwordVerifier func(userID, password string) error
 }
 
-// UserTwoFactor stores 2FA data for a user
+// UserTwoFactor stores 2FA data for a user. In memory Secret is the plain
+// TOTP secret and BackupCodes holds digests only.
 type UserTwoFactor struct {
 	UserID      string    `json:"user_id"`
 	Secret      string    `json:"secret"`
@@ -39,6 +55,8 @@ type UserTwoFactor struct {
 	Algorithm   string    `json:"algorithm"`
 	Digits      int       `json:"digits"`
 	Period      int       `json:"period"`
+	// LastStep is the last accepted TOTP time step (unix time / period).
+	LastStep int64 `json:"-"`
 }
 
 // RateLimit tracks verification attempts
@@ -49,7 +67,8 @@ type RateLimit struct {
 	BlockedUntil time.Time `json:"blocked_until"`
 }
 
-// TwoFactorSetupResponse contains setup information
+// TwoFactorSetupResponse contains setup information. BackupCodes are the
+// only time the plain codes leave the service.
 type TwoFactorSetupResponse struct {
 	Secret      string   `json:"secret"`
 	QRCodeURL   string   `json:"qr_code_url"`
@@ -71,12 +90,37 @@ type TwoFactorVerifyResponse struct {
 	Error          string `json:"error,omitempty"`
 }
 
+// StepUp is the proof a sensitive 2FA change needs on top of the access
+// token: the account password and, when 2FA is enabled, a current TOTP code
+// or an unused backup code.
+type StepUp struct {
+	Password     string `json:"password"`
+	Code         string `json:"code"`
+	IsBackupCode bool   `json:"is_backup_code,omitempty"`
+}
+
+var (
+	// ErrStepUpRequired means the password or the second-factor code is missing.
+	ErrStepUpRequired = errors.New("password and a current 2FA code are required")
+	// ErrStepUpFailed means the password or the code is wrong (or replayed).
+	ErrStepUpFailed = errors.New("invalid password or 2FA code")
+	// ErrTwoFactorRateLimited means too many failed attempts.
+	ErrTwoFactorRateLimited = errors.New("too many failed 2FA attempts")
+	// ErrTwoFactorNotEnabled means the operation needs an enabled 2FA.
+	ErrTwoFactorNotEnabled = errors.New("2FA not enabled for user")
+	// ErrTwoFactorAlreadyEnabled means the operation is only valid during setup.
+	ErrTwoFactorAlreadyEnabled = errors.New("2FA already enabled for user")
+)
+
 const (
 	MaxVerificationAttempts = 5
 	RateLimitWindow         = 15 * time.Minute
 	BlockDuration           = 30 * time.Minute
 	BackupCodeLength        = 8
 	BackupCodeCount         = 10
+
+	encryptedSecretPrefix = "enc:v1:"
+	hashedBackupPrefix    = "h1:"
 )
 
 // NewTwoFactorService creates a new 2FA service. An optional database enables
@@ -84,19 +128,123 @@ const (
 func NewTwoFactorService(issuer string, encryptionKey []byte, db ...*sql.DB) *TwoFactorService {
 	service := &TwoFactorService{
 		userSecrets:   make(map[string]*UserTwoFactor),
-		backupCodes:   make(map[string][]string),
 		rateLimiter:   make(map[string]*RateLimit),
 		issuer:        issuer,
-		encryptionKey: encryptionKey,
+		encryptionKey: append([]byte(nil), encryptionKey...),
 	}
-	if len(db) > 0 {
+	if len(db) > 0 && db[0] != nil {
 		service.db = db[0]
+		service.passwordVerifier = service.verifyPasswordFromDB
 	}
 	return service
 }
 
+// SetPasswordVerifier replaces how step-up confirmation checks a password.
+func (tfs *TwoFactorService) SetPasswordVerifier(verify func(userID, password string) error) {
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	tfs.passwordVerifier = verify
+}
+
+// verifyPasswordFromDB checks password against the user's bcrypt hash.
+func (tfs *TwoFactorService) verifyPasswordFromDB(userID, password string) error {
+	var hash string
+	if err := tfs.db.QueryRow(`SELECT password_hash FROM users WHERE id = $1`, userID).Scan(&hash); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrStepUpFailed
+		}
+		return fmt.Errorf("load password hash: %w", err)
+	}
+	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) != nil {
+		return ErrStepUpFailed
+	}
+	return nil
+}
+
+// derivedKey derives a purpose-bound 32-byte key from the configured key.
+func (tfs *TwoFactorService) derivedKey(purpose string) ([]byte, error) {
+	if len(tfs.encryptionKey) == 0 {
+		return nil, errors.New("2FA encryption key not configured")
+	}
+	mac := hmac.New(sha256.New, tfs.encryptionKey)
+	mac.Write([]byte("novacron-2fa:" + purpose))
+	return mac.Sum(nil), nil
+}
+
+func (tfs *TwoFactorService) secretAEAD() (cipher.AEAD, error) {
+	key, err := tfs.derivedKey("totp-secret")
+	if err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(block)
+}
+
+// encryptSecret seals a TOTP secret for storage, bound to its user id.
+func (tfs *TwoFactorService) encryptSecret(userID, secret string) (string, error) {
+	aead, err := tfs.secretAEAD()
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	sealed := aead.Seal(nonce, nonce, []byte(secret), []byte(userID))
+	return encryptedSecretPrefix + base64.RawStdEncoding.EncodeToString(sealed), nil
+}
+
+// decryptSecret opens a stored secret. legacy reports a plaintext row from
+// before encryption, which the caller re-saves encrypted.
+func (tfs *TwoFactorService) decryptSecret(userID, stored string) (secret string, legacy bool, err error) {
+	if !strings.HasPrefix(stored, encryptedSecretPrefix) {
+		return stored, true, nil
+	}
+	aead, err := tfs.secretAEAD()
+	if err != nil {
+		return "", false, err
+	}
+	raw, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(stored, encryptedSecretPrefix))
+	if err != nil || len(raw) < aead.NonceSize() {
+		return "", false, errors.New("stored 2FA secret is malformed")
+	}
+	plain, err := aead.Open(nil, raw[:aead.NonceSize()], raw[aead.NonceSize():], []byte(userID))
+	if err != nil {
+		return "", false, errors.New("stored 2FA secret does not decrypt with the configured key")
+	}
+	return string(plain), false, nil
+}
+
+// hashBackupCode returns the stored digest of a backup code.
+func (tfs *TwoFactorService) hashBackupCode(code string) (string, error) {
+	key, err := tfs.derivedKey("backup-code")
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(strings.ToUpper(strings.TrimSpace(code))))
+	return hashedBackupPrefix + hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+func (tfs *TwoFactorService) hashBackupCodes(codes []string) ([]string, error) {
+	out := make([]string, 0, len(codes))
+	for _, c := range codes {
+		h, err := tfs.hashBackupCode(c)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, nil
+}
+
 // loadUser retrieves 2FA state lazily so new service instances recover
-// enrollment state without eagerly scanning every user at startup.
+// enrollment state without eagerly scanning every user at startup. A row
+// still holding a plaintext secret or plaintext backup codes is converted
+// and written back.
 func (tfs *TwoFactorService) loadUser(userID string) (*UserTwoFactor, error) {
 	tfs.mu.RLock()
 	user, exists := tfs.userSecrets[userID]
@@ -109,61 +257,121 @@ func (tfs *TwoFactorService) loadUser(userID string) (*UserTwoFactor, error) {
 	}
 
 	var backupCodesJSON []byte
+	var storedSecret string
 	user = &UserTwoFactor{UserID: userID}
 	err := tfs.db.QueryRow(`
 		SELECT secret, enabled, setup_at, last_used, backup_codes,
-		       algorithm, digits, period
+		       algorithm, digits, period, last_step
 		FROM user_two_factor WHERE user_id = $1
 	`, userID).Scan(
-		&user.Secret, &user.Enabled, &user.SetupAt, &user.LastUsed,
-		&backupCodesJSON, &user.Algorithm, &user.Digits, &user.Period,
+		&storedSecret, &user.Enabled, &user.SetupAt, &user.LastUsed,
+		&backupCodesJSON, &user.Algorithm, &user.Digits, &user.Period, &user.LastStep,
 	)
 	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(backupCodesJSON, &user.BackupCodes); err != nil {
+	secret, legacySecret, err := tfs.decryptSecret(userID, storedSecret)
+	if err != nil {
+		return nil, err
+	}
+	user.Secret = secret
+	var codes []string
+	if err := json.Unmarshal(backupCodesJSON, &codes); err != nil {
 		return nil, fmt.Errorf("decode stored 2FA backup codes: %w", err)
 	}
+	legacyCodes := false
+	for i, c := range codes {
+		if !strings.HasPrefix(c, hashedBackupPrefix) {
+			h, err := tfs.hashBackupCode(c)
+			if err != nil {
+				return nil, err
+			}
+			codes[i] = h
+			legacyCodes = true
+		}
+	}
+	user.BackupCodes = codes
 
 	tfs.mu.Lock()
 	if cached, found := tfs.userSecrets[userID]; found {
 		user = cached
 	} else {
 		tfs.userSecrets[userID] = user
+		if legacySecret || legacyCodes {
+			if err := tfs.saveUser(user); err != nil {
+				log.Printf("2FA: converting stored plaintext secrets for user %s failed: %v", userID, err)
+			}
+		}
 	}
 	tfs.mu.Unlock()
 	return user, nil
 }
 
+// saveUser persists a user's 2FA state with the secret encrypted. last_step
+// only moves forward, so a stale in-memory copy cannot re-open a used step.
 func (tfs *TwoFactorService) saveUser(user *UserTwoFactor) error {
 	if tfs.db == nil {
 		return nil
 	}
-	backupCodes, err := json.Marshal(user.BackupCodes)
+	secret, err := tfs.encryptSecret(user.UserID, user.Secret)
+	if err != nil {
+		return fmt.Errorf("encrypt 2FA secret: %w", err)
+	}
+	codes := user.BackupCodes
+	if codes == nil {
+		codes = []string{}
+	}
+	backupCodes, err := json.Marshal(codes)
 	if err != nil {
 		return fmt.Errorf("encode 2FA backup codes: %w", err)
 	}
-	_, err = tfs.db.Exec(`
-		INSERT INTO user_two_factor
-			(user_id, secret, enabled, setup_at, last_used, backup_codes, algorithm, digits, period)
-		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9)
-		ON CONFLICT (user_id) DO UPDATE SET
-			secret = EXCLUDED.secret, enabled = EXCLUDED.enabled,
-			setup_at = EXCLUDED.setup_at, last_used = EXCLUDED.last_used,
-			backup_codes = EXCLUDED.backup_codes, algorithm = EXCLUDED.algorithm,
-			digits = EXCLUDED.digits, period = EXCLUDED.period
-	`, user.UserID, user.Secret, user.Enabled, user.SetupAt, user.LastUsed,
-		string(backupCodes), user.Algorithm, user.Digits, user.Period)
+	_, err = tfs.db.Exec(sqlSaveTwoFactor, user.UserID, secret, user.Enabled, user.SetupAt, user.LastUsed,
+		string(backupCodes), user.Algorithm, user.Digits, user.Period, user.LastStep)
 	if err != nil {
 		return fmt.Errorf("persist 2FA state: %w", err)
 	}
 	return nil
 }
 
-// SetupTwoFactor initiates 2FA setup for a user
-func (tfs *TwoFactorService) SetupTwoFactor(userID, accountName string) (*TwoFactorSetupResponse, error) {
+const (
+	sqlSaveTwoFactor = `
+		INSERT INTO user_two_factor
+			(user_id, secret, enabled, setup_at, last_used, backup_codes, algorithm, digits, period, last_step)
+		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10)
+		ON CONFLICT (user_id) DO UPDATE SET
+			secret = EXCLUDED.secret, enabled = EXCLUDED.enabled,
+			setup_at = EXCLUDED.setup_at, last_used = EXCLUDED.last_used,
+			backup_codes = EXCLUDED.backup_codes, algorithm = EXCLUDED.algorithm,
+			digits = EXCLUDED.digits, period = EXCLUDED.period,
+			last_step = GREATEST(user_two_factor.last_step, EXCLUDED.last_step)`
+	// sqlClaimTOTPStep records an accepted time step only if it is newer
+	// than every step accepted before, atomically across processes.
+	sqlClaimTOTPStep = `
+		UPDATE user_two_factor SET last_step = $2, last_used = NOW()
+		WHERE user_id = $1 AND last_step < $2`
+	// sqlRevokeOtherSessions ends every live session of the user except the
+	// one making the request.
+	sqlRevokeOtherSessions = `
+		UPDATE sessions SET revoked_at = NOW()
+		WHERE user_id = $1 AND revoked_at IS NULL AND id::text <> $2`
+)
+
+// SetupTwoFactor initiates 2FA setup for a user. Replacing a secret that is
+// already enabled needs step-up confirmation with the current factor.
+func (tfs *TwoFactorService) SetupTwoFactor(userID, accountName string, proof ...StepUp) (*TwoFactorSetupResponse, error) {
 	if userID == "" || accountName == "" {
 		return nil, fmt.Errorf("user ID and account name are required")
+	}
+	if existing, err := tfs.loadUser(userID); err == nil && tfs.enabled(existing) {
+		var p StepUp
+		if len(proof) > 0 {
+			p = proof[0]
+		}
+		if err := tfs.ConfirmStepUp(userID, p); err != nil {
+			return nil, err
+		}
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("failed to load 2FA state: %w", err)
 	}
 
 	// Generate secret
@@ -179,10 +387,14 @@ func (tfs *TwoFactorService) SetupTwoFactor(userID, accountName string) (*TwoFac
 		return nil, fmt.Errorf("failed to generate TOTP key: %w", err)
 	}
 
-	// Generate backup codes
+	// Generate backup codes; only their digests are kept.
 	backupCodes, err := tfs.generateBackupCodes()
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate backup codes: %w", err)
+	}
+	hashed, err := tfs.hashBackupCodes(backupCodes)
+	if err != nil {
+		return nil, err
 	}
 
 	// Store user 2FA data (not enabled yet).
@@ -191,17 +403,23 @@ func (tfs *TwoFactorService) SetupTwoFactor(userID, accountName string) (*TwoFac
 		Secret:      key.Secret(),
 		Enabled:     false,
 		SetupAt:     time.Now(),
-		BackupCodes: backupCodes,
+		BackupCodes: hashed,
 		Algorithm:   otp.AlgorithmSHA1.String(),
 		Digits:      int(otp.DigitsSix),
 		Period:      30,
 	}
-	if err := tfs.saveUser(userTwoFactor); err != nil {
+	tfs.mu.Lock()
+	if prev, ok := tfs.userSecrets[userID]; ok {
+		userTwoFactor.LastStep = prev.LastStep
+	}
+	err = tfs.saveUser(userTwoFactor)
+	if err == nil {
+		tfs.userSecrets[userID] = userTwoFactor
+	}
+	tfs.mu.Unlock()
+	if err != nil {
 		return nil, err
 	}
-	tfs.mu.Lock()
-	tfs.userSecrets[userID] = userTwoFactor
-	tfs.mu.Unlock()
 
 	// Generate manual entry key (formatted for user convenience)
 	manualKey := tfs.formatManualEntryKey(key.Secret())
@@ -217,11 +435,65 @@ func (tfs *TwoFactorService) SetupTwoFactor(userID, accountName string) (*TwoFac
 	return response, nil
 }
 
+func (tfs *TwoFactorService) enabled(user *UserTwoFactor) bool {
+	tfs.mu.RLock()
+	defer tfs.mu.RUnlock()
+	return user.Enabled
+}
+
+// ConfirmStepUp checks the password and, when 2FA is enabled, a current TOTP
+// code (not replayed) or an unused backup code (consumed). Failures count
+// against the same rate limit as verification.
+func (tfs *TwoFactorService) ConfirmStepUp(userID string, p StepUp) error {
+	user, err := tfs.loadUser(userID)
+	notSetUp := errors.Is(err, sql.ErrNoRows)
+	if err != nil && !notSetUp {
+		return fmt.Errorf("failed to load 2FA state: %w", err)
+	}
+	needCode := !notSetUp && tfs.enabled(user)
+	if p.Password == "" || (needCode && strings.TrimSpace(p.Code) == "") {
+		return ErrStepUpRequired
+	}
+	if err := tfs.checkRateLimit(userID); err != nil {
+		return ErrTwoFactorRateLimited
+	}
+	tfs.mu.RLock()
+	verify := tfs.passwordVerifier
+	tfs.mu.RUnlock()
+	if verify == nil {
+		return errors.New("password verification unavailable")
+	}
+	if err := verify(userID, p.Password); err != nil {
+		if errors.Is(err, ErrStepUpFailed) {
+			tfs.recordFailedAttempt(userID)
+			return ErrStepUpFailed
+		}
+		return err
+	}
+	if needCode {
+		ok, err := tfs.verifyCode(userID, strings.TrimSpace(p.Code), p.IsBackupCode)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			tfs.recordFailedAttempt(userID)
+			return ErrStepUpFailed
+		}
+	}
+	tfs.resetRateLimit(userID)
+	return nil
+}
+
 // GenerateQRCode generates a QR code image for the setup
 func (tfs *TwoFactorService) GenerateQRCode(userID string) ([]byte, error) {
 	userTwoFactor, err := tfs.loadUser(userID)
 	if err != nil {
 		return nil, fmt.Errorf("2FA not set up for user %s", userID)
+	}
+	// The QR code carries the secret: it is shown while enrolling only, so a
+	// stolen access token cannot read an active secret back out.
+	if tfs.enabled(userTwoFactor) {
+		return nil, ErrTwoFactorAlreadyEnabled
 	}
 
 	// Reconstruct the URL for QR code generation
@@ -326,46 +598,73 @@ func (tfs *TwoFactorService) VerifyCode(req TwoFactorVerifyRequest) (*TwoFactorV
 	}, nil
 }
 
-// verifyCode internal method to verify codes
+// verifyCode checks a TOTP code (at most once per time step) or consumes a
+// backup code.
 func (tfs *TwoFactorService) verifyCode(userID, code string, isBackupCode bool) (bool, error) {
 	userTwoFactor, err := tfs.loadUser(userID)
 	if err != nil {
-		if err == sql.ErrNoRows {
-			return false, fmt.Errorf("2FA not set up for user")
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("2FA not set up for user: %w", err)
 		}
 		return false, fmt.Errorf("failed to load 2FA state: %w", err)
 	}
-
-	if !userTwoFactor.Enabled && !isBackupCode {
-		// During setup, we allow TOTP verification
-		return totp.Validate(code, userTwoFactor.Secret), nil
-	}
-
 	if isBackupCode {
+		if !tfs.enabled(userTwoFactor) {
+			return false, ErrTwoFactorNotEnabled
+		}
 		return tfs.verifyBackupCode(userID, code)
 	}
+	return tfs.verifyTOTP(userTwoFactor, code, time.Now().UTC())
+}
 
-	// Verify TOTP code with time window tolerance
-	valid, err := totp.ValidateCustom(
-		code,
-		userTwoFactor.Secret,
-		time.Now().UTC(),
-		totp.ValidateOpts{
-			Period:    uint(userTwoFactor.Period),
-			Skew:      1, // Allow 1 period skew (30 seconds before/after)
-			Digits:    otp.Digits(userTwoFactor.Digits),
-			Algorithm: otp.AlgorithmSHA1,
-		},
-	)
-	if err != nil {
-		return false, fmt.Errorf("TOTP validation failed: %v", err)
+// verifyTOTP accepts code when it matches a time step within one period of
+// now that is newer than every step accepted before, and records that step.
+func (tfs *TwoFactorService) verifyTOTP(user *UserTwoFactor, code string, now time.Time) (bool, error) {
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
+	period := int64(user.Period)
+	if period <= 0 {
+		period = 30
 	}
-
-	return valid, nil
+	opts := totp.ValidateOpts{Period: uint(period), Digits: otp.Digits(user.Digits), Algorithm: otp.AlgorithmSHA1}
+	if opts.Digits == 0 {
+		opts.Digits = otp.DigitsSix
+	}
+	current := now.Unix() / period
+	matched := int64(-1)
+	for step := current - 1; step <= current+1; step++ {
+		want, err := totp.GenerateCodeCustom(user.Secret, time.Unix(step*period, 0).UTC(), opts)
+		if err != nil {
+			return false, fmt.Errorf("TOTP validation failed: %w", err)
+		}
+		if subtle.ConstantTimeCompare([]byte(want), []byte(code)) == 1 {
+			matched = step
+		}
+	}
+	if matched < 0 || matched <= user.LastStep {
+		return false, nil
+	}
+	if tfs.db != nil {
+		res, err := tfs.db.Exec(sqlClaimTOTPStep, user.UserID, matched)
+		if err != nil {
+			return false, fmt.Errorf("record 2FA time step: %w", err)
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			// Another process accepted this step (or a later one) first.
+			return false, nil
+		}
+	}
+	user.LastStep = matched
+	user.LastUsed = now
+	return true, nil
 }
 
 // verifyBackupCode verifies and consumes a backup code
 func (tfs *TwoFactorService) verifyBackupCode(userID, code string) (bool, error) {
+	digest, err := tfs.hashBackupCode(code)
+	if err != nil {
+		return false, err
+	}
 	tfs.mu.Lock()
 	defer tfs.mu.Unlock()
 
@@ -374,13 +673,11 @@ func (tfs *TwoFactorService) verifyBackupCode(userID, code string) (bool, error)
 		return false, fmt.Errorf("2FA not set up for user")
 	}
 
-	// Find and remove the backup code if it matches
-	for i, backupCode := range userTwoFactor.BackupCodes {
-		if subtle.ConstantTimeCompare([]byte(code), []byte(backupCode)) == 1 {
-			// Remove the used backup code
+	for i, stored := range userTwoFactor.BackupCodes {
+		if subtle.ConstantTimeCompare([]byte(digest), []byte(stored)) == 1 {
 			previousCodes := append([]string(nil), userTwoFactor.BackupCodes...)
 			userTwoFactor.BackupCodes = append(
-				userTwoFactor.BackupCodes[:i],
+				append([]string(nil), userTwoFactor.BackupCodes[:i]...),
 				userTwoFactor.BackupCodes[i+1:]...,
 			)
 			if err := tfs.saveUser(userTwoFactor); err != nil {
@@ -395,26 +692,32 @@ func (tfs *TwoFactorService) verifyBackupCode(userID, code string) (bool, error)
 	return false, nil
 }
 
-// RegenerateBackupCodes generates new backup codes for a user
-func (tfs *TwoFactorService) RegenerateBackupCodes(userID string) ([]string, error) {
+// RegenerateBackupCodes replaces a user's backup codes after step-up
+// confirmation and returns the new codes, the only time they are readable.
+func (tfs *TwoFactorService) RegenerateBackupCodes(userID string, proof StepUp) ([]string, error) {
 	userTwoFactor, err := tfs.loadUser(userID)
 	if err != nil {
-		return nil, fmt.Errorf("2FA not set up for user")
+		return nil, fmt.Errorf("2FA not set up for user: %w", err)
 	}
-	tfs.mu.Lock()
-	defer tfs.mu.Unlock()
-
-	if !userTwoFactor.Enabled {
-		return nil, fmt.Errorf("2FA not enabled for user")
+	if !tfs.enabled(userTwoFactor) {
+		return nil, ErrTwoFactorNotEnabled
+	}
+	if err := tfs.ConfirmStepUp(userID, proof); err != nil {
+		return nil, err
 	}
 
 	backupCodes, err := tfs.generateBackupCodes()
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate backup codes: %w", err)
 	}
-
+	hashed, err := tfs.hashBackupCodes(backupCodes)
+	if err != nil {
+		return nil, err
+	}
+	tfs.mu.Lock()
+	defer tfs.mu.Unlock()
 	previousCodes := userTwoFactor.BackupCodes
-	userTwoFactor.BackupCodes = backupCodes
+	userTwoFactor.BackupCodes = hashed
 	if err := tfs.saveUser(userTwoFactor); err != nil {
 		userTwoFactor.BackupCodes = previousCodes
 		return nil, err
@@ -423,26 +726,32 @@ func (tfs *TwoFactorService) RegenerateBackupCodes(userID string) ([]string, err
 	return backupCodes, nil
 }
 
-// GetBackupCodes returns the current backup codes for a user
-func (tfs *TwoFactorService) GetBackupCodes(userID string) ([]string, error) {
+// RemainingBackupCodes reports how many unused backup codes a user has. The
+// codes themselves are stored as digests and cannot be read back.
+func (tfs *TwoFactorService) RemainingBackupCodes(userID string) (int, error) {
 	userTwoFactor, err := tfs.loadUser(userID)
 	if err != nil {
-		return nil, fmt.Errorf("2FA not set up for user")
+		return 0, fmt.Errorf("2FA not set up for user: %w", err)
 	}
 	tfs.mu.RLock()
 	defer tfs.mu.RUnlock()
-
 	if !userTwoFactor.Enabled {
-		return nil, fmt.Errorf("2FA not enabled for user")
+		return 0, ErrTwoFactorNotEnabled
 	}
-	return append([]string(nil), userTwoFactor.BackupCodes...), nil
+	return len(userTwoFactor.BackupCodes), nil
 }
 
-// DisableTwoFactor disables 2FA for a user
-func (tfs *TwoFactorService) DisableTwoFactor(userID string) error {
+// DisableTwoFactor turns 2FA off after step-up confirmation and revokes
+// every other live session of the user (keepSessionID is the caller's own),
+// so a session opened with the factor does not outlive it. It returns how
+// many sessions were revoked.
+func (tfs *TwoFactorService) DisableTwoFactor(userID, keepSessionID string, proof StepUp) (int64, error) {
 	userTwoFactor, err := tfs.loadUser(userID)
 	if err != nil {
-		return fmt.Errorf("2FA not set up for user")
+		return 0, fmt.Errorf("2FA not set up for user: %w", err)
+	}
+	if err := tfs.ConfirmStepUp(userID, proof); err != nil {
+		return 0, err
 	}
 	tfs.mu.Lock()
 	defer tfs.mu.Unlock()
@@ -451,15 +760,44 @@ func (tfs *TwoFactorService) DisableTwoFactor(userID string) error {
 	previousCodes := userTwoFactor.BackupCodes
 	userTwoFactor.Enabled = false
 	userTwoFactor.BackupCodes = nil
-	if err := tfs.saveUser(userTwoFactor); err != nil {
+	restore := func() {
 		userTwoFactor.Enabled = wasEnabled
 		userTwoFactor.BackupCodes = previousCodes
-		return err
 	}
-
+	if tfs.db == nil {
+		delete(tfs.rateLimiter, userID)
+		log.Printf("2FA disabled for user: %s", userID)
+		return 0, nil
+	}
+	secret, err := tfs.encryptSecret(userID, userTwoFactor.Secret)
+	if err != nil {
+		restore()
+		return 0, err
+	}
+	tx, err := tfs.db.Begin()
+	if err != nil {
+		restore()
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(sqlSaveTwoFactor, userID, secret, false, userTwoFactor.SetupAt, userTwoFactor.LastUsed,
+		"[]", userTwoFactor.Algorithm, userTwoFactor.Digits, userTwoFactor.Period, userTwoFactor.LastStep); err != nil {
+		restore()
+		return 0, fmt.Errorf("persist 2FA state: %w", err)
+	}
+	res, err := tx.Exec(sqlRevokeOtherSessions, userID, keepSessionID)
+	if err != nil {
+		restore()
+		return 0, fmt.Errorf("revoke other sessions: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		restore()
+		return 0, err
+	}
+	revoked, _ := res.RowsAffected()
 	delete(tfs.rateLimiter, userID)
-	log.Printf("2FA disabled for user: %s", userID)
-	return nil
+	log.Printf("2FA disabled for user: %s (revoked %d other sessions)", userID, revoked)
+	return revoked, nil
 }
 
 // IsEnabled checks if 2FA is enabled for a user
@@ -477,7 +815,7 @@ func (tfs *TwoFactorService) IsEnabled(userID string) bool {
 func (tfs *TwoFactorService) GetUserTwoFactorInfo(userID string) (*UserTwoFactor, error) {
 	userTwoFactor, err := tfs.loadUser(userID)
 	if err != nil {
-		return nil, fmt.Errorf("2FA not set up for user")
+		return nil, fmt.Errorf("2FA not set up for user: %w", err)
 	}
 	tfs.mu.RLock()
 	defer tfs.mu.RUnlock()

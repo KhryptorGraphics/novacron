@@ -154,8 +154,7 @@ func TestDQNAgentHeuristic(t *testing.T) {
 	// Test without loading a model (uses heuristic)
 	agent, err := NewDQNAgent("nonexistent_model.onnx")
 	if err != nil {
-		t.Skipf("ONNX Runtime not available, skipping: %v", err)
-		return
+		t.Fatalf("NewDQNAgent must not fail without a model: %v", err)
 	}
 	defer agent.Destroy()
 
@@ -196,8 +195,7 @@ func TestDQNAgentHeuristic(t *testing.T) {
 func TestActionDecoding(t *testing.T) {
 	agent, err := NewDQNAgent("nonexistent.onnx")
 	if err != nil {
-		t.Skipf("ONNX Runtime not available, skipping: %v", err)
-		return
+		t.Fatalf("NewDQNAgent must not fail without a model: %v", err)
 	}
 	defer agent.Destroy()
 
@@ -205,7 +203,7 @@ func TestActionDecoding(t *testing.T) {
 	state.TaskSize = 1000000
 
 	tests := []struct {
-		action         Action
+		action          Action
 		expectedStreams int
 	}{
 		{ActionStream1, 1},
@@ -239,8 +237,7 @@ func TestActionDecoding(t *testing.T) {
 func TestChunkSizeCalculation(t *testing.T) {
 	agent, err := NewDQNAgent("nonexistent.onnx")
 	if err != nil {
-		t.Skipf("ONNX Runtime not available, skipping: %v", err)
-		return
+		t.Fatalf("NewDQNAgent must not fail without a model: %v", err)
 	}
 	defer agent.Destroy()
 
@@ -273,8 +270,7 @@ func TestChunkSizeCalculation(t *testing.T) {
 func TestTimeEstimation(t *testing.T) {
 	agent, err := NewDQNAgent("nonexistent.onnx")
 	if err != nil {
-		t.Skipf("ONNX Runtime not available, skipping: %v", err)
-		return
+		t.Fatalf("NewDQNAgent must not fail without a model: %v", err)
 	}
 	defer agent.Destroy()
 
@@ -307,8 +303,7 @@ func TestTimeEstimation(t *testing.T) {
 func TestExplorationExploitation(t *testing.T) {
 	agent, err := NewDQNAgent("nonexistent.onnx")
 	if err != nil {
-		t.Skipf("ONNX Runtime not available, skipping: %v", err)
-		return
+		t.Fatalf("NewDQNAgent must not fail without a model: %v", err)
 	}
 	defer agent.Destroy()
 
@@ -348,8 +343,7 @@ func TestExplorationExploitation(t *testing.T) {
 func TestMemoryStorage(t *testing.T) {
 	agent, err := NewDQNAgent("nonexistent.onnx")
 	if err != nil {
-		t.Skipf("ONNX Runtime not available, skipping: %v", err)
-		return
+		t.Fatalf("NewDQNAgent must not fail without a model: %v", err)
 	}
 	defer agent.Destroy()
 
@@ -377,8 +371,7 @@ func TestMemoryStorage(t *testing.T) {
 func TestEpsilonDecay(t *testing.T) {
 	agent, err := NewDQNAgent("nonexistent.onnx")
 	if err != nil {
-		t.Skipf("ONNX Runtime not available, skipping: %v", err)
-		return
+		t.Fatalf("NewDQNAgent must not fail without a model: %v", err)
 	}
 	defer agent.Destroy()
 
@@ -419,8 +412,7 @@ func BenchmarkStateVectorization(b *testing.B) {
 func BenchmarkSelectAction(b *testing.B) {
 	agent, err := NewDQNAgent("nonexistent.onnx")
 	if err != nil {
-		b.Skipf("ONNX Runtime not available, skipping: %v", err)
-		return
+		b.Fatalf("NewDQNAgent must not fail without a model: %v", err)
 	}
 	defer agent.Destroy()
 

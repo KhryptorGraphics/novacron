@@ -410,3 +410,11 @@ func (s *PostgresRoleStore) getPermissions(roleID string) ([]Permission, error) 
 
 // Ensure PostgresRoleStore implements RoleService
 var _ RoleService = (*PostgresRoleStore)(nil)
+
+// nullableString maps "" to SQL NULL for optional text columns.
+func nullableString(s string) sql.NullString {
+	if s == "" {
+		return sql.NullString{Valid: false}
+	}
+	return sql.NullString{String: s, Valid: true}
+}

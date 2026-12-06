@@ -318,13 +318,13 @@ func TestHealthCheck(t *testing.T) {
 	}
 }
 
-// TestStreamReconnection tests automatic stream reconnection
+// TestStreamReconnection drops one stream's connection under the transport
+// and checks that the failed write takes the stream out of rotation and that
+// the health monitor reconnects it.
 func TestStreamReconnection(t *testing.T) {
-	t.Skip("Manual test - requires controlled connection drops")
+	logger := zap.NewNop()
 
-	logger, _ := zap.NewDevelopment()
-
-	listener, port := startTestServer(t, 8)
+	listener, port := startTestServer(t, 32)
 	defer listener.Close()
 
 	config := &AMSTConfig{
@@ -346,16 +346,44 @@ func TestStreamReconnection(t *testing.T) {
 		t.Fatalf("Start failed: %v", err)
 	}
 
-	initialStreams := mst.activeStreams.Load()
-	t.Logf("Initial active streams: %d", initialStreams)
+	mst.mu.RLock()
+	victim := mst.streams[0]
+	streamCount := len(mst.streams)
+	mst.mu.RUnlock()
 
-	// TODO: Simulate connection drops and verify reconnection
-	// This would require a more sophisticated test server
+	// Drop the connection underneath the stream.
+	victim.mu.Lock()
+	_ = victim.conn.Close()
+	victim.mu.Unlock()
 
-	time.Sleep(15 * time.Second) // Wait for health check cycles
+	// One chunk per stream: the chunk routed to the victim fails.
+	payload := make([]byte, streamCount*128*1024)
+	if err := mst.Send(payload); err == nil {
+		t.Fatal("Send over a dropped connection succeeded")
+	}
+	if victim.healthy.Load() {
+		t.Fatal("a failed write left the stream marked healthy")
+	}
 
-	finalStreams := mst.activeStreams.Load()
-	t.Logf("Final active streams: %d", finalStreams)
+	// With the victim out of rotation, sends keep working on the others.
+	if err := mst.Send(payload); err != nil {
+		t.Fatalf("Send with one stream down: %v", err)
+	}
+
+	mst.performHealthCheck()
+
+	if !victim.healthy.Load() {
+		t.Fatalf("stream not reconnected: %v", victim.lastError)
+	}
+	if got := victim.reconnects.Load(); got < 1 {
+		t.Fatalf("reconnects = %d, want >= 1", got)
+	}
+	if got := mst.activeStreams.Load(); got != int32(streamCount) {
+		t.Fatalf("active streams after recovery = %d, want %d", got, streamCount)
+	}
+	if err := mst.Send(payload); err != nil {
+		t.Fatalf("Send after reconnection: %v", err)
+	}
 }
 
 // BenchmarkBBRThroughput benchmarks throughput with BBR

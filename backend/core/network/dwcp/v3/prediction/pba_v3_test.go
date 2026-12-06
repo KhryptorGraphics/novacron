@@ -13,13 +13,7 @@ import (
 
 // TestPBAv3Initialization tests PBA v3 initialization
 func TestPBAv3Initialization(t *testing.T) {
-	// Skip if ONNX models not available
-	t.Skip("Skipping test that requires ONNX models")
-
-	config := DefaultPBAv3Config()
-	pba, err := NewPBAv3(config)
-	require.NoError(t, err)
-	defer pba.Close()
+	pba := newFixturePBA(t)
 
 	assert.NotNil(t, pba.datacenterPredictor)
 	assert.NotNil(t, pba.internetPredictor)
@@ -77,12 +71,7 @@ func TestBandwidthHistory(t *testing.T) {
 
 // TestModeSelection tests mode selection logic
 func TestModeSelection(t *testing.T) {
-	t.Skip("Skipping test that requires ONNX models")
-
-	config := DefaultPBAv3Config()
-	pba, err := NewPBAv3(config)
-	require.NoError(t, err)
-	defer pba.Close()
+	pba := newModelFreePBA(t)
 
 	// Default should be hybrid
 	mode := pba.selectMode()
@@ -107,12 +96,7 @@ func TestModeSelection(t *testing.T) {
 
 // TestConfidenceAdjustment tests confidence adjustment for different modes
 func TestConfidenceAdjustment(t *testing.T) {
-	t.Skip("Skipping test that requires ONNX models")
-
-	config := DefaultPBAv3Config()
-	pba, err := NewPBAv3(config)
-	require.NoError(t, err)
-	defer pba.Close()
+	pba := newModelFreePBA(t)
 
 	tests := []struct {
 		name            string
@@ -162,12 +146,7 @@ func TestConfidenceAdjustment(t *testing.T) {
 
 // TestMetricsTracking tests metrics tracking
 func TestMetricsTracking(t *testing.T) {
-	t.Skip("Skipping test that requires ONNX models")
-
-	config := DefaultPBAv3Config()
-	pba, err := NewPBAv3(config)
-	require.NoError(t, err)
-	defer pba.Close()
+	pba := newModelFreePBA(t)
 
 	// Initial metrics
 	metrics := pba.GetMetrics()
@@ -198,12 +177,7 @@ func TestMetricsTracking(t *testing.T) {
 
 // TestAddSample tests adding network samples
 func TestAddSample(t *testing.T) {
-	t.Skip("Skipping test that requires ONNX models")
-
-	config := DefaultPBAv3Config()
-	pba, err := NewPBAv3(config)
-	require.NoError(t, err)
-	defer pba.Close()
+	pba := newModelFreePBA(t)
 
 	// Add samples
 	for i := 0; i < 100; i++ {
@@ -226,12 +200,7 @@ func TestAddSample(t *testing.T) {
 
 // TestEnsemblePredictions tests ensemble prediction logic
 func TestEnsemblePredictions(t *testing.T) {
-	t.Skip("Skipping test that requires ONNX models")
-
-	config := DefaultPBAv3Config()
-	pba, err := NewPBAv3(config)
-	require.NoError(t, err)
-	defer pba.Close()
+	pba := newModelFreePBA(t)
 
 	dcPred := &prediction.BandwidthPrediction{
 		PredictedBandwidthMbps: 8000.0,
@@ -263,14 +232,7 @@ func TestEnsemblePredictions(t *testing.T) {
 
 // BenchmarkPrediction benchmarks prediction performance
 func BenchmarkPrediction(b *testing.B) {
-	b.Skip("Skipping benchmark that requires ONNX models")
-
-	config := DefaultPBAv3Config()
-	pba, err := NewPBAv3(config)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer pba.Close()
+	pba := newFixturePBA(b)
 
 	// Generate sample data
 	for i := 0; i < 100; i++ {
@@ -299,12 +261,7 @@ func BenchmarkPrediction(b *testing.B) {
 
 // TestPredictionLatency tests that predictions meet latency targets
 func TestPredictionLatency(t *testing.T) {
-	t.Skip("Skipping test that requires ONNX models")
-
-	config := DefaultPBAv3Config()
-	pba, err := NewPBAv3(config)
-	require.NoError(t, err)
-	defer pba.Close()
+	pba := newFixturePBA(t)
 
 	// Add sufficient history
 	for i := 0; i < 100; i++ {
@@ -326,15 +283,14 @@ func TestPredictionLatency(t *testing.T) {
 	iterations := 10
 	var totalLatency time.Duration
 
-	for i := 0; i < iterations; i++ {
+	for i := range iterations {
 		start := time.Now()
-		_, err := pba.PredictBandwidth(ctx)
-		latency := time.Since(start)
-		totalLatency += latency
-
-		if err != nil {
-			t.Logf("Prediction %d failed: %v", i, err)
-		}
+		pred, err := pba.PredictBandwidth(ctx)
+		totalLatency += time.Since(start)
+		require.NoError(t, err, "prediction %d", i)
+		// Both fixture models return the newest sample; the ensemble of two
+		// equal values is that value.
+		assert.InDelta(t, 5000.0, pred.PredictedBandwidthMbps, 1.0)
 	}
 
 	avgLatency := totalLatency / time.Duration(iterations)

@@ -25,14 +25,14 @@ import (
 // ProductionMetrics provides comprehensive telemetry for DWCP v3 production rollout
 type ProductionMetrics struct {
 	// Prometheus metrics
-	migrationLatency     *prometheus.HistogramVec
-	throughput           *prometheus.GaugeVec
-	errorCounter         *prometheus.CounterVec
-	componentHealth      *prometheus.GaugeVec
-	resourceUtilization  *prometheus.GaugeVec
-	rolloutProgress      *prometheus.GaugeVec
-	slaCompliance        *prometheus.GaugeVec
-	anomalyDetections    *prometheus.CounterVec
+	migrationLatency    *prometheus.HistogramVec
+	throughput          *prometheus.GaugeVec
+	errorCounter        *prometheus.CounterVec
+	componentHealth     *prometheus.GaugeVec
+	resourceUtilization *prometheus.GaugeVec
+	rolloutProgress     *prometheus.GaugeVec
+	slaCompliance       *prometheus.GaugeVec
+	anomalyDetections   *prometheus.CounterVec
 
 	// OpenTelemetry
 	meter  metric.Meter
@@ -55,31 +55,31 @@ type ProductionMetrics struct {
 
 // MetricsConfig configures production metrics collection
 type MetricsConfig struct {
-	CollectionInterval   time.Duration
-	RetentionPeriod      time.Duration
-	AnomalyThresholdStd  float64
-	SLALatencyTarget     time.Duration
-	SLAThroughputTarget  float64
-	SLAErrorRateTarget   float64
+	CollectionInterval     time.Duration
+	RetentionPeriod        time.Duration
+	AnomalyThresholdStd    float64
+	SLALatencyTarget       time.Duration
+	SLAThroughputTarget    float64
+	SLAErrorRateTarget     float64
 	EnableDistributedTrace bool
-	EnableProfiling      bool
-	PrometheusPort       int
-	PushgatewayURL       string
+	EnableProfiling        bool
+	PrometheusPort         int
+	PushgatewayURL         string
 }
 
-// DefaultMetricsConfig returns production-ready configuration
+// DefaultMetricsConfig returns the default metrics configuration
 func DefaultMetricsConfig() MetricsConfig {
 	return MetricsConfig{
-		CollectionInterval:   1 * time.Second,
-		RetentionPeriod:      30 * 24 * time.Hour,
-		AnomalyThresholdStd:  3.0,
-		SLALatencyTarget:     500 * time.Millisecond,
-		SLAThroughputTarget:  2.4e9, // 2.4 GB/s in bytes
-		SLAErrorRateTarget:   0.01,  // 1%
+		CollectionInterval:     1 * time.Second,
+		RetentionPeriod:        30 * 24 * time.Hour,
+		AnomalyThresholdStd:    3.0,
+		SLALatencyTarget:       500 * time.Millisecond,
+		SLAThroughputTarget:    2.4e9, // 2.4 GB/s in bytes
+		SLAErrorRateTarget:     0.01,  // 1%
 		EnableDistributedTrace: true,
-		EnableProfiling:      true,
-		PrometheusPort:       8080,
-		PushgatewayURL:       "http://localhost:9091",
+		EnableProfiling:        true,
+		PrometheusPort:         8080,
+		PushgatewayURL:         "http://localhost:9091",
 	}
 }
 
@@ -609,7 +609,7 @@ func (cb *CircularBuffer) Percentile(p float64) float64 {
 	}
 
 	// Calculate percentile index
-	index := int(math.Ceil(float64(len(sorted)) * p / 100.0)) - 1
+	index := int(math.Ceil(float64(len(sorted))*p/100.0)) - 1
 	if index < 0 {
 		index = 0
 	}

@@ -12,30 +12,30 @@ import (
 // NovaCronExporter provides Prometheus metrics for NovaCron components
 type NovaCronExporter struct {
 	// VM metrics
-	vmCount           *prometheus.GaugeVec
-	vmCPUUsage        *prometheus.GaugeVec
-	vmMemoryUsage     *prometheus.GaugeVec
-	vmDiskUsage       *prometheus.GaugeVec
-	vmNetworkRx       *prometheus.CounterVec
-	vmNetworkTx       *prometheus.CounterVec
-	vmMigrationTime   *prometheus.HistogramVec
-	vmMigrationCount  *prometheus.CounterVec
+	vmCount          *prometheus.GaugeVec
+	vmCPUUsage       *prometheus.GaugeVec
+	vmMemoryUsage    *prometheus.GaugeVec
+	vmDiskUsage      *prometheus.GaugeVec
+	vmNetworkRx      *prometheus.CounterVec
+	vmNetworkTx      *prometheus.CounterVec
+	vmMigrationTime  *prometheus.HistogramVec
+	vmMigrationCount *prometheus.CounterVec
 
 	// Storage metrics
-	storageUsage        *prometheus.GaugeVec
-	storageIOPS         *prometheus.GaugeVec
-	storageThroughput   *prometheus.GaugeVec
-	storageLatency      *prometheus.HistogramVec
-	deduplicationRatio  *prometheus.GaugeVec
-	compressionRatio    *prometheus.GaugeVec
-	tieringOperations   *prometheus.CounterVec
+	storageUsage       *prometheus.GaugeVec
+	storageIOPS        *prometheus.GaugeVec
+	storageThroughput  *prometheus.GaugeVec
+	storageLatency     *prometheus.HistogramVec
+	deduplicationRatio *prometheus.GaugeVec
+	compressionRatio   *prometheus.GaugeVec
+	tieringOperations  *prometheus.CounterVec
 
 	// Network metrics
-	networkBandwidth    *prometheus.GaugeVec
-	networkLatency      *prometheus.HistogramVec
-	networkPacketLoss   *prometheus.GaugeVec
-	overlayConnections  *prometheus.GaugeVec
-	loadBalancerHealth  *prometheus.GaugeVec
+	networkBandwidth   *prometheus.GaugeVec
+	networkLatency     *prometheus.HistogramVec
+	networkPacketLoss  *prometheus.GaugeVec
+	overlayConnections *prometheus.GaugeVec
+	loadBalancerHealth *prometheus.GaugeVec
 
 	// Security metrics
 	authenticationEvents  *prometheus.CounterVec
@@ -45,11 +45,11 @@ type NovaCronExporter struct {
 	sessionDuration       *prometheus.HistogramVec
 
 	// Backup metrics
-	backupSuccess       *prometheus.CounterVec
-	backupDuration      *prometheus.HistogramVec
-	backupSize          *prometheus.GaugeVec
-	recoveryTime        *prometheus.HistogramVec
-	replicationLag      *prometheus.GaugeVec
+	backupSuccess  *prometheus.CounterVec
+	backupDuration *prometheus.HistogramVec
+	backupSize     *prometheus.GaugeVec
+	recoveryTime   *prometheus.HistogramVec
+	replicationLag *prometheus.GaugeVec
 
 	// Auto-scaling metrics
 	scalingDecisions    *prometheus.CounterVec
@@ -83,21 +83,21 @@ type NovaCronExporter struct {
 
 	// Collection configuration
 	config *ExporterConfig
-	
+
 	// Concurrency control
 	mutex sync.RWMutex
 }
 
 // ExporterConfig represents the configuration for the exporter
 type ExporterConfig struct {
-	CollectionInterval  time.Duration `json:"collection_interval"`
-	EnableVMMetrics     bool          `json:"enable_vm_metrics"`
-	EnableStorageMetrics bool         `json:"enable_storage_metrics"`
-	EnableNetworkMetrics bool         `json:"enable_network_metrics"`
-	EnableSecurityMetrics bool        `json:"enable_security_metrics"`
-	EnableBackupMetrics  bool          `json:"enable_backup_metrics"`
-	EnableSystemMetrics  bool          `json:"enable_system_metrics"`
-	MetricRetention     time.Duration `json:"metric_retention"`
+	CollectionInterval    time.Duration `json:"collection_interval"`
+	EnableVMMetrics       bool          `json:"enable_vm_metrics"`
+	EnableStorageMetrics  bool          `json:"enable_storage_metrics"`
+	EnableNetworkMetrics  bool          `json:"enable_network_metrics"`
+	EnableSecurityMetrics bool          `json:"enable_security_metrics"`
+	EnableBackupMetrics   bool          `json:"enable_backup_metrics"`
+	EnableSystemMetrics   bool          `json:"enable_system_metrics"`
+	MetricRetention       time.Duration `json:"metric_retention"`
 }
 
 // DefaultExporterConfig returns default exporter configuration
@@ -145,13 +145,13 @@ type BackupManagerInterface interface {
 
 // Data structures
 type VMMetrics struct {
-	VMID         string  `json:"vm_id"`
-	CPUUsage     float64 `json:"cpu_usage"`
-	MemoryUsage  float64 `json:"memory_usage"`
-	DiskUsage    float64 `json:"disk_usage"`
-	NetworkRxBytes int64 `json:"network_rx_bytes"`
-	NetworkTxBytes int64 `json:"network_tx_bytes"`
-	Status       string  `json:"status"`
+	VMID           string  `json:"vm_id"`
+	CPUUsage       float64 `json:"cpu_usage"`
+	MemoryUsage    float64 `json:"memory_usage"`
+	DiskUsage      float64 `json:"disk_usage"`
+	NetworkRxBytes int64   `json:"network_rx_bytes"`
+	NetworkTxBytes int64   `json:"network_tx_bytes"`
+	Status         string  `json:"status"`
 }
 
 type VMInfo struct {
@@ -163,22 +163,22 @@ type VMInfo struct {
 }
 
 type MigrationMetric struct {
-	VMID         string        `json:"vm_id"`
-	SourceNode   string        `json:"source_node"`
-	TargetNode   string        `json:"target_node"`
-	StartTime    time.Time     `json:"start_time"`
-	Duration     time.Duration `json:"duration"`
-	Success      bool          `json:"success"`
-	DataTransferred int64      `json:"data_transferred"`
+	VMID            string        `json:"vm_id"`
+	SourceNode      string        `json:"source_node"`
+	TargetNode      string        `json:"target_node"`
+	StartTime       time.Time     `json:"start_time"`
+	Duration        time.Duration `json:"duration"`
+	Success         bool          `json:"success"`
+	DataTransferred int64         `json:"data_transferred"`
 }
 
 type StorageMetrics struct {
-	TotalCapacity      int64   `json:"total_capacity"`
-	UsedCapacity       int64   `json:"used_capacity"`
-	AvailableCapacity  int64   `json:"available_capacity"`
-	IOPS               float64 `json:"iops"`
-	Throughput         float64 `json:"throughput"`
-	AverageLatency     float64 `json:"average_latency"`
+	TotalCapacity     int64   `json:"total_capacity"`
+	UsedCapacity      int64   `json:"used_capacity"`
+	AvailableCapacity int64   `json:"available_capacity"`
+	IOPS              float64 `json:"iops"`
+	Throughput        float64 `json:"throughput"`
+	AverageLatency    float64 `json:"average_latency"`
 }
 
 type TieringMetrics struct {
@@ -198,8 +198,8 @@ type NetworkMetrics struct {
 }
 
 type LoadBalancerHealth struct {
-	HealthyTargets   int `json:"healthy_targets"`
-	UnhealthyTargets int `json:"unhealthy_targets"`
+	HealthyTargets   int   `json:"healthy_targets"`
+	UnhealthyTargets int   `json:"unhealthy_targets"`
 	TotalRequests    int64 `json:"total_requests"`
 	FailedRequests   int64 `json:"failed_requests"`
 }
@@ -221,10 +221,10 @@ type SecurityViolation struct {
 }
 
 type BackupMetrics struct {
-	TotalBackups      int     `json:"total_backups"`
-	SuccessfulBackups int     `json:"successful_backups"`
-	FailedBackups     int     `json:"failed_backups"`
-	AverageBackupSize float64 `json:"average_backup_size"`
+	TotalBackups      int       `json:"total_backups"`
+	SuccessfulBackups int       `json:"successful_backups"`
+	FailedBackups     int       `json:"failed_backups"`
+	AverageBackupSize float64   `json:"average_backup_size"`
 	LastBackupTime    time.Time `json:"last_backup_time"`
 }
 
@@ -243,7 +243,7 @@ func NewNovaCronExporter(config *ExporterConfig) *NovaCronExporter {
 
 	return &NovaCronExporter{
 		config: config,
-		
+
 		// VM metrics
 		vmCount: prometheus.NewGaugeVec(
 			prometheus.GaugeOpts{
@@ -587,13 +587,13 @@ func (e *NovaCronExporter) collectVMMetrics(ctx context.Context, ch chan<- prome
 
 	// Count VMs by status
 	statusCounts := make(map[string]map[string]int) // [tenant_id][status] = count
-	
+
 	for _, vm := range vms {
 		if statusCounts[vm.TenantID] == nil {
 			statusCounts[vm.TenantID] = make(map[string]int)
 		}
 		statusCounts[vm.TenantID][vm.Status]++
-		
+
 		// Collect individual VM metrics
 		metrics, err := e.vmManager.GetVMMetrics(ctx, vm.ID)
 		if err != nil {
@@ -627,7 +627,7 @@ func (e *NovaCronExporter) collectVMMetrics(ctx context.Context, ch chan<- prome
 		if !migration.Success {
 			status = "failure"
 		}
-		
+
 		e.vmMigrationCount.WithLabelValues(migration.SourceNode, migration.TargetNode, status, "live").Inc()
 		e.vmMigrationTime.WithLabelValues(migration.SourceNode, migration.TargetNode, "live").Observe(migration.Duration.Seconds())
 	}
@@ -756,17 +756,8 @@ func (e *NovaCronExporter) collectBackupMetrics(ctx context.Context, ch chan<- p
 }
 
 func (e *NovaCronExporter) collectSystemMetrics(ctx context.Context, ch chan<- prometheus.Metric) {
-	// This would typically integrate with system monitoring libraries
-	// For now, we'll set some placeholder values
-	
-	nodeID := "node1" // This would come from system configuration
-	
-	// Mock system metrics - in production, these would come from actual system monitoring
-	e.systemCPUUsage.WithLabelValues(nodeID, "0").Set(25.5)
-	e.systemMemoryUsage.WithLabelValues(nodeID, "used").Set(8589934592) // 8GB
-	e.systemDiskUsage.WithLabelValues(nodeID, "/dev/sda1", "/").Set(107374182400) // 100GB
-	e.systemLoad.WithLabelValues(nodeID, "1m").Set(1.5)
-
+	// No host sampler feeds these gauges; they export only values a caller
+	// has set. Earlier code wrote fixed fake readings (25.5% CPU, 8 GB used).
 	// Collect all system metrics
 	e.systemCPUUsage.Collect(ch)
 	e.systemMemoryUsage.Collect(ch)
@@ -780,7 +771,7 @@ func (e *NovaCronExporter) UpdateMigrationMetric(sourceNode, targetNode, migrati
 	if !success {
 		status = "failure"
 	}
-	
+
 	e.vmMigrationCount.WithLabelValues(sourceNode, targetNode, status, migrationType).Inc()
 	e.vmMigrationTime.WithLabelValues(sourceNode, targetNode, migrationType).Observe(duration.Seconds())
 }

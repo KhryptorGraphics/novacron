@@ -11,7 +11,7 @@ import (
 )
 
 // DeltaEncoder implements hierarchical delta encoding with baseline state management
-// Phase 1: Production-ready with dictionary training and advanced algorithms
+// with optional zstd dictionary training and selectable delta algorithms.
 type DeltaEncoder struct {
 	// Baseline management
 	baselineStates   map[string]*BaselineState

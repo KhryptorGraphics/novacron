@@ -47,6 +47,11 @@ type ProcessDriver struct {
 	// limited to /usr, the declared paths and the work directory).
 	sandbox   string
 	bwrapPath string
+	// limitDefaults are the server-wide limits a process VM gets for every
+	// field it does not set; limitMode picks how they are enforced
+	// (processLimitAuto, processLimitCgroup or processLimitWatchdog).
+	limitDefaults ProcessLimits
+	limitMode     string
 }
 
 const (
@@ -66,9 +71,12 @@ type processMetadata struct {
 	MemoryMB  int               `json:"memory_mb"`
 	// ROPaths / RWPaths are host paths a sandboxed process sees read-only /
 	// read-write at the same location. Ignored without a sandbox.
-	ROPaths   []string  `json:"ro_paths,omitempty"`
-	RWPaths   []string  `json:"rw_paths,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	ROPaths []string `json:"ro_paths,omitempty"`
+	RWPaths []string `json:"rw_paths,omitempty"`
+	// Limits are the effective resource limits (the VM's own values merged
+	// with the driver defaults at Create), enforced on every Start.
+	Limits    ProcessLimits `json:"limits,omitempty"`
+	CreatedAt time.Time     `json:"created_at"`
 }
 
 // NewProcessDriver creates a real process driver. Recognised config keys:
@@ -76,7 +84,11 @@ type processMetadata struct {
 // /var/lib/novacron/processes), "sandbox" (string; falls back to the
 // NOVACRON_PROCESS_SANDBOX environment variable; "" or "none" runs commands
 // directly, "bwrap" runs them under bubblewrap) and "bwrap_path" (string,
-// defaults to /usr/bin/bwrap).
+// defaults to /usr/bin/bwrap), plus the resource limit defaults
+// "memory_limit_mb", "cpu_limit", "pids_limit" and "limit_mode" (falling back
+// to NOVACRON_PROCESS_MEMORY_LIMIT_MB, NOVACRON_PROCESS_CPU_LIMIT,
+// NOVACRON_PROCESS_PIDS_LIMIT and NOVACRON_PROCESS_LIMIT_MODE; see
+// ProcessLimits).
 func NewProcessDriver(config map[string]interface{}) (VMDriver, error) {
 	nodeID, _ := config["node_id"].(string)
 	basePath, _ := config["base_path"].(string)
@@ -98,10 +110,16 @@ func NewProcessDriver(config map[string]interface{}) (VMDriver, error) {
 	if strings.TrimSpace(bwrapPath) == "" {
 		bwrapPath = defaultBwrapPath
 	}
+	limitDefaults, limitMode, err := processLimitConfig(config)
+	if err != nil {
+		return nil, err
+	}
 	if err := makeDirectoryIfNotExists(basePath); err != nil {
 		return nil, fmt.Errorf("failed to create process base path %s: %w", basePath, err)
 	}
-	return &ProcessDriver{nodeID: nodeID, basePath: basePath, sandbox: sandbox, bwrapPath: bwrapPath}, nil
+	reportProcessIsolation(sandbox, limitMode, limitDefaults)
+	return &ProcessDriver{nodeID: nodeID, basePath: basePath, sandbox: sandbox, bwrapPath: bwrapPath,
+		limitDefaults: limitDefaults, limitMode: limitMode}, nil
 }
 
 func (d *ProcessDriver) vmDir(vmID string) string   { return filepath.Join(d.basePath, vmID) }
@@ -111,6 +129,25 @@ func (d *ProcessDriver) pidFile(vmID string) string { return filepath.Join(d.vmD
 // Wait goroutine; absent while the process runs and for VMs never started).
 func (d *ProcessDriver) exitCodeFile(vmID string) string {
 	return filepath.Join(d.vmDir(vmID), "exit.code")
+}
+
+// exitReasonFile records why the driver ended a run (a resource limit), next
+// to exit.code; absent when the process ended on its own.
+func (d *ProcessDriver) exitReasonFile(vmID string) string {
+	return filepath.Join(d.vmDir(vmID), "exit.reason")
+}
+
+// ExitReason reports why the last run was ended by the driver, e.g. "memory
+// limit exceeded: ...". ok is false when the process ended on its own.
+func (d *ProcessDriver) ExitReason(vmID string) (reason string, ok bool) {
+	if !validProcessID(vmID) {
+		return "", false
+	}
+	data, err := os.ReadFile(d.exitReasonFile(vmID))
+	if err != nil || len(data) == 0 {
+		return "", false
+	}
+	return string(data), true
 }
 
 // ExitCode reports the recorded exit status for a finished process VM.
@@ -285,6 +322,14 @@ func (d *ProcessDriver) Create(ctx context.Context, config VMConfig) (string, er
 	if err := validSandboxPaths(config.SandboxRWPaths); err != nil {
 		return "", err
 	}
+	var limits ProcessLimits
+	if config.ProcessLimits != nil {
+		limits = *config.ProcessLimits
+	}
+	if err := limits.Validate(); err != nil {
+		return "", err
+	}
+	limits = limits.withDefaults(d.limitDefaults)
 
 	dir := d.vmDir(vmID)
 	if err := makeDirectoryIfNotExists(dir); err != nil {
@@ -302,6 +347,7 @@ func (d *ProcessDriver) Create(ctx context.Context, config VMConfig) (string, er
 		MemoryMB:  config.MemoryMB,
 		ROPaths:   config.SandboxROPaths,
 		RWPaths:   config.SandboxRWPaths,
+		Limits:    limits,
 		CreatedAt: time.Now(),
 	}
 	if err := d.writeMetadata(vmID, meta); err != nil {
@@ -340,10 +386,29 @@ func (d *ProcessDriver) Start(ctx context.Context, vmID string) error {
 		}
 	}
 
+	// Resource limits are resolved before anything is spawned too: in cgroup
+	// mode the process is cloned straight into its limited group, so it never
+	// runs a single instruction outside it.
+	cgroupDir, cgroupFD, err := d.prepareLimits(vmID, meta.Limits)
+	if err != nil {
+		return err
+	}
+	if cgroupFD != nil {
+		defer cgroupFD.Close()
+	}
+	var watchdog *processWatchdog
+	if cgroupDir == "" && (meta.Limits.MemoryMB > 0 || meta.Limits.PIDs > 0) {
+		watchdog = &processWatchdog{limits: meta.Limits}
+	}
+	if cgroupDir == "" && meta.Limits.CPUs > 0 {
+		log.Printf("process VM %s: cpu limit %v is not enforced without a delegated cgroup v2", vmID, meta.Limits.CPUs)
+	}
+
 	// A restart (work-unit retry) must not let status readers observe the
 	// PREVIOUS run's exit status during the window before the new process is
 	// reaped; the Wait goroutine writes the fresh code on exit.
 	_ = os.Remove(d.exitCodeFile(vmID))
+	_ = os.Remove(d.exitReasonFile(vmID))
 
 	stdout, err := os.OpenFile(filepath.Join(d.vmDir(vmID), "stdout.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
@@ -373,8 +438,16 @@ func (d *ProcessDriver) Start(ctx context.Context, vmID string) error {
 	cmd.Stderr = stderr
 	// Own process group so Stop can signal the whole tree (kill -pgid).
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if cgroupFD != nil {
+		// clone3(CLONE_INTO_CGROUP): the child starts inside its group.
+		cmd.SysProcAttr.UseCgroupFD = true
+		cmd.SysProcAttr.CgroupFD = int(cgroupFD.Fd())
+	}
 
 	if err := cmd.Start(); err != nil {
+		if cgroupDir != "" {
+			releaseCgroup(cgroupDir)
+		}
 		return fmt.Errorf("failed to start process VM %s: %w", vmID, err)
 	}
 	pid := cmd.Process.Pid
@@ -385,14 +458,25 @@ func (d *ProcessDriver) Start(ctx context.Context, vmID string) error {
 	ticks, _ := processStartTimeTicks(pid)
 	if err := os.WriteFile(d.pidFile(vmID), []byte(fmt.Sprintf("%d %d", pid, ticks)), 0644); err != nil {
 		_ = cmd.Process.Kill()
+		if cgroupDir != "" {
+			releaseCgroup(cgroupDir)
+		}
 		return fmt.Errorf("failed to write pid file for %s: %w", vmID, err)
 	}
 	// Reap the child when it exits so it doesn't linger as a zombie, and record
 	// its exit status so callers can distinguish success from failure (the
 	// pid file alone only says "finished"). One atomic write; the file is
-	// removed with the VM directory on Delete.
+	// removed with the VM directory on Delete. A run ended by a resource limit
+	// also gets exit.reason (written first, so a reader that sees the code
+	// sees the reason) and a closing line in stderr.log.
+	done := make(chan struct{})
+	if watchdog != nil {
+		watchdog.root = pid
+		go watchdog.run(done)
+	}
 	go func() {
 		waitErr := cmd.Wait()
+		close(done)
 		code := 0
 		if waitErr != nil {
 			var exitErr *exec.ExitError
@@ -401,6 +485,17 @@ func (d *ProcessDriver) Start(ctx context.Context, vmID string) error {
 			} else {
 				code = -1 // failed to wait / not started
 			}
+		}
+		reason := ""
+		if watchdog != nil {
+			reason = watchdog.exitReason()
+		}
+		if cgroupDir != "" {
+			reason = cgroupExitReason(cgroupDir, meta.Limits, code)
+			releaseCgroup(cgroupDir)
+		}
+		if reason != "" {
+			d.recordExitReason(vmID, reason)
 		}
 		_ = os.WriteFile(d.exitCodeFile(vmID), []byte(strconv.Itoa(code)), 0644)
 	}()
@@ -421,10 +516,21 @@ func (d *ProcessDriver) Stop(ctx context.Context, vmID string) error {
 	// after a restart must never let Stop() kill an unrelated process that
 	// happens to have inherited the recorded pid (novacron-k8p).
 	if pidStillMatches(pid, startTicks) {
+		// Wait for the whole process group, not just its leader: under the
+		// sandbox the leader (bwrap) can die of SIGTERM while the namespace's
+		// pid 1, which ignores signals from outside its namespace, and the
+		// command it forks live on in the group.
 		signalProcess(pid, syscall.SIGTERM)
-		if !awaitProcessGone(pid, 5*time.Second) {
+		if !awaitProcessGroupGone(pid, 5*time.Second) {
 			signalProcess(pid, syscall.SIGKILL)
-			awaitProcessGone(pid, 2*time.Second)
+			awaitProcessGroupGone(pid, 2*time.Second)
+		}
+	}
+	// Anything of the run that left the process group (setsid, double fork)
+	// is still in its cgroup.
+	if d.limitMode != processLimitWatchdog {
+		if cg := processCgroupSupervisor(); cg.err == nil {
+			killCgroup(cg.vmDir(vmID))
 		}
 	}
 
@@ -589,6 +695,21 @@ func processEnv(env map[string]string) []string {
 func signalProcess(pid int, sig syscall.Signal) {
 	if err := syscall.Kill(-pid, sig); err != nil {
 		_ = syscall.Kill(pid, sig)
+	}
+}
+
+// awaitProcessGroupGone waits until no process of group pgid is left, or the
+// timeout passes.
+func awaitProcessGroupGone(pgid int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if err := syscall.Kill(-pgid, 0); errors.Is(err, syscall.ESRCH) {
+			return awaitProcessGone(pgid, time.Until(deadline))
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

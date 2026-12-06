@@ -7,6 +7,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/prometheus/otlptranslator"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	promexporter "go.opentelemetry.io/otel/exporters/prometheus"
@@ -28,7 +29,9 @@ func NewUnifiedMonitoringSystem() (*UnifiedMonitoringSystem, error) {
 	
 	exporter, err := promexporter.New(
 		promexporter.WithRegisterer(registry),
-		promexporter.WithoutCounterSuffixes(),
+		// The exporter no longer has WithoutCounterSuffixes; this strategy keeps
+		// metric names without the _total (and unit) suffixes.
+		promexporter.WithTranslationStrategy(otlptranslator.UnderscoreEscapingWithoutSuffixes),
 		promexporter.WithoutScopeInfo(),
 	)
 	if err != nil {

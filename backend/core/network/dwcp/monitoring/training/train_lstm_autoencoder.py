@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """
 Optimized LSTM Autoencoder for Consensus Latency Anomaly Detection
-Target: ≥98% detection accuracy (precision + recall) on high-latency episodes
+
+Trains only on synthetic sequences produced by generate_synthetic_consensus_data;
+no real consensus telemetry ships with the repository, so the metrics it
+reports describe the synthetic data set, not a deployment.
 
 Features:
 - Reconstruction error-based anomaly detection
@@ -818,13 +821,13 @@ See attached files:
 - `evaluation_report.png` - Comprehensive evaluation plots
 - `training_curves.png` - Training and validation loss curves
 
-## Recommendations
+## Limitations
 
-1. **Production Deployment:** Model ready for production use
-2. **Monitoring:** Track reconstruction errors in real-time
-3. **Retraining:** Retrain monthly with new consensus data
-4. **Alerting:** Configure alerts for sequences exceeding threshold
-5. **Feature Engineering:** Consider adding network RTT metrics
+1. **Synthetic data only:** these metrics are measured on generated sequences
+   and say nothing about real consensus telemetry.
+2. **Not wired:** no NovaCron service loads this model.
+3. **Next step:** retrain and re-evaluate on recorded consensus metrics before
+   relying on the threshold.
 
 ---
 
@@ -842,9 +845,8 @@ def main():
     parser = argparse.ArgumentParser(
         description='Train optimized LSTM Autoencoder for consensus latency anomaly detection'
     )
-    parser.add_argument('--output', type=str,
-                       default='../../../../../ml/models/consensus',
-                       help='Output directory')
+    parser.add_argument('--output', type=str, required=True,
+                       help='Output directory for model artifacts and the evaluation report')
     parser.add_argument('--sequence-length', type=int, default=30,
                        help='Sequence length (timesteps)')
     parser.add_argument('--epochs', type=int, default=100,
@@ -867,8 +869,7 @@ def main():
     # Output directory
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
-    docs_dir = Path(__file__).parent.parent.parent.parent.parent.parent / "docs" / "models"
-    docs_dir.mkdir(parents=True, exist_ok=True)
+    docs_dir = output_dir
 
     logger.info("="*80)
     logger.info("LSTM Autoencoder for Consensus Latency Anomaly Detection")

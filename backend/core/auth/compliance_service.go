@@ -1182,7 +1182,7 @@ func (c *ComplianceService) checkAccessControls() CheckResult {
 }
 
 func (c *ComplianceService) checkBackupSecurity() CheckResult {
-	return unknownCheck("backup encryption/security lives in backend/core/backup and is not wired into ComplianceService")
+	return unknownCheck("backup encryption/security is not checked: VM backups (api-server vm_backups) are not wired into ComplianceService")
 }
 
 func (c *ComplianceService) checkBreachProcedures() CheckResult {
@@ -1337,7 +1337,7 @@ func (c *ComplianceService) checkStoredDataEncryption() CheckResult {
 }
 
 func (c *ComplianceService) checkDataRetention() CheckResult {
-	return unknownCheck("retention policy enforcement lives in backend/core/backup and is not wired into ComplianceService")
+	return unknownCheck("retention policy enforcement is not wired into ComplianceService")
 }
 
 func (c *ComplianceService) checkKeyManagement() CheckResult {

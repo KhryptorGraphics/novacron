@@ -52,7 +52,7 @@ func TestLiveMigrationLocalhostCutover(t *testing.T) {
 
 	base := t.TempDir()
 	vmBase := filepath.Join(base, "vms")
-	drv, err := newKVMDriverEnhanced(qemuBin, vmBase, 3*time.Second)
+	drv, err := newKVMDriverEnhanced(qemuBin, vmBase, realQEMUStartupTimeout)
 	if err != nil {
 		t.Skipf("skip: KVM driver init failed: %v", err)
 	}
@@ -87,12 +87,10 @@ func TestLiveMigrationLocalhostCutover(t *testing.T) {
 	// d.vms[destID] here would race monitorVM's locked PID/State writes.
 	defer func() {
 		_ = d.Stop(context.Background(), destID)
-		if info, err := d.GetInfo(context.Background(), destID); err == nil && info.PID > 0 {
-			_ = syscall.Kill(info.PID, syscall.SIGKILL)
+		if info, err := d.GetInfo(context.Background(), destID); err == nil {
+			killQEMUAndAwaitMonitor(t, d, destID, info.PID)
 		}
-		if syscall.Kill(srcPID, 0) == nil {
-			_ = syscall.Kill(srcPID, syscall.SIGKILL)
-		}
+		killQEMUAndAwaitMonitor(t, d, srcID, srcPID)
 	}()
 
 	// Wait for the guest to boot and start emitting the counter on the source
@@ -300,4 +298,47 @@ func tailFile(path string) string {
 		data = data[len(data)-800:]
 	}
 	return string(data)
+}
+
+// realQEMUStartupTimeout is the QMP startup budget for tests that launch real
+// qemu: the production default (15s). 3s failed whenever the host was loaded
+// (race detector plus other workers), with qemu healthy but slow to bind QMP.
+const realQEMUStartupTimeout = 15 * time.Second
+
+// killQEMUAndAwaitMonitor SIGKILLs a qemu that d launched and waits, bounded,
+// until the process is gone and d's monitorVM goroutine has finished handling
+// the exit. monitorVM reaps qemu and then, under d.vmLock, opens the PCI
+// ledger lock file next to the VM base directory; returning before that lets
+// it recreate a file inside a t.TempDir the test cleanup is already removing
+// ("directory not empty").
+func killQEMUAndAwaitMonitor(t *testing.T, d *KVMDriverEnhanced, vmID string, pid int) {
+	t.Helper()
+	if pid <= 0 {
+		return
+	}
+	if syscall.Kill(pid, 0) == nil {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
+	if !waitProcessGone(pid, 10*time.Second) {
+		t.Errorf("cleanup: qemu PID %d still alive 10s after SIGKILL", pid)
+		return
+	}
+	// monitorVM clears Process while holding d.vmLock and keeps the lock
+	// until it returns, so seeing Process == nil under the lock means it is
+	// done (an entry Stop already cleared never gets a monitor write).
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		d.vmLock.Lock()
+		info, ok := d.vms[vmID]
+		done := !ok || info.Process == nil || info.Process.Pid != pid
+		d.vmLock.Unlock()
+		if done {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("cleanup: monitor for %s did not record the exit of PID %d within 10s", vmID, pid)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }

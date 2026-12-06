@@ -25,10 +25,7 @@ func TestVMMigrationExecutionFixed(t *testing.T) {
 	}
 
 	// Start the source VM
-	err = sourceVM.Start()
-	if err != nil {
-		t.Skipf("skipping: cannot start process VM in this environment: %v", err)
-	}
+	requireLegacyVMStart(t, sourceVM.Start())
 	defer sourceVM.Cleanup()
 
 	// Wait for stable state
@@ -80,10 +77,7 @@ func TestVMMigrationWithContext(t *testing.T) {
 	defer vm.Cleanup()
 
 	// Start the VM
-	err = vm.Start()
-	if err != nil {
-		t.Skipf("skipping: cannot start process VM in this environment: %v", err)
-	}
+	requireLegacyVMStart(t, vm.Start())
 
 	// Test with cancelled context
 	ctx, cancel := context.WithCancel(context.Background())

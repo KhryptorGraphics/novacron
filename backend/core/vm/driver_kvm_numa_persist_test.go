@@ -6,9 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
-	"time"
 )
 
 // This file exercises CEILING 1: ConfigureNUMA persisting the topology into
@@ -128,7 +126,7 @@ func TestNUMAPersistRealBootAfterReload(t *testing.T) {
 	const memMB = 512
 
 	// Driver 1: create a real VM and persist a 2-node NUMA topology.
-	drv1, err := newKVMDriverEnhanced(qemuBin, vmBase, 3*time.Second)
+	drv1, err := newKVMDriverEnhanced(qemuBin, vmBase, realQEMUStartupTimeout)
 	if err != nil {
 		t.Skipf("skip: KVM driver init failed: %v", err)
 	}
@@ -151,7 +149,7 @@ func TestNUMAPersistRealBootAfterReload(t *testing.T) {
 	// Driver 2 = "after restart". Its adoptRunningVMs will NOT pick up this
 	// created-but-not-running VM (no pidfile), so reload it from config.json the
 	// way adopt does — Config rehydrated, in-memory NUMA nil.
-	drv2, err := newKVMDriverEnhanced(qemuBin, vmBase, 3*time.Second)
+	drv2, err := newKVMDriverEnhanced(qemuBin, vmBase, realQEMUStartupTimeout)
 	if err != nil {
 		t.Skipf("skip: KVM driver re-init failed: %v", err)
 	}
@@ -169,8 +167,8 @@ func TestNUMAPersistRealBootAfterReload(t *testing.T) {
 		_ = d2.Stop(context.Background(), vmID)
 		// Locked read: raw d2.vms[vmID] access here would race monitorVM's
 		// locked PID/State writes on process exit (novacron -race gate).
-		if info, err := d2.GetInfo(context.Background(), vmID); err == nil && info.PID > 0 && syscall.Kill(info.PID, 0) == nil {
-			_ = syscall.Kill(info.PID, syscall.SIGKILL)
+		if info, err := d2.GetInfo(context.Background(), vmID); err == nil {
+			killQEMUAndAwaitMonitor(t, d2, vmID, info.PID)
 		}
 	}()
 

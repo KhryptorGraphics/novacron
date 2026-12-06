@@ -120,9 +120,9 @@ func (p *AWSProvider) GetCapabilities() []multicloud.CloudCapability {
 func (p *AWSProvider) CreateVM(ctx context.Context, request *multicloud.VMCreateRequest) (*multicloud.VMInstance, error) {
 	// In a real implementation, this would use AWS SDK to create EC2 instance
 	// For now, return a mock VM instance
-	
+
 	vmID := fmt.Sprintf("i-%d", time.Now().Unix())
-	
+
 	vm := &multicloud.VMInstance{
 		ID:               vmID,
 		Name:             request.Name,
@@ -165,7 +165,7 @@ func (p *AWSProvider) CreateVM(ctx context.Context, request *multicloud.VMCreate
 func (p *AWSProvider) GetVM(ctx context.Context, vmID string) (*multicloud.VMInstance, error) {
 	// In a real implementation, this would call AWS DescribeInstances
 	// For now, return mock data
-	
+
 	return &multicloud.VMInstance{
 		ID:           vmID,
 		Name:         "test-vm",
@@ -268,7 +268,7 @@ func (p *AWSProvider) ExportVM(ctx context.Context, vmID string, format multiclo
 func (p *AWSProvider) ImportVM(ctx context.Context, data *multicloud.VMExportData) (*multicloud.VMInstance, error) {
 	// In a real implementation, this would import AMI and create instance
 	vmID := fmt.Sprintf("i-import-%d", time.Now().Unix())
-	
+
 	return &multicloud.VMInstance{
 		ID:        vmID,
 		Name:      "imported-vm",
@@ -435,10 +435,10 @@ func (p *AWSProvider) GetProviderHealth(ctx context.Context) (*multicloud.Provid
 		Provider: multicloud.ProviderAWS,
 		Overall:  multicloud.HealthStatusHealthy,
 		Services: map[string]multicloud.HealthStatus{
-			"ec2":     multicloud.HealthStatusHealthy,
-			"ebs":     multicloud.HealthStatusHealthy,
-			"vpc":     multicloud.HealthStatusHealthy,
-			"s3":      multicloud.HealthStatusHealthy,
+			"ec2": multicloud.HealthStatusHealthy,
+			"ebs": multicloud.HealthStatusHealthy,
+			"vpc": multicloud.HealthStatusHealthy,
+			"s3":  multicloud.HealthStatusHealthy,
 		},
 		Regions: map[string]multicloud.HealthStatus{
 			"us-east-1": multicloud.HealthStatusHealthy,
@@ -465,51 +465,16 @@ func (p *AWSProvider) GetBillingData(ctx context.Context, start, end time.Time) 
 }
 
 // Compliance and Security
+
+// GetComplianceStatus reports that no compliance assessment exists. NovaCron
+// does not query AWS Audit Manager, Config or Security Hub, so it cannot say
+// whether a deployment is SOC 2, HIPAA, GDPR or FedRAMP compliant; earlier
+// code returned hard-coded "compliant" scores and certifications.
 func (p *AWSProvider) GetComplianceStatus(ctx context.Context) (*multicloud.ComplianceStatus, error) {
 	return &multicloud.ComplianceStatus{
-		Provider:     multicloud.ProviderAWS,
-		OverallScore: 95.5,
-		Compliances: []multicloud.ComplianceFramework{
-			{
-				Name:          "SOC2",
-				Version:       "2017",
-				Score:         98.0,
-				Status:        "compliant",
-				Controls:      150,
-				Passed:        147,
-				Failed:        3,
-				NotApplicable: 0,
-			},
-			{
-				Name:          "HIPAA",
-				Version:       "2013",
-				Score:         94.0,
-				Status:        "compliant",
-				Controls:      78,
-				Passed:        73,
-				Failed:        5,
-				NotApplicable: 0,
-			},
-			{
-				Name:          "GDPR",
-				Version:       "2018",
-				Score:         92.0,
-				Status:        "compliant",
-				Controls:      99,
-				Passed:        91,
-				Failed:        8,
-				NotApplicable: 0,
-			},
-		},
-		DataResidency: multicloud.DataResidencyInfo{
-			PrimaryRegion:       "us-east-1",
-			AllowedRegions:      []string{"us-east-1", "us-west-2", "eu-west-1"},
-			RestrictedRegions:   []string{"ap-southeast-1", "ap-northeast-1"},
-			DataLocation:        "United States",
-			CrossBorderTransfer: true,
-		},
-		Certifications:  []string{"SOC 1", "SOC 2", "SOC 3", "ISO 27001", "PCI DSS", "HIPAA", "FedRAMP"},
-		LastAssessment:  time.Now().Add(-24 * time.Hour),
+		Provider:       multicloud.ProviderAWS,
+		Compliances:    []multicloud.ComplianceFramework{},
+		Certifications: []string{},
 	}, nil
 }
 
@@ -544,21 +509,21 @@ func (p *AWSProvider) CreateSecurityGroup(ctx context.Context, request *multiclo
 func (p *AWSProvider) getInstanceTypeCPU(instanceType string) int {
 	// Mock CPU allocation based on instance type
 	cpuMap := map[string]int{
-		"t3.nano":     1,
-		"t3.micro":    1,
-		"t3.small":    1,
-		"t3.medium":   2,
-		"t3.large":    2,
-		"t3.xlarge":   4,
-		"m5.large":    2,
-		"m5.xlarge":   4,
-		"m5.2xlarge":  8,
-		"c5.large":    2,
-		"c5.xlarge":   4,
-		"r5.large":    2,
-		"r5.xlarge":   4,
+		"t3.nano":    1,
+		"t3.micro":   1,
+		"t3.small":   1,
+		"t3.medium":  2,
+		"t3.large":   2,
+		"t3.xlarge":  4,
+		"m5.large":   2,
+		"m5.xlarge":  4,
+		"m5.2xlarge": 8,
+		"c5.large":   2,
+		"c5.xlarge":  4,
+		"r5.large":   2,
+		"r5.xlarge":  4,
 	}
-	
+
 	if cpu, ok := cpuMap[instanceType]; ok {
 		return cpu
 	}
@@ -568,21 +533,21 @@ func (p *AWSProvider) getInstanceTypeCPU(instanceType string) int {
 func (p *AWSProvider) getInstanceTypeMemory(instanceType string) int64 {
 	// Mock memory allocation based on instance type (in MB)
 	memoryMap := map[string]int64{
-		"t3.nano":     512,
-		"t3.micro":    1024,
-		"t3.small":    2048,
-		"t3.medium":   4096,
-		"t3.large":    8192,
-		"t3.xlarge":   16384,
-		"m5.large":    8192,
-		"m5.xlarge":   16384,
-		"m5.2xlarge":  32768,
-		"c5.large":    4096,
-		"c5.xlarge":   8192,
-		"r5.large":    16384,
-		"r5.xlarge":   32768,
+		"t3.nano":    512,
+		"t3.micro":   1024,
+		"t3.small":   2048,
+		"t3.medium":  4096,
+		"t3.large":   8192,
+		"t3.xlarge":  16384,
+		"m5.large":   8192,
+		"m5.xlarge":  16384,
+		"m5.2xlarge": 32768,
+		"c5.large":   4096,
+		"c5.xlarge":  8192,
+		"r5.large":   16384,
+		"r5.xlarge":  32768,
 	}
-	
+
 	if memory, ok := memoryMap[instanceType]; ok {
 		return memory
 	}
@@ -592,21 +557,21 @@ func (p *AWSProvider) getInstanceTypeMemory(instanceType string) int64 {
 func (p *AWSProvider) getInstanceTypeNetworkBandwidth(instanceType string) int64 {
 	// Mock network bandwidth (Mbps)
 	bandwidthMap := map[string]int64{
-		"t3.nano":     50,
-		"t3.micro":    100,
-		"t3.small":    200,
-		"t3.medium":   300,
-		"t3.large":    500,
-		"t3.xlarge":   1000,
-		"m5.large":    750,
-		"m5.xlarge":   1250,
-		"m5.2xlarge":  2500,
-		"c5.large":    750,
-		"c5.xlarge":   1250,
-		"r5.large":    750,
-		"r5.xlarge":   1250,
+		"t3.nano":    50,
+		"t3.micro":   100,
+		"t3.small":   200,
+		"t3.medium":  300,
+		"t3.large":   500,
+		"t3.xlarge":  1000,
+		"m5.large":   750,
+		"m5.xlarge":  1250,
+		"m5.2xlarge": 2500,
+		"c5.large":   750,
+		"c5.xlarge":  1250,
+		"r5.large":   750,
+		"r5.xlarge":  1250,
 	}
-	
+
 	if bandwidth, ok := bandwidthMap[instanceType]; ok {
 		return bandwidth
 	}
@@ -616,19 +581,19 @@ func (p *AWSProvider) getInstanceTypeNetworkBandwidth(instanceType string) int64
 func (p *AWSProvider) getInstanceTypeHourlyRate(instanceType, region string) float64 {
 	// Mock pricing based on instance type and region
 	basePrices := map[string]float64{
-		"t3.nano":     0.0052,
-		"t3.micro":    0.0104,
-		"t3.small":    0.0208,
-		"t3.medium":   0.0416,
-		"t3.large":    0.0832,
-		"t3.xlarge":   0.1664,
-		"m5.large":    0.096,
-		"m5.xlarge":   0.192,
-		"m5.2xlarge":  0.384,
-		"c5.large":    0.085,
-		"c5.xlarge":   0.17,
-		"r5.large":    0.126,
-		"r5.xlarge":   0.252,
+		"t3.nano":    0.0052,
+		"t3.micro":   0.0104,
+		"t3.small":   0.0208,
+		"t3.medium":  0.0416,
+		"t3.large":   0.0832,
+		"t3.xlarge":  0.1664,
+		"m5.large":   0.096,
+		"m5.xlarge":  0.192,
+		"m5.2xlarge": 0.384,
+		"c5.large":   0.085,
+		"c5.xlarge":  0.17,
+		"r5.large":   0.126,
+		"r5.xlarge":  0.252,
 	}
 
 	basePrice := basePrices[instanceType]

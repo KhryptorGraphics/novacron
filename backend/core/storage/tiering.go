@@ -468,12 +468,15 @@ func (tm *TieringManager) evaluateAndMoveVolumes() {
 // evaluateVolumeForTiering evaluates a single volume for tiering
 func (tm *TieringManager) evaluateVolumeForTiering(volumeID string) {
 	tm.mu.RLock()
-	stats, exists := tm.accessStats[volumeID]
+	live, exists := tm.accessStats[volumeID]
 	if !exists {
 		tm.mu.RUnlock()
 		return
 	}
-
+	// Evaluate a snapshot: RecordAccess mutates the live stats under tm.mu
+	// while this runs without it (MoveVolumeToTier takes the write lock).
+	snapshot := *live // HourlyAccess is an array, copied by value
+	stats := &snapshot
 	currentTier := stats.CurrentTier
 	currentTierConfig := tm.tiers[currentTier]
 	tm.mu.RUnlock()

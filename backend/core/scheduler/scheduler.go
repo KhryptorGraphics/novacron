@@ -1,14 +1,11 @@
 package scheduler
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
 	"sort"
 	"sync"
@@ -292,6 +289,9 @@ type AISchedulerConfig struct {
 	EnableProactiveScaling    bool          `json:"enable_proactive_scaling"`
 	EnableAnomalyDetection    bool          `json:"enable_anomaly_detection"`
 	AIWeightInScheduling      float64       `json:"ai_weight_in_scheduling"`
+	// APIKey is sent as X-API-Key; the ai-engine requires it unless the caller
+	// is on loopback.
+	APIKey string `json:"api_key"`
 }
 
 // Scheduler handles resource scheduling across nodes
@@ -344,247 +344,6 @@ func DefaultAISchedulerConfig() AISchedulerConfig {
 	}
 }
 
-// HTTPAIProvider implements AIProvider using HTTP calls to AI engine
-type HTTPAIProvider struct {
-	baseURL    string
-	httpClient *http.Client
-	maxRetries int
-}
-
-// NewHTTPAIProvider creates a new HTTP-based AI provider
-func NewHTTPAIProvider(baseURL string, timeout time.Duration, maxRetries int) *HTTPAIProvider {
-	return &HTTPAIProvider{
-		baseURL: baseURL,
-		httpClient: &http.Client{
-			Timeout: timeout,
-		},
-		maxRetries: maxRetries,
-	}
-}
-
-// PredictResourceDemand predicts resource demand using AI engine
-func (p *HTTPAIProvider) PredictResourceDemand(nodeID string, resourceType ResourceType, horizonMinutes int) ([]float64, float64, error) {
-	requestData := map[string]interface{}{
-		"resource_id":        nodeID,
-		"metrics":            map[string]float64{string(resourceType) + "_usage": 0.5},
-		"prediction_horizon": horizonMinutes,
-	}
-
-	response, err := p.makeRequest("POST", "/predict/resources", requestData)
-	if err != nil {
-		return nil, 0.0, err
-	}
-
-	var result struct {
-		Prediction interface{} `json:"prediction"`
-		Confidence float64     `json:"confidence"`
-	}
-
-	if err := json.Unmarshal(response, &result); err != nil {
-		return nil, 0.0, err
-	}
-
-	// Handle both single value and array predictions
-	var predictions []float64
-	switch v := result.Prediction.(type) {
-	case float64:
-		predictions = []float64{v}
-	case []interface{}:
-		predictions = make([]float64, len(v))
-		for i, val := range v {
-			if f, ok := val.(float64); ok {
-				predictions[i] = f
-			}
-		}
-	default:
-		predictions = []float64{0.5} // fallback
-	}
-
-	return predictions, result.Confidence, nil
-}
-
-// OptimizePerformance optimizes performance using AI engine
-func (p *HTTPAIProvider) OptimizePerformance(clusterData map[string]interface{}, goals []string) (map[string]interface{}, error) {
-	requestData := map[string]interface{}{
-		"cluster_id":         "default",
-		"performance_data":   []map[string]interface{}{clusterData},
-		"optimization_goals": goals,
-	}
-
-	response, err := p.makeRequest("POST", "/optimize/performance", requestData)
-	if err != nil {
-		return nil, err
-	}
-
-	var result map[string]interface{}
-	if err := json.Unmarshal(response, &result); err != nil {
-		return nil, err
-	}
-
-	return result, nil
-}
-
-// AnalyzeWorkload analyzes workload patterns using AI engine
-func (p *HTTPAIProvider) AnalyzeWorkload(vmID string, workloadData []map[string]interface{}) (map[string]interface{}, error) {
-	requestData := map[string]interface{}{
-		"vm_id":         vmID,
-		"workload_data": workloadData,
-	}
-
-	response, err := p.makeRequest("POST", "/analyze/workload", requestData)
-	if err != nil {
-		return nil, err
-	}
-
-	var result map[string]interface{}
-	if err := json.Unmarshal(response, &result); err != nil {
-		return nil, err
-	}
-
-	return result, nil
-}
-
-// DetectAnomalies detects anomalies using AI engine
-func (p *HTTPAIProvider) DetectAnomalies(metrics map[string]float64) (bool, float64, []string, error) {
-	requestData := map[string]interface{}{
-		"resource_id": "node_metrics",
-		"metrics":     metrics,
-	}
-
-	response, err := p.makeRequest("POST", "/detect/anomaly", requestData)
-	if err != nil {
-		return false, 0.0, nil, err
-	}
-
-	var result struct {
-		IsAnomaly       bool     `json:"is_anomaly"`
-		AnomalyScore    float64  `json:"anomaly_score"`
-		Recommendations []string `json:"recommendations"`
-	}
-
-	if err := json.Unmarshal(response, &result); err != nil {
-		return false, 0.0, nil, err
-	}
-
-	return result.IsAnomaly, result.AnomalyScore, result.Recommendations, nil
-}
-
-// GetScalingRecommendations gets scaling recommendations using AI engine
-func (p *HTTPAIProvider) GetScalingRecommendations(vmID string, currentResources map[string]float64, historicalData []map[string]interface{}) ([]map[string]interface{}, error) {
-	requestData := map[string]interface{}{
-		"vm_id":             vmID,
-		"current_resources": currentResources,
-		"historical_data":   historicalData,
-	}
-
-	response, err := p.makeRequest("POST", "/optimize/scaling", requestData)
-	if err != nil {
-		return nil, err
-	}
-
-	var result struct {
-		Decisions []map[string]interface{} `json:"decisions"`
-	}
-
-	if err := json.Unmarshal(response, &result); err != nil {
-		return nil, err
-	}
-
-	return result.Decisions, nil
-}
-
-// OptimizeMigration optimizes migration using AI engine
-func (p *HTTPAIProvider) OptimizeMigration(vmID string, sourceHost string, targetHosts []string, vmMetrics map[string]float64) (map[string]interface{}, error) {
-	requestData := map[string]interface{}{
-		"vm_id":        vmID,
-		"source_host":  sourceHost,
-		"target_hosts": targetHosts,
-		"vm_metrics":   vmMetrics,
-	}
-
-	response, err := p.makeRequest("POST", "/predict/migration", requestData)
-	if err != nil {
-		return nil, err
-	}
-
-	var result map[string]interface{}
-	if err := json.Unmarshal(response, &result); err != nil {
-		return nil, err
-	}
-
-	return result, nil
-}
-
-// OptimizeBandwidth optimizes bandwidth using AI engine
-func (p *HTTPAIProvider) OptimizeBandwidth(networkID string, trafficData []map[string]interface{}, qosRequirements map[string]float64) (map[string]interface{}, error) {
-	requestData := map[string]interface{}{
-		"network_id":       networkID,
-		"traffic_data":     trafficData,
-		"qos_requirements": qosRequirements,
-	}
-
-	response, err := p.makeRequest("POST", "/optimize/bandwidth", requestData)
-	if err != nil {
-		return nil, err
-	}
-
-	var result map[string]interface{}
-	if err := json.Unmarshal(response, &result); err != nil {
-		return nil, err
-	}
-
-	return result, nil
-}
-
-// makeRequest makes HTTP request to AI engine with retries
-func (p *HTTPAIProvider) makeRequest(method, endpoint string, data interface{}) ([]byte, error) {
-	var lastErr error
-
-	for attempt := 0; attempt <= p.maxRetries; attempt++ {
-		if attempt > 0 {
-			// Exponential backoff
-			time.Sleep(time.Duration(math.Pow(2, float64(attempt))) * time.Second)
-		}
-
-		requestBytes, err := json.Marshal(data)
-		if err != nil {
-			return nil, fmt.Errorf("failed to marshal request data: %v", err)
-		}
-
-		req, err := http.NewRequest(method, p.baseURL+endpoint, bytes.NewBuffer(requestBytes))
-		if err != nil {
-			lastErr = err
-			continue
-		}
-
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, err := p.httpClient.Do(req)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("AI engine returned status %d", resp.StatusCode)
-			continue
-		}
-
-		var responseBytes bytes.Buffer
-		_, err = responseBytes.ReadFrom(resp.Body)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-
-		return responseBytes.Bytes(), nil
-	}
-
-	return nil, fmt.Errorf("AI request failed after %d retries: %v", p.maxRetries, lastErr)
-}
-
 // NewScheduler creates a new scheduler
 func NewScheduler(config SchedulerConfig) *Scheduler {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -633,6 +392,7 @@ func NewSchedulerWithAI(config SchedulerConfig, aiConfig AISchedulerConfig) *Sch
 	// Initialize AI provider if enabled (with fallback)
 	if aiConfig.Enabled {
 		httpAIProvider := NewHTTPAIProvider(aiConfig.AIEngineURL, aiConfig.RequestTimeout, aiConfig.MaxRetries)
+		httpAIProvider.SetAPIKey(aiConfig.APIKey)
 		safeAIProvider := NewSafeAIProvider(httpAIProvider, config)
 		scheduler.SetAIProvider(safeAIProvider)
 		log.Printf("AI-powered scheduling enabled with endpoint: %s (with fallback)", aiConfig.AIEngineURL)

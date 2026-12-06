@@ -8,26 +8,15 @@ import (
 	"github.com/khryptorgraphics/novacron/backend/core/network/dwcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/zap/zaptest"
 )
 
 // TestRaceConditionFix verifies the P0 race condition fix in collectMetrics
 // Run with: go test -race -run TestRaceConditionFix
 func TestRaceConditionFix(t *testing.T) {
-	config := dwcp.DefaultConfig()
-	config.Enabled = true
-	logger := zaptest.NewLogger(t)
-
-	manager, err := dwcp.NewManager(config, logger)
-	require.NoError(t, err)
-	require.NotNil(t, manager)
-
-	err = manager.Start()
-	if err != nil {
-		// ponytail: transport dials a live DWCP peer (see TestMetricsCollectionStress);
-		// unit env has none. Skip rather than fail. Runs for real against a peer.
-		t.Skipf("DWCP transport requires a reachable peer (unavailable in unit env): %v", err)
-	}
+	// The transport dials a peer on Start; setupTestManager gives it a
+	// loopback sink on an ephemeral port.
+	manager := setupTestManager(t)
+	require.NoError(t, manager.Start())
 	defer func() {
 		err := manager.Stop()
 		assert.NoError(t, err)
@@ -85,21 +74,11 @@ func TestRaceConditionFix(t *testing.T) {
 // TestMetricsCollectionStress tests metrics collection under stress
 // This test verifies that collectMetrics() doesn't cause data races
 func TestMetricsCollectionStress(t *testing.T) {
-	config := dwcp.DefaultConfig()
-	config.Enabled = true
-	logger := zaptest.NewLogger(t)
-
-	manager, err := dwcp.NewManager(config, logger)
-	require.NoError(t, err)
-
-	err = manager.Start()
-	if err != nil {
-		// ponytail: multi-stream TCP transport dials a live DWCP peer (transport/
-		// multi_stream_tcp.go:181); a unit env has none, so Start fails with
-		// "failed to create any streams". Skip rather than fail — mirrors the
-		// container-driver skip-guards. Runs for real against a reachable peer.
-		t.Skipf("DWCP transport requires a reachable peer (unavailable in unit env): %v", err)
+	if testing.Short() {
+		t.Skip("Skipping 12s metrics stress test in short mode")
 	}
+	manager := setupTestManager(t)
+	require.NoError(t, manager.Start())
 	defer manager.Stop()
 
 	// Let metrics collection run for several cycles
@@ -114,15 +93,8 @@ func TestMetricsCollectionStress(t *testing.T) {
 
 // BenchmarkGetMetrics benchmarks metrics retrieval performance
 func BenchmarkGetMetrics(b *testing.B) {
-	config := dwcp.DefaultConfig()
-	config.Enabled = true
-	logger := zaptest.NewLogger(b)
-
-	manager, err := dwcp.NewManager(config, logger)
-	require.NoError(b, err)
-
-	err = manager.Start()
-	require.NoError(b, err)
+	manager := setupTestManager(b)
+	require.NoError(b, manager.Start())
 	defer manager.Stop()
 
 	b.ResetTimer()
@@ -133,15 +105,8 @@ func BenchmarkGetMetrics(b *testing.B) {
 
 // BenchmarkGetMetricsParallel benchmarks parallel metrics retrieval
 func BenchmarkGetMetricsParallel(b *testing.B) {
-	config := dwcp.DefaultConfig()
-	config.Enabled = true
-	logger := zaptest.NewLogger(b)
-
-	manager, err := dwcp.NewManager(config, logger)
-	require.NoError(b, err)
-
-	err = manager.Start()
-	require.NoError(b, err)
+	manager := setupTestManager(b)
+	require.NoError(b, manager.Start())
 	defer manager.Stop()
 
 	b.ResetTimer()
@@ -154,15 +119,8 @@ func BenchmarkGetMetricsParallel(b *testing.B) {
 
 // BenchmarkConcurrentOperations benchmarks mixed concurrent operations
 func BenchmarkConcurrentOperations(b *testing.B) {
-	config := dwcp.DefaultConfig()
-	config.Enabled = true
-	logger := zaptest.NewLogger(b)
-
-	manager, err := dwcp.NewManager(config, logger)
-	require.NoError(b, err)
-
-	err = manager.Start()
-	require.NoError(b, err)
+	manager := setupTestManager(b)
+	require.NoError(b, manager.Start())
 	defer manager.Stop()
 
 	b.ResetTimer()

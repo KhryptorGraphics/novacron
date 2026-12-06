@@ -258,7 +258,14 @@ func (m *MultiStreamTCP) Send(data []byte) error {
 		return nil
 	}
 
-	activeStreams := m.streams
+	// Route chunks only over healthy streams; the health monitor reconnects
+	// the others. Receive reassembles by chunk ID, so the mapping is free.
+	activeStreams := make([]*StreamConn, 0, len(m.streams))
+	for _, s := range m.streams {
+		if s != nil && s.healthy.Load() {
+			activeStreams = append(activeStreams, s)
+		}
+	}
 	if len(activeStreams) == 0 {
 		return fmt.Errorf("no active streams available")
 	}
@@ -333,11 +340,13 @@ func (m *MultiStreamTCP) sendChunk(stream *StreamConn, chunk []byte, chunkID int
 	header[7] = byte(len(chunk))
 
 	if _, err := stream.conn.Write(header); err != nil {
+		stream.markFailed(err)
 		return fmt.Errorf("write header: %w", err)
 	}
 
 	// Write chunk data
 	if _, err := stream.conn.Write(chunk); err != nil {
+		stream.markFailed(err)
 		return fmt.Errorf("write chunk: %w", err)
 	}
 
@@ -345,6 +354,13 @@ func (m *MultiStreamTCP) sendChunk(stream *StreamConn, chunk []byte, chunkID int
 	stream.lastActive = time.Now()
 
 	return nil
+}
+
+// markFailed records a write failure; the health monitor then reconnects the
+// stream and Send stops routing chunks to it. The caller holds stream.mu.
+func (s *StreamConn) markFailed(err error) {
+	s.lastError = err
+	s.healthy.Store(false)
 }
 
 // Receive data from all streams and reassemble in correct order
@@ -636,9 +652,8 @@ func (m *MultiStreamTCP) performHealthCheck() {
 		isHealthy := m.checkStreamHealth(stream)
 
 		if !isHealthy {
-			unhealthyCount++
-
-			// Attempt to reconnect if within retry limits
+			// Attempt to reconnect if within retry limits; only a stream that
+			// is still down afterwards counts as unhealthy.
 			if stream.consecutiveFails.Load() < 3 {
 				m.logger.Warn("Stream unhealthy, attempting reconnection",
 					zap.Int("stream_id", stream.streamID),
@@ -650,6 +665,7 @@ func (m *MultiStreamTCP) performHealthCheck() {
 						zap.Error(err))
 					stream.consecutiveFails.Add(1)
 					m.metrics.RecordError("reconnect_failed")
+					unhealthyCount++
 				} else {
 					stream.consecutiveFails.Store(0)
 					stream.reconnects.Add(1)
@@ -660,6 +676,7 @@ func (m *MultiStreamTCP) performHealthCheck() {
 				m.logger.Error("Stream exceeded max reconnection attempts",
 					zap.Int("stream_id", stream.streamID))
 				stream.healthy.Store(false)
+				unhealthyCount++
 			}
 		}
 	}
@@ -684,34 +701,18 @@ func (m *MultiStreamTCP) performHealthCheck() {
 	}
 }
 
-// checkStreamHealth verifies if a stream is healthy
+// checkStreamHealth reports whether a stream can carry data. A stream turns
+// unhealthy when a write on it fails (sendChunk); TCP keepalive (30s, set on
+// every connection) makes writes on a silently dead peer fail too. The
+// stream is never read here: a probe read would consume the peer's framed
+// data and corrupt Receive.
 func (m *MultiStreamTCP) checkStreamHealth(stream *StreamConn) bool {
 	stream.mu.Lock()
 	defer stream.mu.Unlock()
 
-	// Check if connection is still alive
 	if stream.conn == nil {
 		return false
 	}
-
-	// Check last activity
-	if time.Since(stream.lastActive) > 60*time.Second {
-		// Stream has been idle too long, check with TCP probe
-		if err := stream.conn.SetReadDeadline(time.Now().Add(1 * time.Second)); err != nil {
-			return false
-		}
-
-		// Try to read (should return immediately if connection is dead)
-		buf := make([]byte, 1)
-		_, err := stream.conn.Read(buf)
-		stream.conn.SetReadDeadline(time.Time{}) // Clear deadline
-
-		if err != nil && err != io.EOF {
-			// Connection is likely dead
-			return false
-		}
-	}
-
 	return stream.healthy.Load()
 }
 

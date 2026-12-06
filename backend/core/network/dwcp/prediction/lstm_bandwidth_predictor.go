@@ -6,14 +6,20 @@ import (
 	"sync"
 	"time"
 
-	ort "github.com/yalue/onnxruntime_go"
+	"github.com/khryptorgraphics/novacron/backend/core/network/dwcp/onnxinfer"
+)
+
+// Normalisation ranges shared by the model's inputs and outputs
+// (models/model_metadata.json: features and targets).
+const (
+	v1BandwidthScaleMbps = 1000.0
+	v1LatencyScaleMs     = 100.0
+	v1JitterScaleMs      = 50.0
 )
 
 // LSTMPredictor handles LSTM-based bandwidth prediction using ONNX runtime
 type LSTMPredictor struct {
-	session      *ort.DynamicAdvancedSession
-	inputNames   []string
-	outputNames  []string
+	model        *onnxinfer.Model
 	modelPath    string
 	modelVersion string
 	loadTime     time.Time
@@ -39,49 +45,25 @@ type PredictionRecord struct {
 	InferenceTimeMs float64
 }
 
-// NewLSTMPredictor creates a new LSTM predictor with ONNX runtime
+// NewLSTMPredictor loads the datacenter LSTM model (input [1,10,6], output
+// [1,4]). It fails with an error wrapping onnxinfer.ErrUnavailable when ONNX
+// Runtime cannot be used in this process.
 func NewLSTMPredictor(modelPath string) (*LSTMPredictor, error) {
-	// Initialize ONNX runtime
-	ort.SetSharedLibraryPath("/usr/local/lib/libonnxruntime.so")
-	err := ort.InitializeEnvironment()
+	model, err := onnxinfer.Load(modelPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to initialize ONNX runtime: %w", err)
+		return nil, fmt.Errorf("failed to load bandwidth model: %w", err)
 	}
 
-	// Create session options
-	options, err := ort.NewSessionOptions()
-	if err != nil {
-		return nil, fmt.Errorf("failed to create session options: %w", err)
-	}
-	defer options.Destroy()
-
-	// Set optimization level
-	err = options.SetGraphOptimizationLevel(ort.GraphOptimizationLevelEnableAll)
-	if err != nil {
-		return nil, fmt.Errorf("failed to set optimization level: %w", err)
-	}
-
-	// Create inference session
-	session, err := ort.NewDynamicAdvancedSession(modelPath,
-		[]string{"input"}, []string{"output"}, options)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create ONNX session: %w", err)
-	}
-
-	predictor := &LSTMPredictor{
-		session:        session,
+	return &LSTMPredictor{
+		model:          model,
 		modelPath:      modelPath,
 		modelVersion:   "v1.0",
 		loadTime:       time.Now(),
 		sequenceLength: 10,
 		featureCount:   6,
 		outputCount:    4,
-		inputNames:     []string{"input"},
-		outputNames:    []string{"output"},
 		predictions:    make([]PredictionRecord, 0, 1000),
-	}
-
-	return predictor, nil
+	}, nil
 }
 
 // Predict generates bandwidth predictions from historical network samples
@@ -93,27 +75,17 @@ func (p *LSTMPredictor) Predict(history []NetworkSample) (*BandwidthPrediction, 
 
 	startTime := time.Now()
 
-	// Prepare input tensor
-	inputTensor, err := p.prepareInput(history)
+	p.mu.RLock()
+	model := p.model
+	p.mu.RUnlock()
+
+	input := p.prepareInput(history)
+	output, _, err := model.Run(input, []int64{1, int64(p.sequenceLength), int64(p.featureCount)})
 	if err != nil {
-		return nil, fmt.Errorf("failed to prepare input: %w", err)
+		return nil, fmt.Errorf("inference failed: %w", err)
 	}
 
-	// Run inference
-	// TODO: Fix ONNX Runtime API usage - API varies by version
-	// Temporarily return placeholder prediction to allow compilation
-	_ = inputTensor // Use the input to avoid unused variable error
-
-	prediction := &BandwidthPrediction{
-		PredictedBandwidthMbps: 100.0,
-		PredictedLatencyMs:     10.0,
-		PredictedPacketLoss:    0.01,
-		PredictedJitterMs:      2.0,
-		Confidence:             0.8,
-		ValidUntil:             time.Now().Add(15 * time.Minute),
-	}
-
-	err = nil
+	prediction, err := p.parseOutput(output)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse output: %w", err)
 	}
@@ -141,50 +113,39 @@ func (p *LSTMPredictor) Predict(history []NetworkSample) (*BandwidthPrediction, 
 	return prediction, nil
 }
 
-// prepareInput converts network samples to ONNX tensor format
-func (p *LSTMPredictor) prepareInput(history []NetworkSample) (ort.Value, error) {
-	// Create input array: [batch_size=1, sequence_length=10, features=6]
+// prepareInput lays out the last sequenceLength samples as a row-major
+// [1, sequenceLength, featureCount] tensor of normalised features.
+func (p *LSTMPredictor) prepareInput(history []NetworkSample) []float32 {
 	inputData := make([]float32, p.sequenceLength*p.featureCount)
-
-	// Take last 10 samples
 	startIdx := len(history) - p.sequenceLength
 
-	for i := 0; i < p.sequenceLength; i++ {
+	for i := range p.sequenceLength {
 		sample := history[startIdx+i]
 		baseIdx := i * p.featureCount
 
-		// Normalize features
-		inputData[baseIdx+0] = float32(sample.BandwidthMbps / 1000.0) // Normalize to 0-1 range
-		inputData[baseIdx+1] = float32(sample.LatencyMs / 100.0)      // Normalize to 0-1 range
-		inputData[baseIdx+2] = float32(sample.PacketLoss)             // Already 0-1
-		inputData[baseIdx+3] = float32(sample.JitterMs / 50.0)        // Normalize to 0-1 range
-		inputData[baseIdx+4] = float32(sample.TimeOfDay) / 24.0       // Normalize to 0-1
-		inputData[baseIdx+5] = float32(sample.DayOfWeek) / 7.0        // Normalize to 0-1
+		inputData[baseIdx+0] = float32(sample.BandwidthMbps / v1BandwidthScaleMbps)
+		inputData[baseIdx+1] = float32(sample.LatencyMs / v1LatencyScaleMs)
+		inputData[baseIdx+2] = float32(sample.PacketLoss) // already 0-1
+		inputData[baseIdx+3] = float32(sample.JitterMs / v1JitterScaleMs)
+		inputData[baseIdx+4] = float32(sample.TimeOfDay) / 24.0
+		inputData[baseIdx+5] = float32(sample.DayOfWeek) / 7.0
 	}
 
-	// Create tensor with shape [1, 10, 6]
-	shape := []int64{1, int64(p.sequenceLength), int64(p.featureCount)}
-	tensor, err := ort.NewTensor(shape, inputData)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create input tensor: %w", err)
-	}
-
-	return tensor, nil
+	return inputData
 }
 
-// parseOutput converts ONNX output to bandwidth prediction
-func (p *LSTMPredictor) parseOutput(output ort.Value) (*BandwidthPrediction, error) {
-	// Note: ONNX Runtime Go API varies by version
-	// This uses a type assertion approach that should work across versions
-	// TODO: Update to use correct API method when ONNX Runtime version is confirmed
+// parseOutput denormalises the model's [bandwidth, latency, loss, jitter]
+// output into a prediction, clamping each value to its valid range.
+func (p *LSTMPredictor) parseOutput(output []float32) (*BandwidthPrediction, error) {
+	if len(output) < p.outputCount {
+		return nil, fmt.Errorf("model returned %d values, want %d", len(output), p.outputCount)
+	}
 
-	// Placeholder implementation - returns default prediction
-	// Actual implementation needs to extract float32 data from output Value
 	prediction := &BandwidthPrediction{
-		PredictedBandwidthMbps: 100.0, // Default placeholder
-		PredictedLatencyMs:     10.0,  // Default placeholder
-		PredictedPacketLoss:    0.01,  // Default placeholder
-		PredictedJitterMs:      2.0,   // Default placeholder
+		PredictedBandwidthMbps: math.Max(0, float64(output[0])*v1BandwidthScaleMbps),
+		PredictedLatencyMs:     math.Max(0, float64(output[1])*v1LatencyScaleMs),
+		PredictedPacketLoss:    math.Min(1, math.Max(0, float64(output[2]))),
+		PredictedJitterMs:      math.Max(0, float64(output[3])*v1JitterScaleMs),
 		ValidUntil:             time.Now().Add(15 * time.Minute),
 	}
 
@@ -239,11 +200,12 @@ func (p *LSTMPredictor) UpdateActual(timestamp time.Time, actual NetworkSample) 
 		if pred.Timestamp.Before(timestamp) && pred.Actual == nil {
 			pred.Actual = &actual
 
-			// Calculate prediction error (normalized)
+			// Calculate prediction error (normalized). The floor of 1 keeps an
+			// idle link (0 Mbps / 0 ms) from producing an infinite error.
 			bandwidthError := math.Abs(pred.Predicted.PredictedBandwidthMbps-actual.BandwidthMbps) /
-				actual.BandwidthMbps
+				math.Max(actual.BandwidthMbps, 1.0)
 			latencyError := math.Abs(pred.Predicted.PredictedLatencyMs-actual.LatencyMs) /
-				actual.LatencyMs
+				math.Max(actual.LatencyMs, 1.0)
 
 			pred.Error = (bandwidthError + latencyError) / 2.0
 			break
@@ -290,46 +252,38 @@ func (p *LSTMPredictor) GetMetrics() PredictorMetrics {
 	}
 }
 
-// ReloadModel reloads the ONNX model from disk
+// ReloadModel swaps in the ONNX model at modelPath. The old model stays in
+// use when the new one cannot be loaded.
 func (p *LSTMPredictor) ReloadModel(modelPath string) error {
+	model, err := onnxinfer.Load(modelPath)
+	if err != nil {
+		return fmt.Errorf("failed to load new model: %w", err)
+	}
+
 	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	// Destroy old session
-	if p.session != nil {
-		p.session.Destroy()
-	}
-
-	// Create new session
-	options, err := ort.NewSessionOptions()
-	if err != nil {
-		return fmt.Errorf("failed to create session options: %w", err)
-	}
-	defer options.Destroy()
-
-	session, err := ort.NewDynamicAdvancedSession(modelPath,
-		p.inputNames, p.outputNames, options)
-	if err != nil {
-		return fmt.Errorf("failed to create new session: %w", err)
-	}
-
-	p.session = session
+	old := p.model
+	p.model = model
 	p.modelPath = modelPath
 	p.loadTime = time.Now()
 	p.modelVersion = fmt.Sprintf("v%d", time.Now().Unix())
+	p.mu.Unlock()
 
+	if old != nil {
+		_ = old.Close() // waits for in-flight runs
+	}
 	return nil
 }
 
-// Close cleans up resources
+// Close releases the model. The process-wide ONNX Runtime environment stays
+// up because other predictors share it.
 func (p *LSTMPredictor) Close() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	model := p.model
+	p.mu.Unlock()
 
-	if p.session != nil {
-		p.session.Destroy()
+	if model != nil {
+		_ = model.Close()
 	}
-	ort.DestroyEnvironment()
 }
 
 // PredictorMetrics contains performance metrics for the predictor

@@ -436,7 +436,7 @@ func GetCompressionLevel(algo CompressionAlgorithm) int {
 	case CompressionZstd:
 		return 3 // Balanced
 	case CompressionZstdMax:
-		return 19 // Maximum (70-85% reduction)
+		return 19 // Maximum
 	case CompressionBrotli:
 		return 11 // Maximum
 	default:

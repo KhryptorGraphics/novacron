@@ -305,10 +305,6 @@ func TestMockHypervisor(t *testing.T) {
 
 // TestHypervisorTestSuite tests the generic test suite framework
 func TestHypervisorTestSuite(t *testing.T) {
-	// hypervisor_test_suite.go reuses a single fixed VM ID across its subtests but
-	// only some subtests delete it, so later subtests fail with "already exists".
-	// That isolation bug lives in a non-_test.go support file outside this scope.
-	t.Skip("hypervisor_test_suite.go reuses a fixed VM ID across subtests without per-subtest cleanup")
 	mock := NewMockHypervisor("test-node", "test-suite-mock")
 	suite := NewHypervisorTestSuite(t, mock, VMTypeKVM)
 	defer suite.Cleanup()

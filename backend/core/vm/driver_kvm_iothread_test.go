@@ -6,9 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -124,7 +122,7 @@ func TestIOThreadPinningRealQMP(t *testing.T) {
 
 	base := t.TempDir()
 	vmBase := filepath.Join(base, "vms")
-	drv, err := newKVMDriverEnhanced(qemuBin, vmBase, 3*time.Second)
+	drv, err := newKVMDriverEnhanced(qemuBin, vmBase, realQEMUStartupTimeout)
 	if err != nil {
 		t.Skipf("skip: KVM driver init failed: %v", err)
 	}
@@ -146,8 +144,8 @@ func TestIOThreadPinningRealQMP(t *testing.T) {
 		_ = d.Stop(context.Background(), vmID)
 		// Locked read: raw d.vms[vmID] access here would race monitorVM's
 		// locked PID/State writes on process exit (novacron -race gate).
-		if info, err := d.GetInfo(context.Background(), vmID); err == nil && info.PID > 0 && syscall.Kill(info.PID, 0) == nil {
-			_ = syscall.Kill(info.PID, syscall.SIGKILL)
+		if info, err := d.GetInfo(context.Background(), vmID); err == nil {
+			killQEMUAndAwaitMonitor(t, d, vmID, info.PID)
 		}
 	}()
 

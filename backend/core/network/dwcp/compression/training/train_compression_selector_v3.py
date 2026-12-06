@@ -6,9 +6,9 @@ Target: ≥98% decision accuracy vs offline oracle + measurable throughput gain
 Architecture: Neural Network Policy with Multi-Class Support
 Model: HDE vs AMST binary classification (extensible to multi-class compression levels)
 
-Usage:
+Usage (no training data ships with the repository; --data-path is required):
     python train_compression_selector_v3.py \
-        --data-path data/dwcp_training.csv \
+        --data-path /path/to/dwcp_training.csv \
         --output models/compression_selector.keras \
         --target-accuracy 0.98 \
         --epochs 100

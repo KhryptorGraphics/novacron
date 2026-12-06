@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """
 PyTorch LSTM Autoencoder for Consensus Latency Anomaly Detection
-Target: ≥98% detection accuracy (precision + recall) / 2
+
+Trains only on synthetic sequences produced by generate_synthetic_consensus_data;
+no real consensus telemetry ships with the repository, so the metrics it
+reports describe the synthetic data set, not a deployment.
 
 Architecture optimized for high-latency anomaly detection with:
 - Multi-layer bidirectional LSTM encoder/decoder
@@ -739,13 +742,13 @@ print(f"Anomaly Detected: {{is_anomaly}}")
 - `evaluation_report.png` - Comprehensive evaluation plots
 - `training_curves.png` - Training/validation loss curves
 
-## Recommendations
+## Limitations
 
-1. **Production Deployment:** Model achieves target accuracy and is production-ready
-2. **Real-time Monitoring:** Integrate with DWCP monitoring pipeline
-3. **Alerting:** Configure alerts when reconstruction error exceeds threshold
-4. **Retraining:** Retrain monthly with production consensus data
-5. **Feature Enhancement:** Consider adding network RTT and bandwidth metrics
+1. **Synthetic data only:** these metrics are measured on generated sequences
+   and say nothing about real consensus telemetry.
+2. **Not wired:** no NovaCron service loads this model.
+3. **Next step:** retrain and re-evaluate on recorded consensus metrics before
+   relying on the threshold.
 
 ---
 
@@ -763,8 +766,8 @@ def main():
     parser = argparse.ArgumentParser(
         description='Train PyTorch LSTM Autoencoder for consensus latency anomaly detection'
     )
-    parser.add_argument('--output', type=str, default='../../../../../ml/models/consensus',
-                       help='Output directory for models')
+    parser.add_argument('--output', type=str, required=True,
+                       help='Output directory for model artifacts and the evaluation report')
     parser.add_argument('--sequence-length', type=int, default=30,
                        help='Sequence length (timesteps)')
     parser.add_argument('--epochs', type=int, default=150,
@@ -784,8 +787,7 @@ def main():
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
-    docs_dir = Path(__file__).parent.parent.parent.parent.parent.parent / "backend" / "docs" / "models"
-    docs_dir.mkdir(parents=True, exist_ok=True)
+    docs_dir = output_dir
 
     logger.info("="*80)
     logger.info("PyTorch LSTM Autoencoder - Consensus Latency Anomaly Detection")
@@ -863,7 +865,7 @@ def main():
     logger.info(f"Detection Accuracy: {metrics['detection_accuracy']:.2%}")
     logger.info(f"Target (≥98%): {'✓ ACHIEVED' if metrics['detection_accuracy'] >= 0.98 else '✗ NOT ACHIEVED'}")
     logger.info(f"Models saved to: {output_dir}")
-    logger.info(f"Report saved to: {docs_dir / 'consensus_latency_eval.md'}")
+    logger.info(f"Report saved to: {output_dir / 'consensus_latency_eval.md'}")
     logger.info("="*80)
 
 

@@ -1,6 +1,7 @@
 package vm
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 	"golang.org/x/sys/unix"
 )
 
@@ -68,7 +70,10 @@ type KVMVMInfo struct {
 
 // NewKVMDriver creates a new KVM driver (main entry point)
 func NewKVMDriver(config map[string]interface{}) (VMDriver, error) {
-	qmpStartupTimeout := 3 * time.Second // legacy default; TCG boots need more
+	// 15s, as the hypervisor agent sets: a loaded host (or a TCG boot) can
+	// take well over 3s to create the QMP socket, and a healthy qemu that
+	// answers sooner returns at once.
+	qmpStartupTimeout := 15 * time.Second
 	if raw, ok := config["qmp_startup_timeout"].(string); ok && raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
 			qmpStartupTimeout = d
@@ -289,6 +294,14 @@ func (d *KVMDriverEnhanced) Create(ctx context.Context, config VMConfig) (string
 		return "", err
 	}
 	config.PCIPassthroughDevices = normPCI
+
+	// The seed ISO is attached as a qemu -drive file=<path>,...: it must be an
+	// absolute clean path without option separators.
+	if config.CloudInitISO != "" {
+		if err := validateQEMUHostPath("cloud-init ISO", config.CloudInitISO); err != nil {
+			return "", err
+		}
+	}
 
 	log.Printf("Creating KVM VM %s (%s)", config.Name, vmID)
 
@@ -573,9 +586,15 @@ func killAbandonedLaunch(vmInfo *KVMVMInfo) error {
 	return nil
 }
 
-// waitQMPUp waits until qemu has opened its QMP socket (proof it launched and is
-// alive) or the timeout elapses. A successful connect is enough; it does not
-// negotiate, and closes immediately so the real QMP clients connect cleanly.
+// waitQMPUp waits until qemu answers a QMP command (proof it finished
+// initialising and runs its main loop) or the timeout elapses. qemu listens on
+// the QMP socket, and may even send the greeting from its monitor I/O thread,
+// before it initialises the rest of the machine (VNC display, -incoming): a
+// connect or a greeting alone is not enough, a qemu that then dies on a
+// VNC-port clash would pass, and the next launch would probe the same "free"
+// display. Commands are dispatched by the main loop, so the reply to
+// qmp_capabilities is the proof. The probe closes afterwards so the real QMP
+// clients connect cleanly.
 func waitQMPUp(qmpSock string, timeout time.Duration) error {
 	// A unix socket address is limited to 107 bytes (sun_path). A longer
 	// path can NEVER come up — qemu (and any probe) would fail to bind it —
@@ -587,8 +606,21 @@ func waitQMPUp(qmpSock string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
 		if c, err := net.DialTimeout("unix", qmpSock, 500*time.Millisecond); err == nil {
-			c.Close()
-			return nil
+			handshakeDeadline := deadline
+			if min := time.Now().Add(2 * time.Second); handshakeDeadline.Before(min) {
+				handshakeDeadline = min
+			}
+			_ = c.SetDeadline(handshakeDeadline)
+			q := &qmpConn{c: c, r: bufio.NewReader(c)}
+			_, gerr := q.readObject()
+			if gerr == nil {
+				_, gerr = q.execute("qmp_capabilities", nil)
+			}
+			q.Close()
+			if gerr == nil {
+				return nil
+			}
+			return fmt.Errorf("qemu QMP socket %s did not complete the handshake (qemu died or hung during startup): %w", qmpSock, gerr)
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("QMP socket %s not up within %s", qmpSock, timeout)
@@ -840,10 +872,25 @@ func (d *KVMDriverEnhanced) Snapshot(ctx context.Context, vmID, name string, par
 
 	snapshotID := fmt.Sprintf("%s-%s-%d", vmID, name, time.Now().Unix())
 
-	// Create snapshot using qemu-img
-	cmd := exec.CommandContext(ctx, "qemu-img", "snapshot", "-c", snapshotID, vmInfo.DiskPath)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return "", fmt.Errorf("failed to create snapshot: %w, output: %s", err, string(output))
+	if vmInfo.State == StateRunning {
+		// The running qemu holds the image's write lock, so qemu-img cannot
+		// open it: take the internal qcow2 snapshot through qemu itself.
+		q, err := qmpDial(filepath.Join(d.runtimeDir(vmInfo), "qmp.sock"), 10*time.Second)
+		if err != nil {
+			return "", fmt.Errorf("failed to create snapshot: connect QMP: %w", err)
+		}
+		defer q.Close()
+		if _, err := q.execute("blockdev-snapshot-internal-sync", map[string]interface{}{
+			"device": kvmMigDiskNode,
+			"name":   snapshotID,
+		}); err != nil {
+			return "", fmt.Errorf("failed to create snapshot: %w", err)
+		}
+	} else {
+		cmd := exec.CommandContext(ctx, netutil.FixedPath("qemu-img"), "snapshot", "-f", "qcow2", "-c", snapshotID, vmInfo.DiskPath)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			return "", fmt.Errorf("failed to create snapshot: %w, output: %s", err, string(output))
+		}
 	}
 
 	log.Printf("Created snapshot %s for VM %s", snapshotID, vmID)
@@ -934,7 +981,9 @@ func (d *KVMDriverEnhanced) buildQEMUArgs(vmInfo *KVMVMInfo) []string {
 	// user-mode NIC (see kvmNICArgs).
 	args = append(args, kvmNICArgs(vmInfo.ID, vmInfo.Config.NetworkID)...)
 	args = append(args,
-		"-vnc", fmt.Sprintf(":%d", vmInfo.VNCPort-5900),
+		// VNC has no authentication: listen on loopback only (an operator
+		// reaches it through an SSH tunnel), never on every interface.
+		"-vnc", fmt.Sprintf("127.0.0.1:%d", vmInfo.VNCPort-5900),
 		"-monitor", fmt.Sprintf("unix:%s,server,nowait", vmInfo.MonitorPath),
 		// Dedicated QMP socket for programmatic control (migration handshake).
 		"-qmp", fmt.Sprintf("unix:%s,server,nowait", filepath.Join(sockDir, "qmp.sock")),
@@ -1155,24 +1204,27 @@ func (d *KVMDriverEnhanced) createDiskImage(ctx context.Context, config VMConfig
 	}
 
 	if baseImagePath != "" {
-		// Resolve http(s) image refs to a cached local file (fetched once).
 		resolved, err := d.resolveBootImage(ctx, baseImagePath)
 		if err != nil {
 			return err
 		}
-		baseImagePath = resolved
+		// Absolute clean regular file, qcow2 or raw, no backing/data file.
+		format, err := inspectBootImage(ctx, resolved)
+		if err != nil {
+			return err
+		}
 
-		// Copy the base into a fresh qcow2 boot disk. convert handles any input
-		// format (raw or qcow2) and leaves no backing-file dependency.
-		// ponytail: full copy, not COW backing — fine for small cloud images;
-		// switch to `-b <base> -F <fmt>` if base images get large.
-		createCmd := exec.CommandContext(ctx, "qemu-img", "convert", "-O", "qcow2", baseImagePath, diskPath)
+		// Copy the base into a fresh qcow2 boot disk with the inspected input
+		// format named explicitly (no probing), leaving no backing-file
+		// dependency.
+		// ponytail: full copy, not COW backing — fine for small cloud images.
+		createCmd := exec.CommandContext(ctx, netutil.FixedPath("qemu-img"), "convert", "-f", format, "-O", "qcow2", resolved, diskPath)
 		if output, err := createCmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("failed to create disk image from base image: %w, output: %s", err, string(output))
 		}
 
 		if config.DiskSizeGB > 0 {
-			resizeCmd := exec.CommandContext(ctx, "qemu-img", "resize", diskPath, fmt.Sprintf("%dG", config.DiskSizeGB))
+			resizeCmd := exec.CommandContext(ctx, netutil.FixedPath("qemu-img"), "resize", "-f", "qcow2", diskPath, fmt.Sprintf("%dG", config.DiskSizeGB))
 			if output, err := resizeCmd.CombinedOutput(); err != nil {
 				return fmt.Errorf("failed to resize boot disk: %w, output: %s", err, string(output))
 			}
@@ -1206,16 +1258,18 @@ func (d *KVMDriverEnhanced) imageCacheDir() string {
 	return filepath.Join(filepath.Dir(d.vmBasePath), "images")
 }
 
-// resolveBootImage returns a local path for image. Only local paths are supported.
-// http(s) URLs are rejected to prevent SSRF. Use a pre-seeded cache entry instead.
+// resolveBootImage returns the local path for image. Only absolute, clean host
+// paths are accepted: http(s) URLs are rejected (no fetching, no SSRF), and so
+// are relative paths and qemu protocol strings such as json:, nbd: or ssh:.
 func (d *KVMDriverEnhanced) resolveBootImage(ctx context.Context, image string) (string, error) {
 	if strings.HasPrefix(image, "http://") || strings.HasPrefix(image, "https://") {
 		return "", fmt.Errorf("http(s) boot images are not supported; use a local path or pre-seeded cache entry")
 	}
-	return image, nil // local path
+	if err := validateQEMUHostPath("boot image", image); err != nil {
+		return "", err
+	}
+	return image, nil
 }
-
-
 
 // aarch64 "virt" pflash banks are 64 MiB each; firmware must be padded to fit.
 const uefiFlashSize = 64 * 1024 * 1024

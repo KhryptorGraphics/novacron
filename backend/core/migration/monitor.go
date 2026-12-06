@@ -14,17 +14,25 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
+// maxFinishedMigrations bounds how many finished migrations stay queryable.
+const maxFinishedMigrations = 1000
+
 // MigrationMonitor provides real-time monitoring of migration operations
 type MigrationMonitor struct {
 	activeMigrations map[string]*MonitoredMigration
-	progressTracker  *ProgressTracker
-	metricsExporter  *PrometheusExporter
-	alertManager     *AlertManager
-	dashboardData    *DashboardData
-	eventBus         *EventBus
-	mu               sync.RWMutex
-	ctx              context.Context
-	cancel           context.CancelFunc
+	// finishedMigrations keeps the last maxFinishedMigrations completed or
+	// failed migrations so a caller polling GetMigrationStatus after the
+	// migration ends still learns its outcome; finishedOrder is FIFO.
+	finishedMigrations map[string]*MonitoredMigration
+	finishedOrder      []string
+	progressTracker    *ProgressTracker
+	metricsExporter    *PrometheusExporter
+	alertManager       *AlertManager
+	dashboardData      *DashboardData
+	eventBus           *EventBus
+	mu                 sync.RWMutex
+	ctx                context.Context
+	cancel             context.CancelFunc
 }
 
 // MonitoredMigration represents a migration being monitored
@@ -284,14 +292,15 @@ func NewMigrationMonitor() *MigrationMonitor {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	monitor := &MigrationMonitor{
-		activeMigrations: make(map[string]*MonitoredMigration),
-		progressTracker:  NewProgressTracker(100),
-		metricsExporter:  NewPrometheusExporter(),
-		alertManager:     NewAlertManager(),
-		dashboardData:    NewDashboardData(),
-		eventBus:         NewEventBus(),
-		ctx:              ctx,
-		cancel:           cancel,
+		activeMigrations:   make(map[string]*MonitoredMigration),
+		finishedMigrations: make(map[string]*MonitoredMigration),
+		progressTracker:    NewProgressTracker(100),
+		metricsExporter:    NewPrometheusExporter(),
+		alertManager:       NewAlertManager(),
+		dashboardData:      NewDashboardData(),
+		eventBus:           NewEventBus(),
+		ctx:                ctx,
+		cancel:             cancel,
 	}
 
 	// Start monitoring goroutines
@@ -554,8 +563,14 @@ func (m *MigrationMonitor) CompleteMigration(migrationID string, success bool, d
 	// Record downtime
 	migration.Metrics.ActualDowntime.Store(int64(downtime.Milliseconds()))
 
-	// Remove from active migrations
+	// Move from active to finished, keeping only the newest finished entries.
 	delete(m.activeMigrations, migrationID)
+	m.finishedMigrations[migrationID] = migration
+	m.finishedOrder = append(m.finishedOrder, migrationID)
+	if len(m.finishedOrder) > maxFinishedMigrations {
+		delete(m.finishedMigrations, m.finishedOrder[0])
+		m.finishedOrder = m.finishedOrder[1:]
+	}
 	m.mu.Unlock()
 
 	// Update Prometheus metrics
@@ -585,6 +600,9 @@ func (m *MigrationMonitor) GetMigrationStatus(migrationID string) (map[string]in
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	migration, exists := m.activeMigrations[migrationID]
+	if !exists {
+		migration, exists = m.finishedMigrations[migrationID]
+	}
 
 	if !exists {
 		return nil, errors.New("migration not found")

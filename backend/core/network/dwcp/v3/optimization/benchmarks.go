@@ -707,7 +707,7 @@ func (b *BenchmarkSuite) BenchmarkEndToEndInternet(ctx context.Context) (*Benchm
 
 				vmSize := b.config.VMSize
 
-				// HDE: Compression (80-82% reduction)
+				// Simulated HDE: assumes the output is 18% of the input
 				compressedSize := vmSize * 18 / 100
 				time.Sleep(time.Millisecond * 10) // Compression overhead
 

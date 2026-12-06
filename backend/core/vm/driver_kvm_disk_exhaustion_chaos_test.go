@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 // TestCreateRollsBackOnDiskExhaustion is a real resource-exhaustion chaos
@@ -59,7 +58,7 @@ func TestCreateRollsBackOnDiskExhaustion(t *testing.T) {
 		}
 	}()
 
-	drv, err := newKVMDriverEnhanced(qemuBin, vmBase, 3*time.Second)
+	drv, err := newKVMDriverEnhanced(qemuBin, vmBase, realQEMUStartupTimeout)
 	if err != nil {
 		t.Skipf("skip: KVM driver init failed: %v", err)
 	}

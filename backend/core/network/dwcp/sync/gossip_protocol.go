@@ -186,43 +186,6 @@ func (gp *GossipProtocol) applyUpdate(update *CRDTUpdate) error {
 	return gp.engine.Set(update.Key, crdtValue)
 }
 
-func (gp *GossipProtocol) createCRDT(crdtType string, data json.RawMessage) CvRDT {
-	var value CvRDT
-
-	// TODO: Fix CRDT interface - these functions return types incompatible with CvRDT interface
-	// Temporarily return nil until CRDT library interface is fixed
-	_ = crdtType
-	_ = data
-	value = nil
-
-	// Original code (commented out due to interface mismatch):
-	// switch crdtType {
-	// case "g_counter":
-	// 	value = crdt.NewGCounter(gp.engine.nodeID)
-	// case "pn_counter":
-	// 	value = crdt.NewPNCounter(gp.engine.nodeID)
-	// case "or_set":
-	// 	value = crdt.NewORSet(gp.engine.nodeID)
-	// case "lww_register":
-	// 	value = crdt.NewLWWRegister(gp.engine.nodeID)
-	// case "mv_register":
-	// 	value = crdt.NewMVRegister(gp.engine.nodeID)
-	// case "or_map":
-	// 	value = crdt.NewORMap(gp.engine.nodeID)
-	// case "rga":
-	// 	value = crdt.NewRGA(gp.engine.nodeID)
-	// default:
-	// 	return nil
-	// }
-
-	if err := value.Unmarshal(data); err != nil {
-		gp.logger.Error("Failed to unmarshal CRDT", zap.String("type", crdtType), zap.Error(err))
-		return nil
-	}
-
-	return value
-}
-
 func (gp *GossipProtocol) sendMessage(peer *RegionPeer, msg *GossipMessage) {
 	payload, err := json.Marshal(msg)
 	if err != nil {

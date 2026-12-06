@@ -2,9 +2,26 @@ package vm
 
 import (
 	"context"
-	"os"
+	"errors"
+	"os/exec"
+	"syscall"
 	"testing"
 )
+
+// requireLegacyVMStart fails the test on a VM.Start error, except the one a
+// host without privileges always returns: VM.Start clones new UTS, PID,
+// mount, network and IPC namespaces, which the kernel refuses with EPERM
+// unless the caller has CAP_SYS_ADMIN.
+func requireLegacyVMStart(t *testing.T, err error) {
+	t.Helper()
+	if err == nil {
+		return
+	}
+	if errors.Is(err, syscall.EPERM) {
+		t.Skipf("VM.Start creates UTS/PID/mount/net/IPC namespaces and needs CAP_SYS_ADMIN (run as root): %v", err)
+	}
+	t.Fatalf("VM.Start: %v", err)
+}
 
 // TestVMLifecycleMinimal tests VM lifecycle operations without external dependencies
 func TestVMLifecycleMinimal(t *testing.T) {
@@ -43,10 +60,7 @@ func TestVMLifecycleMinimal(t *testing.T) {
 	}
 
 	// Test VM start
-	err = vm.Start()
-	if err != nil {
-		t.Skipf("skipping: cannot start process VM in this environment: %v", err)
-	}
+	requireLegacyVMStart(t, vm.Start())
 
 	// Verify running state
 	if vm.State() != StateRunning {
@@ -76,13 +90,17 @@ func TestVMLifecycleMinimal(t *testing.T) {
 
 // TestKVMDriverEnhancedMinimal tests KVM driver without external dependencies
 func TestKVMDriverEnhancedMinimal(t *testing.T) {
-	// Skip if qemu-system-x86_64 is not available
-	if _, err := os.Stat("/usr/bin/qemu-system-x86_64"); os.IsNotExist(err) {
-		t.Skip("QEMU not available, skipping KVM driver test")
+	// Create needs qemu-img (blank qcow2); the driver resolves qemu-system-* lazily.
+	if _, err := exec.LookPath("qemu-img"); err != nil {
+		t.Skip("qemu-img not on PATH: KVM driver Create cannot build a disk image")
+	}
+	if _, err := exec.LookPath(defaultQEMUBinary("")); err != nil {
+		t.Skipf("%s not on PATH", defaultQEMUBinary(""))
 	}
 
-	// Create KVM driver
-	driver, err := NewKVMDriverEnhanced("")
+	// A per-test base path: the production default /var/lib/novacron/vms is not
+	// creatable by an unprivileged test user (novacron-c7ox).
+	driver, err := newKVMDriverEnhanced("", t.TempDir(), realQEMUStartupTimeout)
 	if err != nil {
 		t.Fatalf("Failed to create KVM driver: %v", err)
 	}

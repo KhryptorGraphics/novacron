@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"math/big"
+	"os"
 	"testing"
 	"time"
 
@@ -277,15 +278,20 @@ func TestSecurityAuditor(t *testing.T) {
 }
 
 func TestVaultIntegration(t *testing.T) {
-	// This test requires a running Vault instance
-	// Skip in normal test runs
-	t.Skip("Vault integration test requires running Vault instance")
+	// Needs a Vault with a PKI engine at "pki" and a role "dwcp-role" allowing
+	// example.com subdomains, e.g. `vault server -dev` plus
+	//   vault secrets enable pki && vault write pki/root/generate/internal common_name=dwcp-test
+	//   vault write pki/roles/dwcp-role allowed_domains=example.com allow_subdomains=true max_ttl=72h
+	addr, token := os.Getenv("NOVACRON_TEST_VAULT_ADDR"), os.Getenv("NOVACRON_TEST_VAULT_TOKEN")
+	if addr == "" || token == "" {
+		t.Skip("set NOVACRON_TEST_VAULT_ADDR and NOVACRON_TEST_VAULT_TOKEN to run against a Vault PKI")
+	}
 
-	logger, _ := zap.NewDevelopment()
+	logger := zap.NewNop()
 
 	config := VaultConfig{
-		Address:  "http://localhost:8200",
-		Token:    "dev-token",
+		Address:  addr,
+		Token:    token,
 		PKIPath:  "pki",
 		Role:     "dwcp-role",
 		TokenTTL: 1 * time.Hour,
@@ -303,23 +309,33 @@ func TestVaultIntegration(t *testing.T) {
 	}
 
 	if cert == nil || x509Cert == nil {
-		t.Error("Certificate issuance returned nil")
+		t.Fatal("Certificate issuance returned nil")
+	}
+	if x509Cert.Subject.CommonName != "test.example.com" {
+		t.Errorf("issued CN = %q, want test.example.com", x509Cert.Subject.CommonName)
+	}
+	if time.Until(x509Cert.NotAfter) > 25*time.Hour {
+		t.Errorf("certificate valid until %v, requested ttl was 24h", x509Cert.NotAfter)
 	}
 }
 
 func TestACMEIntegration(t *testing.T) {
-	// This test requires DNS and HTTP challenge setup
-	// Skip in normal test runs
-	t.Skip("ACME integration test requires DNS/HTTP challenge setup")
+	// Needs a domain whose HTTP-01/TLS-ALPN-01 challenge this host can answer
+	// from the ACME server (Let's Encrypt staging by default).
+	domain := os.Getenv("NOVACRON_TEST_ACME_DOMAIN")
+	if domain == "" {
+		t.Skip("set NOVACRON_TEST_ACME_DOMAIN (publicly reachable, challenge served by this host) to run against an ACME CA")
+	}
 
-	logger, _ := zap.NewDevelopment()
+	logger := zap.NewNop()
 
 	config := ACMEConfig{
-		Domains:     []string{"test.example.com"},
-		Email:       "admin@example.com",
-		CacheDir:    "/tmp/acme-test",
-		RenewBefore: 30 * 24 * time.Hour,
-		UseStaging:  true, // Use Let's Encrypt staging
+		Domains:      []string{domain},
+		Email:        "admin@" + domain,
+		CacheDir:     t.TempDir(),
+		RenewBefore:  30 * 24 * time.Hour,
+		UseStaging:   true, // Use Let's Encrypt staging
+		DirectoryURL: os.Getenv("NOVACRON_TEST_ACME_DIRECTORY"),
 	}
 
 	am, err := NewACMEManager(config, logger)
@@ -328,9 +344,7 @@ func TestACMEIntegration(t *testing.T) {
 	}
 	defer am.Stop()
 
-	// Test certificate obtainment
-	err = am.ObtainCertificate("test.example.com")
-	if err != nil {
+	if err := am.ObtainCertificate(domain); err != nil {
 		t.Fatalf("Failed to obtain certificate: %v", err)
 	}
 }

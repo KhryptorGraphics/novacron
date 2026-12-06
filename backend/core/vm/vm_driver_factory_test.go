@@ -349,3 +349,16 @@ func TestContainerDriverCapabilities(t *testing.T) {
 
 	t.Log("Container driver capabilities work correctly")
 }
+
+// DeployArtifacts-3 report: with NOVACRON_NODE_ID set the factory still logged
+// and handed drivers "default-node".
+func TestFactoryNodeIDFollowsNodeIDEnv(t *testing.T) {
+	t.Setenv("NOVACRON_NODE_ID", " fab-a ")
+	if got := factoryNodeID(); got != "fab-a" {
+		t.Fatalf("factoryNodeID() = %q, want fab-a", got)
+	}
+	t.Setenv("NOVACRON_NODE_ID", "")
+	if got := factoryNodeID(); got != "default-node" {
+		t.Fatalf("factoryNodeID() = %q, want default-node", got)
+	}
+}

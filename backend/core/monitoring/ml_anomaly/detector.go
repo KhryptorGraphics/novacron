@@ -16,57 +16,57 @@ type AnomalyDetector struct {
 	// Models and configuration
 	models map[string]AnomalyModel
 	config *DetectorConfig
-	
+
 	// Data storage
 	metricHistory map[string][]MetricDataPoint
 	anomalies     []Anomaly
-	
+
 	// Training and detection
 	trainedModels map[string]*TrainedModel
 	predictions   map[string][]Prediction
-	
+
 	// Alert management
 	alertManager AlertManager
-	
+
 	// Concurrency control
-	mutex         sync.RWMutex
-	modelsMutex   sync.RWMutex
-	historymutex  sync.RWMutex
-	
+	mutex        sync.RWMutex
+	modelsMutex  sync.RWMutex
+	historymutex sync.RWMutex
+
 	// Background processing
-	ctx           context.Context
-	cancel        context.CancelFunc
-	wg            sync.WaitGroup
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
 }
 
 // DetectorConfig represents the configuration for anomaly detection
 type DetectorConfig struct {
 	// Model configuration
-	EnabledModels          []string      `json:"enabled_models"`
-	TrainingWindow         time.Duration `json:"training_window"`
-	DetectionWindow        time.Duration `json:"detection_window"`
-	RetrainingInterval     time.Duration `json:"retraining_interval"`
-	
+	EnabledModels      []string      `json:"enabled_models"`
+	TrainingWindow     time.Duration `json:"training_window"`
+	DetectionWindow    time.Duration `json:"detection_window"`
+	RetrainingInterval time.Duration `json:"retraining_interval"`
+
 	// Sensitivity settings
-	SensitivityLevel       string  `json:"sensitivity_level"` // "low", "medium", "high"
-	ConfidenceThreshold    float64 `json:"confidence_threshold"`
-	AnomalyThreshold       float64 `json:"anomaly_threshold"`
-	
+	SensitivityLevel    string  `json:"sensitivity_level"` // "low", "medium", "high"
+	ConfidenceThreshold float64 `json:"confidence_threshold"`
+	AnomalyThreshold    float64 `json:"anomaly_threshold"`
+
 	// Data processing
-	MinDataPoints          int           `json:"min_data_points"`
-	MaxHistorySize         int           `json:"max_history_size"`
-	SamplingInterval       time.Duration `json:"sampling_interval"`
-	SeasonalityPeriod      time.Duration `json:"seasonality_period"`
-	
+	MinDataPoints     int           `json:"min_data_points"`
+	MaxHistorySize    int           `json:"max_history_size"`
+	SamplingInterval  time.Duration `json:"sampling_interval"`
+	SeasonalityPeriod time.Duration `json:"seasonality_period"`
+
 	// Alert configuration
-	EnableAlerting         bool          `json:"enable_alerting"`
-	AlertCooldownPeriod    time.Duration `json:"alert_cooldown_period"`
-	EscalationThreshold    int           `json:"escalation_threshold"`
-	
+	EnableAlerting      bool          `json:"enable_alerting"`
+	AlertCooldownPeriod time.Duration `json:"alert_cooldown_period"`
+	EscalationThreshold int           `json:"escalation_threshold"`
+
 	// Advanced features
-	EnablePredictiveAlerts bool    `json:"enable_predictive_alerts"`
+	EnablePredictiveAlerts bool          `json:"enable_predictive_alerts"`
 	PredictionHorizon      time.Duration `json:"prediction_horizon"`
-	EnableCorrelation      bool    `json:"enable_correlation"`
+	EnableCorrelation      bool          `json:"enable_correlation"`
 	CorrelationWindow      time.Duration `json:"correlation_window"`
 }
 
@@ -134,15 +134,15 @@ const (
 
 // Prediction represents a future prediction
 type Prediction struct {
-	MetricName  string                 `json:"metric_name"`
-	Timestamp   time.Time              `json:"timestamp"`
-	Value       float64                `json:"value"`
-	Confidence  float64                `json:"confidence"`
-	UpperBound  float64                `json:"upper_bound"`
-	LowerBound  float64                `json:"lower_bound"`
-	ModelUsed   string                 `json:"model_used"`
-	Context     map[string]interface{} `json:"context"`
-	CreatedAt   time.Time              `json:"created_at"`
+	MetricName string                 `json:"metric_name"`
+	Timestamp  time.Time              `json:"timestamp"`
+	Value      float64                `json:"value"`
+	Confidence float64                `json:"confidence"`
+	UpperBound float64                `json:"upper_bound"`
+	LowerBound float64                `json:"lower_bound"`
+	ModelUsed  string                 `json:"model_used"`
+	Context    map[string]interface{} `json:"context"`
+	CreatedAt  time.Time              `json:"created_at"`
 }
 
 // AnomalyModel defines the interface for anomaly detection models
@@ -167,8 +167,10 @@ type TrainedModel struct {
 	LastPrediction time.Time              `json:"last_prediction"`
 }
 
-// ModelPerformance represents model performance metrics
+// ModelPerformance represents model performance metrics. The figures are
+// meaningful only when Evaluated is true.
 type ModelPerformance struct {
+	Evaluated     bool    `json:"evaluated"`
 	Accuracy      float64 `json:"accuracy"`
 	Precision     float64 `json:"precision"`
 	Recall        float64 `json:"recall"`
@@ -270,7 +272,7 @@ func (d *AnomalyDetector) DetectAnomalies(metricName string) ([]Anomaly, error) 
 	// Get detection window data
 	now := time.Now()
 	windowStart := now.Add(-d.config.DetectionWindow)
-	
+
 	var windowData []MetricDataPoint
 	for _, point := range history {
 		if point.Timestamp.After(windowStart) {
@@ -415,7 +417,7 @@ func (d *AnomalyDetector) TrainModel(metricName, modelName string) error {
 	// Get training window data
 	now := time.Now()
 	windowStart := now.Add(-d.config.TrainingWindow)
-	
+
 	var trainingData []MetricDataPoint
 	for _, point := range history {
 		if point.Timestamp.After(windowStart) {
@@ -444,7 +446,9 @@ func (d *AnomalyDetector) TrainModel(metricName, modelName string) error {
 		TrainedAt:    time.Now(),
 		TrainingData: len(trainingData),
 		Parameters:   model.GetParameters(),
-		Performance:  d.evaluateModel(model, trainingData),
+		// Training series carry no anomaly labels, so there is nothing to
+		// score the model against; Performance stays zero with Evaluated false.
+		Performance: ModelPerformance{},
 	}
 	d.modelsMutex.Unlock()
 
@@ -640,21 +644,6 @@ func (d *AnomalyDetector) deduplicateAnomalies(anomalies []Anomaly) []Anomaly {
 	}
 
 	return unique
-}
-
-func (d *AnomalyDetector) evaluateModel(model AnomalyModel, testData []MetricDataPoint) ModelPerformance {
-	// This is a simplified evaluation - in production, you would use proper validation sets
-	// and more sophisticated metrics
-	
-	// For now, return mock performance metrics
-	return ModelPerformance{
-		Accuracy:      0.85,
-		Precision:     0.80,
-		Recall:        0.75,
-		F1Score:       0.77,
-		FalsePositive: 0.15,
-		TruePositive:  0.75,
-	}
 }
 
 // Utility functions for anomaly severity calculation

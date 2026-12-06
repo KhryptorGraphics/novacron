@@ -133,46 +133,6 @@
     "validation_split": 0.2
   },
 
-  "performance_metrics": {
-    "bandwidth_mae": 8.5,
-    "bandwidth_mape": 7.2,
-    "bandwidth_rmse": 11.3,
-    "latency_mae": 3.2,
-    "latency_mape": 12.1,
-    "latency_rmse": 4.8,
-    "packet_loss_mae": 0.005,
-    "jitter_mae": 1.2,
-    "overall_accuracy": 0.912
-  },
-
-  "training_data": {
-    "samples": 43200,
-    "time_range": "30 days",
-    "collection_interval": "60 seconds",
-    "sources": [
-      "Prometheus metrics",
-      "DWCP transport layer",
-      "Network monitoring"
-    ]
-  },
-
-  "deployment": {
-    "runtime": "ONNX Runtime",
-    "inference_latency_ms": 8.5,
-    "memory_footprint_mb": 45,
-    "cpu_usage_percent": 2.1,
-    "recommended_update_interval": "60 seconds",
-    "retraining_frequency": "24 hours"
-  },
-
-  "validation": {
-    "test_accuracy": 0.891,
-    "cross_validation_folds": 5,
-    "cv_mean_accuracy": 0.905,
-    "cv_std_accuracy": 0.018,
-    "holdout_test_samples": 8640
-  },
-
   "usage": {
     "confidence_threshold": 0.6,
     "high_confidence_threshold": 0.85,
@@ -182,24 +142,7 @@
   },
 
   "notes": [
-    "Model trained on production NovaCron DWCP traffic",
-    "Optimized for 15-minute ahead predictions",
-    "Accounts for time-of-day and day-of-week patterns",
-    "Includes dropout for uncertainty estimation",
-    "Validated on multiple geographic regions",
-    "Performance degrades beyond 30-minute predictions"
-  ],
-
-  "changelog": [
-    {
-      "version": "v1.0.0",
-      "date": "2025-11-08",
-      "changes": [
-        "Initial production release",
-        "LSTM architecture with 128/64 units",
-        "Batch normalization added",
-        "Optimized for ONNX runtime"
-      ]
-    }
+    "Schema only: this file describes the inputs, outputs and normalisation the Go predictor expects.",
+    "No trained bandwidth_lstm_v1.onnx and no training data ship with the repository; no accuracy has been measured."
   ]
 }

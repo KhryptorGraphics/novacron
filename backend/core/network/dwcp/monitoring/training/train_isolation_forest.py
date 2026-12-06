@@ -685,7 +685,7 @@ def generate_evaluation_report(
 """
 
     if results['recall'] >= 0.98 and results['fp_rate'] < 0.05:
-        report += "✓ Model meets all target requirements and is ready for production deployment.\n\n"
+        report += "✓ Model meets the recall and FP-rate targets on this data set. If the data was synthetic, re-evaluate on labelled production incidents before relying on it.\n\n"
     else:
         if results['recall'] < 0.98:
             report += f"⚠ Recall ({results['recall']:.4f}) is below target (0.98). Consider:\n"

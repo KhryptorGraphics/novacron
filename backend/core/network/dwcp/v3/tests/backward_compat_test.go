@@ -1,7 +1,6 @@
 package tests
 
 import (
-	"crypto/rand"
 	"fmt"
 	"sync"
 	"testing"
@@ -15,8 +14,6 @@ import (
 
 // TestV1StillWorks is the MOST CRITICAL test - verifies all v1 functionality works after v3 upgrade
 func TestV1StillWorks(t *testing.T) {
-	t.Skip("pre-existing failure, see novacron-v4y")
-
 	// Force v1 mode for this test
 	upgrade.DisableAll()
 	defer upgrade.DisableAll() // Reset after test
@@ -63,8 +60,7 @@ func TestV1StillWorks(t *testing.T) {
 		defer hde.Close()
 
 		// Test v1 compression
-		testData := make([]byte, 1024*1024) // 1MB
-		rand.Read(testData)
+		testData := vmMemoryImage(1024*1024, 2) // 1MB of guest-like pages
 
 		compressed, err := hde.CompressMemory("test-vm", testData, dwcp.CompressionLocal)
 		require.NoError(t, err, "v1 compression should still work")
@@ -73,7 +69,7 @@ func TestV1StillWorks(t *testing.T) {
 		// Test v1 decompression
 		decompressed, err := hde.Decompress(compressed)
 		require.NoError(t, err, "v1 decompression should still work")
-		assert.NotNil(t, decompressed)
+		assert.Equal(t, testData, decompressed, "v1 HDE must round-trip")
 	})
 
 	t.Run("v1_metrics_collection", func(t *testing.T) {

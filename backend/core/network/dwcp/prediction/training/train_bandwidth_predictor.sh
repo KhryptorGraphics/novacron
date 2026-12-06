@@ -21,11 +21,16 @@ echo ""
 
 # Script directory
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
-PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../../../.." && pwd)"
 
-# Default configuration
-DATA_PATH="${DATA_PATH:-$PROJECT_ROOT/data/dwcp_training.csv}"
-OUTPUT_DIR="${OUTPUT_DIR:-$PROJECT_ROOT/checkpoints/bandwidth_predictor}"
+# Configuration. No training data ships with the repository and nothing in
+# NovaCron records the columns train_lstm_enhanced.py needs (listed in the
+# error below): pass such a CSV as the first argument or in DATA_PATH.
+DATA_PATH="${1:-${DATA_PATH:-}}"
+if [ -z "$DATA_PATH" ]; then
+    echo "usage: $0 <training-data.csv>   (or set DATA_PATH)" >&2
+    exit 2
+fi
+OUTPUT_DIR="${OUTPUT_DIR:-$PWD/checkpoints/bandwidth_predictor}"
 EPOCHS="${EPOCHS:-200}"
 BATCH_SIZE="${BATCH_SIZE:-64}"
 LEARNING_RATE="${LEARNING_RATE:-0.001}"

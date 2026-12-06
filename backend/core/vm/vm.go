@@ -110,6 +110,9 @@ type VMConfig struct {
 	// read-only / read-write at the same location. Absolute and clean.
 	SandboxROPaths        []string                     `yaml:"sandbox_ro_paths" json:"sandbox_ro_paths,omitempty"`
 	SandboxRWPaths        []string                     `yaml:"sandbox_rw_paths" json:"sandbox_rw_paths,omitempty"`
+	// Resource limits of a process VM (driver_process_limits.go); nil or a
+	// zero field takes the driver's server-wide default.
+	ProcessLimits         *ProcessLimits               `yaml:"process_limits,omitempty" json:"process_limits,omitempty"`
 	Tags                  map[string]string            `yaml:"tags" json:"tags"`
 	PredictivePrefetching *PredictivePrefetchingConfig `yaml:"predictive_prefetching,omitempty" json:"predictive_prefetching,omitempty"`
 

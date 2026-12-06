@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -117,7 +118,10 @@ func NewVMManager(config VMManagerConfig) (*VMManager, error) {
 	}
 
 	// Initialize driver factory with default config
-	driverConfig := DefaultVMDriverConfig("default-node")
+	// The factory hands its node id to every driver it builds; use this node's
+	// cluster id (NOVACRON_NODE_ID, as the api-server's selfNodeID does) unless
+	// a driver config names one explicitly.
+	driverConfig := DefaultVMDriverConfig(factoryNodeID())
 	applyVMDriverFactoryOverrides(&driverConfig, config.Drivers)
 	manager.driverFactory = NewVMDriverFactory(driverConfig)
 
@@ -1319,4 +1323,13 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// factoryNodeID is the node id the driver factory starts from: this node's
+// cluster id (NOVACRON_NODE_ID), else "default-node".
+func factoryNodeID() string {
+	if id := strings.TrimSpace(os.Getenv("NOVACRON_NODE_ID")); id != "" {
+		return id
+	}
+	return "default-node"
 }

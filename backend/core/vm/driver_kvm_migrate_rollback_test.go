@@ -39,7 +39,7 @@ func TestLiveMigrationRollbackOnDestFailure(t *testing.T) {
 
 	base := t.TempDir()
 	vmBase := filepath.Join(base, "vms")
-	drv, err := newKVMDriverEnhanced(qemuBin, vmBase, 3*time.Second)
+	drv, err := newKVMDriverEnhanced(qemuBin, vmBase, realQEMUStartupTimeout)
 	if err != nil {
 		t.Skipf("skip: KVM driver init failed: %v", err)
 	}
@@ -71,11 +71,8 @@ func TestLiveMigrationRollbackOnDestFailure(t *testing.T) {
 	srcPID := srcInfo.PID
 	var destPID int
 	t.Cleanup(func() {
-		if err := d.Stop(context.Background(), destID); err != nil && destPID > 0 && syscall.Kill(destPID, 0) == nil {
-			_ = syscall.Kill(destPID, syscall.SIGKILL)
-			if !waitProcessGone(destPID, 10*time.Second) {
-				t.Errorf("cleanup: destination qemu PID %d still alive", destPID)
-			}
+		if err := d.Stop(context.Background(), destID); err != nil {
+			killQEMUAndAwaitMonitor(t, d, destID, destPID)
 		}
 	})
 

@@ -19,7 +19,7 @@ import (
 )
 
 // setupTestManager creates a test manager with default configuration
-func setupTestManager(t *testing.T) *dwcp.Manager {
+func setupTestManager(t testing.TB) *dwcp.Manager {
 	config := dwcp.DefaultConfig()
 	config.Enabled = true
 	logger := zaptest.NewLogger(t)
@@ -55,7 +55,7 @@ func setupDisabledManager(t *testing.T) *dwcp.Manager {
 }
 
 // startTestServer starts a test TCP server for transport testing
-func startTestServer(t *testing.T, maxConnections int) (net.Listener, int) {
+func startTestServer(t testing.TB, maxConnections int) (net.Listener, int) {
 	listener, err := net.Listen("tcp", "localhost:0")
 	if err != nil {
 		t.Fatalf("Failed to start test server: %v", err)

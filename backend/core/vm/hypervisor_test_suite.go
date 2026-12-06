@@ -3,6 +3,7 @@ package vm
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -126,10 +127,22 @@ func (s *HypervisorTestSuite) generateTestConfig() VMConfig {
 	return baseConfig
 }
 
+// suiteVMSeq makes every VM a suite case creates distinct.
+var suiteVMSeq atomic.Uint64
+
+// freshConfig returns the suite's test config with a VM ID no other case
+// uses, so a case never collides with a VM an earlier case left behind
+// (cleanup runs at the end of the suite).
+func (s *HypervisorTestSuite) freshConfig() VMConfig {
+	cfg := s.testConfig
+	cfg.ID = fmt.Sprintf("%s-%d", s.testConfig.ID, suiteVMSeq.Add(1))
+	return cfg
+}
+
 // TestBasicLifecycle tests create, start, stop, delete operations
 func (s *HypervisorTestSuite) TestBasicLifecycle(ctx context.Context) error {
 	s.t.Run("BasicLifecycle", func(t *testing.T) {
-		vmID, err := s.driver.Create(ctx, s.testConfig)
+		vmID, err := s.driver.Create(ctx, s.freshConfig())
 		if err != nil {
 			t.Fatalf("Failed to create VM: %v", err)
 		}
@@ -177,12 +190,13 @@ func (s *HypervisorTestSuite) TestBasicLifecycle(ctx context.Context) error {
 // TestPauseResume tests pause and resume operations if supported
 func (s *HypervisorTestSuite) TestPauseResume(ctx context.Context) error {
 	if !s.capabilities.SupportsPause || !s.capabilities.SupportsResume {
-		s.t.Skip("Driver doesn't support pause/resume")
+		// Skip only this case, not the whole suite (s.t is the parent test).
+		s.t.Run("PauseResume", func(t *testing.T) { t.Skip("driver does not support pause/resume") })
 		return nil
 	}
 
 	s.t.Run("PauseResume", func(t *testing.T) {
-		vmID, err := s.driver.Create(ctx, s.testConfig)
+		vmID, err := s.driver.Create(ctx, s.freshConfig())
 		if err != nil {
 			t.Fatalf("Failed to create VM: %v", err)
 		}
@@ -227,12 +241,12 @@ func (s *HypervisorTestSuite) TestPauseResume(ctx context.Context) error {
 // TestSnapshot tests snapshot creation if supported
 func (s *HypervisorTestSuite) TestSnapshot(ctx context.Context) error {
 	if !s.capabilities.SupportsSnapshot {
-		s.t.Skip("Driver doesn't support snapshots")
+		s.t.Run("Snapshot", func(t *testing.T) { t.Skip("driver does not support snapshots") })
 		return nil
 	}
 
 	s.t.Run("Snapshot", func(t *testing.T) {
-		vmID, err := s.driver.Create(ctx, s.testConfig)
+		vmID, err := s.driver.Create(ctx, s.freshConfig())
 		if err != nil {
 			t.Fatalf("Failed to create VM: %v", err)
 		}
@@ -265,7 +279,7 @@ func (s *HypervisorTestSuite) TestSnapshot(ctx context.Context) error {
 // TestGetInfo tests VM information retrieval
 func (s *HypervisorTestSuite) TestGetInfo(ctx context.Context) error {
 	s.t.Run("GetInfo", func(t *testing.T) {
-		vmID, err := s.driver.Create(ctx, s.testConfig)
+		vmID, err := s.driver.Create(ctx, s.freshConfig())
 		if err != nil {
 			t.Fatalf("Failed to create VM: %v", err)
 		}
@@ -295,7 +309,7 @@ func (s *HypervisorTestSuite) TestGetInfo(ctx context.Context) error {
 // TestGetMetrics tests VM metrics retrieval
 func (s *HypervisorTestSuite) TestGetMetrics(ctx context.Context) error {
 	s.t.Run("GetMetrics", func(t *testing.T) {
-		vmID, err := s.driver.Create(ctx, s.testConfig)
+		vmID, err := s.driver.Create(ctx, s.freshConfig())
 		if err != nil {
 			t.Fatalf("Failed to create VM: %v", err)
 		}
@@ -326,7 +340,7 @@ func (s *HypervisorTestSuite) TestListVMs(ctx context.Context) error {
 		initialCount := len(initialVMs)
 
 		// Create test VM
-		vmID, err := s.driver.Create(ctx, s.testConfig)
+		vmID, err := s.driver.Create(ctx, s.freshConfig())
 		if err != nil {
 			t.Fatalf("Failed to create VM: %v", err)
 		}

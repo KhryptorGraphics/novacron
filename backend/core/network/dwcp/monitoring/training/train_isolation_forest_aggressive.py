@@ -575,7 +575,7 @@ python train_isolation_forest_aggressive.py
 
 ## Conclusion
 
-{"✓ Model meets production requirements and is ready for deployment." if results['recall'] >= 0.98 and results['fp_rate'] < 0.05 else "⚠ Model performance needs further optimization. Consider supervised learning approaches."}
+{"✓ Model meets the recall and FP-rate targets on synthetic data; re-evaluate on labelled production incidents before relying on it." if results['recall'] >= 0.98 and results['fp_rate'] < 0.05 else "⚠ Model performance needs further optimization. Consider supervised learning approaches."}
 
 ---
 
@@ -674,7 +674,7 @@ def main():
     print("="*80)
 
     if results['recall'] >= 0.98 and results['fp_rate'] < 0.05:
-        print("\n✓ SUCCESS: Model meets production requirements!")
+        print("\n✓ Targets met on synthetic data (not yet validated on real incidents).")
     else:
         print("\n⚠ WARNING: Model does not meet targets. Consider supervised learning.")
 

@@ -3,18 +3,18 @@ package partition
 import (
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
 	"log"
-	"math/rand"
+	"math/rand/v2"
+	"os"
 	"sync"
 	"time"
 
-	ort "github.com/yalue/onnxruntime_go"
+	"github.com/khryptorgraphics/novacron/backend/core/network/dwcp/onnxinfer"
 )
 
 // DQNAgent implements a Deep Q-Network agent for task partitioning
 type DQNAgent struct {
-	session      *ort.DynamicAdvancedSession
+	model        *onnxinfer.Model // nil: no Q-network, the heuristic decides
 	epsilon      float64
 	epsilonMin   float64
 	epsilonDecay float64
@@ -43,32 +43,19 @@ type TaskPartitionDecision struct {
 	ExplorationUsed bool          // Whether exploration was used
 }
 
-// NewDQNAgent creates a new DQN agent
+// NewDQNAgent creates a DQN agent backed by the ONNX Q-network at modelPath
+// (input [1,20] state, output [1,15] Q-values). When the model cannot be
+// loaded (missing file, or ONNX Runtime unavailable in this process) the agent
+// still works: exploitation steps use the heuristic policy instead.
 func NewDQNAgent(modelPath string) (*DQNAgent, error) {
-	// Initialize ONNX runtime
-	ort.SetSharedLibraryPath("/usr/lib/x86_64-linux-gnu/libonnxruntime.so")
-
-	if err := ort.InitializeEnvironment(); err != nil {
-		return nil, fmt.Errorf("failed to initialize ONNX runtime: %w", err)
-	}
-
-	// Create session options
-	options, err := ort.NewSessionOptions()
+	model, err := onnxinfer.Load(modelPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create session options: %w", err)
-	}
-	defer options.Destroy()
-
-	// Create session
-	session, err := ort.NewDynamicAdvancedSession(modelPath, []string{"input"}, []string{"output"}, options)
-	if err != nil {
-		// If model doesn't exist, we'll operate in exploration mode
-		log.Printf("Warning: Could not load model from %s, operating in exploration mode", modelPath)
-		session = nil
+		log.Printf("Warning: DQN model %s not loaded, using the heuristic policy: %v", modelPath, err)
+		model = nil
 	}
 
 	agent := &DQNAgent{
-		session:        session,
+		model:          model,
 		epsilon:        1.0,  // Start with full exploration
 		epsilonMin:     0.01, // Minimum exploration rate
 		epsilonDecay:   0.995,
@@ -81,6 +68,13 @@ func NewDQNAgent(modelPath string) (*DQNAgent, error) {
 	}
 
 	return agent, nil
+}
+
+// HasModel reports whether a Q-network is loaded.
+func (agent *DQNAgent) HasModel() bool {
+	agent.mu.RLock()
+	defer agent.mu.RUnlock()
+	return agent.model != nil
 }
 
 // SelectAction selects an action based on the current state using epsilon-greedy policy
@@ -101,21 +95,17 @@ func (agent *DQNAgent) SelectAction(state *EnvironmentState) (*TaskPartitionDeci
 	}
 
 	// Exploit: use neural network to select action
-	if agent.session == nil {
+	if agent.model == nil {
 		// Fallback to heuristic if no model loaded
 		action := agent.heuristicAction(state)
 		decision.Action = action
 		return agent.decodeAction(action, state, decision), nil
 	}
 
-	// Prepare state tensor
-	stateTensor := state.ToVector()
-
-	// Run inference
-	qValues, err := agent.runInference(stateTensor)
+	qValues, err := agent.runInference(state.ToVector())
 	if err != nil {
-		log.Printf("Inference error, falling back to random action: %v", err)
-		action := agent.randomAction()
+		log.Printf("DQN inference failed, using the heuristic policy: %v", err)
+		action := agent.heuristicAction(state)
 		decision.Action = action
 		return agent.decodeAction(action, state, decision), nil
 	}
@@ -128,30 +118,20 @@ func (agent *DQNAgent) SelectAction(state *EnvironmentState) (*TaskPartitionDeci
 	return agent.decodeAction(action, state, decision), nil
 }
 
-// runInference runs the neural network inference
+// runInference returns the Q-value of every action for one state vector.
+// The caller holds agent.mu.
 func (agent *DQNAgent) runInference(state []float32) ([]float32, error) {
-	if agent.session == nil {
+	if agent.model == nil {
 		return nil, fmt.Errorf("no model loaded")
 	}
-
-	// Create input tensor
-	inputShape := ort.NewShape(1, int64(len(state)))
-	inputTensor, err := ort.NewTensor(inputShape, state)
+	out, _, err := agent.model.Run(state, []int64{1, int64(len(state))})
 	if err != nil {
-		return nil, fmt.Errorf("failed to create input tensor: %w", err)
+		return nil, err
 	}
-	defer inputTensor.Destroy()
-
-	// Run inference
-	// Note: The actual ONNX Runtime Go API may vary. This is a placeholder.
-	// For now, we'll use a simplified version that works without the library
-	outputData := make([]float32, NumActions)
-
-	// TODO: Replace with actual ONNX Runtime inference when library is properly configured
-	// For heuristic fallback, this won't be called anyway
-	log.Printf("Warning: ONNX Runtime inference not yet configured, using fallback")
-
-	return outputData, nil
+	if len(out) != NumActions {
+		return nil, fmt.Errorf("model returned %d Q-values, want %d", len(out), NumActions)
+	}
+	return out, nil
 }
 
 // Remember stores an experience in the replay buffer
@@ -178,9 +158,8 @@ func (agent *DQNAgent) UpdateEpsilon() {
 	agent.mu.Lock()
 	defer agent.mu.Unlock()
 
-	if agent.epsilon > agent.epsilonMin {
-		agent.epsilon *= agent.epsilonDecay
-	}
+	// Decay toward the floor without overshooting it.
+	agent.epsilon = max(agent.epsilonMin, agent.epsilon*agent.epsilonDecay)
 }
 
 // decodeAction converts an action to a partition decision
@@ -279,7 +258,7 @@ func (agent *DQNAgent) estimateTime(taskSize int, streams []int, state *Environm
 
 // randomAction returns a random action for exploration
 func (agent *DQNAgent) randomAction() Action {
-	return Action(rand.Intn(NumActions))
+	return Action(rand.IntN(NumActions))
 }
 
 // heuristicAction uses a simple heuristic when no model is available
@@ -371,40 +350,41 @@ func (agent *DQNAgent) SaveModel(path string) error {
 		return err
 	}
 
-	return ioutil.WriteFile(path+".metrics.json", data, 0644)
+	return os.WriteFile(path+".metrics.json", data, 0644)
 }
 
-// LoadModel loads a pre-trained model
+// LoadModel swaps in the Q-network at path. The current model stays in use
+// when the new one cannot be loaded.
 func (agent *DQNAgent) LoadModel(path string) error {
-	// Destroy old session if exists
-	if agent.session != nil {
-		agent.session.Destroy()
-	}
-
-	// Load new model
-	options, err := ort.NewSessionOptions()
-	if err != nil {
-		return fmt.Errorf("failed to create session options: %w", err)
-	}
-	defer options.Destroy()
-
-	session, err := ort.NewDynamicAdvancedSession(path, []string{"input"}, []string{"output"}, options)
+	model, err := onnxinfer.Load(path)
 	if err != nil {
 		return fmt.Errorf("failed to load model: %w", err)
 	}
 
-	agent.session = session
+	agent.mu.Lock()
+	old := agent.model
+	agent.model = model
+	agent.mu.Unlock()
+
+	if old != nil {
+		_ = old.Close() // waits for in-flight runs
+	}
 	return nil
 }
 
-// Destroy cleans up resources
+// Destroy releases the Q-network. The process-wide ONNX Runtime environment
+// stays up because other models share it.
 func (agent *DQNAgent) Destroy() {
-	if agent != nil && agent.session != nil {
-		agent.session.Destroy()
+	if agent == nil {
+		return
 	}
-	// Note: DestroyEnvironment() should only be called once per process
-	// Commenting out to avoid issues in tests
-	// ort.DestroyEnvironment()
+	agent.mu.Lock()
+	model := agent.model
+	agent.model = nil
+	agent.mu.Unlock()
+	if model != nil {
+		_ = model.Close()
+	}
 }
 
 // GetReplayBuffer returns the agent's replay buffer (getter for unexported field)

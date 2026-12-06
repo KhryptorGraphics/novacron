@@ -33,6 +33,9 @@ type PBAv3 struct {
 	// Historical data management
 	datacenterHistory *BandwidthHistory
 	internetHistory   *BandwidthHistory
+
+	// stopDetection ends the mode-detection loop started by NewPBAv3.
+	stopDetection context.CancelFunc
 }
 
 // PBAv3Config configuration for PBA v3
@@ -138,9 +141,11 @@ func NewPBAv3(config *PBAv3Config) (*PBAv3, error) {
 		pba.currentMode = config.DefaultMode
 	}
 
-	// Start mode detection if enabled
+	// Start mode detection if enabled; Close stops it.
 	if config.EnableModeDetection {
-		go pba.autoModeDetection(context.Background())
+		ctx, cancel := context.WithCancel(context.Background())
+		pba.stopDetection = cancel
+		go pba.autoModeDetection(ctx)
 	}
 
 	return pba, nil
@@ -498,8 +503,11 @@ func (p *PBAv3) GetMetrics() *PBAv3Metrics {
 	}
 }
 
-// Close cleans up resources
+// Close stops mode detection and releases the models.
 func (p *PBAv3) Close() {
+	if p.stopDetection != nil {
+		p.stopDetection()
+	}
 	if p.datacenterPredictor != nil {
 		p.datacenterPredictor.Close()
 	}

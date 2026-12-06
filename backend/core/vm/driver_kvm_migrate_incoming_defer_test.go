@@ -54,7 +54,7 @@ func TestHGCIncomingNeverAutoAccepts(t *testing.T) {
 	t.Run("block", func(t *testing.T) {
 		base := t.TempDir()
 		vmBase := filepath.Join(base, "vms")
-		drv, err := newKVMDriverEnhanced(qemuBin, vmBase, 3*time.Second)
+		drv, err := newKVMDriverEnhanced(qemuBin, vmBase, realQEMUStartupTimeout)
 		if err != nil {
 			t.Skipf("skip: KVM driver init failed: %v", err)
 		}
@@ -102,7 +102,7 @@ func TestHGCIncomingNeverAutoAccepts(t *testing.T) {
 	t.Run("shared", func(t *testing.T) {
 		base := t.TempDir()
 		vmBase := filepath.Join(base, "vms")
-		drv, err := newKVMDriverEnhanced(qemuBin, vmBase, 3*time.Second)
+		drv, err := newKVMDriverEnhanced(qemuBin, vmBase, realQEMUStartupTimeout)
 		if err != nil {
 			t.Skipf("skip: KVM driver init failed: %v", err)
 		}

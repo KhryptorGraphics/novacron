@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -49,7 +48,7 @@ func TestBlockMigrationLocalhostCutover(t *testing.T) {
 
 	base := t.TempDir()
 	vmBase := filepath.Join(base, "vms")
-	drv, err := newKVMDriverEnhanced(qemuBin, vmBase, 3*time.Second)
+	drv, err := newKVMDriverEnhanced(qemuBin, vmBase, realQEMUStartupTimeout)
 	if err != nil {
 		t.Skipf("skip: KVM driver init failed: %v", err)
 	}
@@ -89,12 +88,10 @@ func TestBlockMigrationLocalhostCutover(t *testing.T) {
 	// PID/State writes.
 	defer func() { // belt-and-suspenders: never leak qemu
 		_ = d.Stop(context.Background(), destID)
-		if info, err := d.GetInfo(context.Background(), destID); err == nil && info.PID > 0 {
-			_ = syscall.Kill(info.PID, syscall.SIGKILL)
+		if info, err := d.GetInfo(context.Background(), destID); err == nil {
+			killQEMUAndAwaitMonitor(t, d, destID, info.PID)
 		}
-		if syscall.Kill(srcPID, 0) == nil {
-			_ = syscall.Kill(srcPID, syscall.SIGKILL)
-		}
+		killQEMUAndAwaitMonitor(t, d, srcID, srcPID)
 	}()
 
 	// Boot + counter, then wait for the guest to write & sync its disk sentinel.

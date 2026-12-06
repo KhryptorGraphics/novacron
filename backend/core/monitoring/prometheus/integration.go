@@ -216,7 +216,7 @@ func (p *PrometheusIntegration) Stop() error {
 
 // Query executes a Prometheus query
 func (p *PrometheusIntegration) Query(ctx context.Context, query string, timestamp time.Time) (*QueryResult, error) {
-	result, warnings, err := p.queryAPI.Query(ctx, query, timestamp)
+	result, warnings, _, err := p.queryAPI.Query(ctx, query, timestamp)
 	if err != nil {
 		return &QueryResult{Error: err.Error()}, err
 	}
@@ -239,7 +239,7 @@ func (p *PrometheusIntegration) QueryRange(ctx context.Context, query string, st
 		Step:  step,
 	}
 
-	result, warnings, err := p.queryAPI.QueryRange(ctx, query, queryRange)
+	result, warnings, _, err := p.queryAPI.QueryRange(ctx, query, queryRange)
 	if err != nil {
 		return &QueryResult{Error: err.Error()}, err
 	}
@@ -345,7 +345,7 @@ func (p *PrometheusIntegration) StopHighFrequencyCollection(name string) error {
 
 // GetMetricLabels retrieves the labels for a metric
 func (p *PrometheusIntegration) GetMetricLabels(ctx context.Context, metricName string) ([]string, error) {
-	labelNames, warnings, err := p.queryAPI.LabelNames(ctx, nil, time.Time{}, time.Time{})
+	labelNames, warnings, _, err := p.queryAPI.LabelNames(ctx, nil, time.Time{}, time.Time{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to get label names: %w", err)
 	}
@@ -354,12 +354,16 @@ func (p *PrometheusIntegration) GetMetricLabels(ctx context.Context, metricName 
 		log.Printf("Label names warnings: %v", warnings)
 	}
 
-	return labelNames, nil
+	names := make([]string, len(labelNames))
+	for i, ln := range labelNames {
+		names[i] = string(ln)
+	}
+	return names, nil
 }
 
 // GetLabelValues retrieves the values for a specific label
 func (p *PrometheusIntegration) GetLabelValues(ctx context.Context, labelName string) ([]string, error) {
-	labelValues, warnings, err := p.queryAPI.LabelValues(ctx, labelName, nil, time.Time{}, time.Time{})
+	labelValues, warnings, _, err := p.queryAPI.LabelValues(ctx, labelName, nil, time.Time{}, time.Time{})
 	if err != nil {
 		return nil, fmt.Errorf("failed to get label values: %w", err)
 	}
@@ -583,7 +587,7 @@ func (c *HighFrequencyCollector) run(ctx context.Context) {
 }
 
 func (c *HighFrequencyCollector) collect() {
-	result, _, err := c.api.Query(context.Background(), c.query, time.Now())
+	result, _, _, err := c.api.Query(context.Background(), c.query, time.Now())
 	if err != nil {
 		log.Printf("High-frequency query error: %v", err)
 		return

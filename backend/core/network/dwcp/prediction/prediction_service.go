@@ -80,14 +80,46 @@ type ABTestResults struct {
 	WinningModel      string
 }
 
-// NewPredictionService creates a new prediction service
-func NewPredictionService(modelPath string, updateInterval time.Duration) (*PredictionService, error) {
-	ctx, cancel := context.WithCancel(context.Background())
+// Prediction-service metrics. Registered once at package load on the default
+// registry, like the collector gauges in data_collector.go: per-instance
+// promauto registration panicked on the second NewPredictionService.
+var (
+	pbaPredictionAccuracy = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "dwcp_pba_prediction_accuracy",
+		Help: "Current prediction accuracy (0-1)",
+	})
+	pbaPredictionLatency = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "dwcp_pba_prediction_latency_ms",
+		Help:    "Prediction inference latency in milliseconds",
+		Buckets: []float64{1, 2, 5, 10, 20, 50, 100},
+	})
+	pbaModelVersionGauge = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "dwcp_pba_model_version",
+		Help: "Current model version number",
+	})
+	pbaConfidenceGauge = promauto.NewGauge(prometheus.GaugeOpts{
+		Name: "dwcp_pba_confidence",
+		Help: "Current prediction confidence score",
+	})
+	pbaRetrainCounter = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "dwcp_pba_retrain_total",
+		Help: "Total number of model retraining events",
+	})
+	pbaPredictionCounter = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "dwcp_pba_predictions_total",
+		Help: "Total number of predictions made",
+	})
+)
 
-	// Initialize predictor
+// predictionWarmup is how long Start waits for the collector to gather
+// samples before the prediction loops begin.
+var predictionWarmup = 2 * time.Minute
+
+// NewPredictionService creates a new prediction service. It does not run
+// until Start is called.
+func NewPredictionService(modelPath string, updateInterval time.Duration) (*PredictionService, error) {
 	predictor, err := NewLSTMPredictor(modelPath)
 	if err != nil {
-		cancel()
 		return nil, fmt.Errorf("failed to create predictor: %w", err)
 	}
 
@@ -98,8 +130,6 @@ func NewPredictionService(modelPath string, updateInterval time.Duration) (*Pred
 		predictor:         predictor,
 		collector:         collector,
 		updateInterval:    updateInterval,
-		ctx:               ctx,
-		cancel:            cancel,
 		modelPath:         modelPath,
 		retrainInterval:   24 * time.Hour, // Daily retraining
 		predictionHistory: make([]PredictionHistoryEntry, 0, 1000),
@@ -107,44 +137,19 @@ func NewPredictionService(modelPath string, updateInterval time.Duration) (*Pred
 		modelVersion:      1,
 	}
 
-	// Initialize Prometheus metrics
 	service.initMetrics()
 
 	return service, nil
 }
 
-// initMetrics initializes Prometheus metrics
+// initMetrics binds the service to the package-level Prometheus metrics.
 func (s *PredictionService) initMetrics() {
-	s.predictionAccuracy = promauto.NewGauge(prometheus.GaugeOpts{
-		Name: "dwcp_pba_prediction_accuracy",
-		Help: "Current prediction accuracy (0-1)",
-	})
-
-	s.predictionLatency = promauto.NewHistogram(prometheus.HistogramOpts{
-		Name:    "dwcp_pba_prediction_latency_ms",
-		Help:    "Prediction inference latency in milliseconds",
-		Buckets: []float64{1, 2, 5, 10, 20, 50, 100},
-	})
-
-	s.modelVersionGauge = promauto.NewGauge(prometheus.GaugeOpts{
-		Name: "dwcp_pba_model_version",
-		Help: "Current model version number",
-	})
-
-	s.confidenceGauge = promauto.NewGauge(prometheus.GaugeOpts{
-		Name: "dwcp_pba_confidence",
-		Help: "Current prediction confidence score",
-	})
-
-	s.retrainCounter = promauto.NewCounter(prometheus.CounterOpts{
-		Name: "dwcp_pba_retrain_total",
-		Help: "Total number of model retraining events",
-	})
-
-	s.predictionCounter = promauto.NewCounter(prometheus.CounterOpts{
-		Name: "dwcp_pba_predictions_total",
-		Help: "Total number of predictions made",
-	})
+	s.predictionAccuracy = pbaPredictionAccuracy
+	s.predictionLatency = pbaPredictionLatency
+	s.modelVersionGauge = pbaModelVersionGauge
+	s.confidenceGauge = pbaConfidenceGauge
+	s.retrainCounter = pbaRetrainCounter
+	s.predictionCounter = pbaPredictionCounter
 }
 
 // Start begins the prediction service
@@ -158,38 +163,38 @@ func (s *PredictionService) Start(ctx context.Context) error {
 	}
 
 	// Create context for lifecycle management
-	s.ctx, s.cancel = context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
+	s.ctx, s.cancel = runCtx, cancel
 
 	// Start data collection
 	if s.collector != nil {
 		s.collector.Start()
 	}
 
-	// Wait for initial samples (non-blocking)
+	// Let the collector gather initial samples, then start the loops. Stop
+	// during the warm-up ends this goroutine without starting them.
 	go func() {
-		time.Sleep(2 * time.Minute)
-
-		// Start prediction update loop
-		go s.predictionLoop()
-
-		// Start model retraining loop
-		go s.retrainLoop()
-
-		// Start accuracy tracking loop
-		go s.accuracyTrackingLoop()
+		select {
+		case <-runCtx.Done():
+			return
+		case <-time.After(predictionWarmup):
+		}
+		go s.predictionLoop(runCtx)
+		go s.retrainLoop(runCtx)
+		go s.accuracyTrackingLoop(runCtx)
 	}()
 
 	return nil
 }
 
 // predictionLoop continuously updates predictions
-func (s *PredictionService) predictionLoop() {
+func (s *PredictionService) predictionLoop(ctx context.Context) {
 	ticker := time.NewTicker(s.updateInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			s.updatePrediction()
@@ -220,7 +225,9 @@ func (s *PredictionService) updatePrediction() {
 	s.confidenceGauge.Set(prediction.Confidence)
 
 	// Set additional metadata
+	s.mu.RLock()
 	prediction.ModelVersion = fmt.Sprintf("v%d", s.modelVersion)
+	s.mu.RUnlock()
 	prediction.PredictionTime = time.Now()
 
 	// Store prediction
@@ -318,13 +325,13 @@ func (s *PredictionService) GetOptimalBufferSize() int {
 }
 
 // accuracyTrackingLoop tracks prediction accuracy
-func (s *PredictionService) accuracyTrackingLoop() {
+func (s *PredictionService) accuracyTrackingLoop(ctx context.Context) {
 	ticker := time.NewTicker(1 * time.Minute)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			s.updateAccuracy()
@@ -350,11 +357,12 @@ func (s *PredictionService) updateAccuracy() {
 			if actual.Timestamp.Sub(entry.Timestamp) > 0 &&
 				actual.Timestamp.Sub(entry.Timestamp) < 1*time.Minute {
 
-				// Calculate error
+				// Calculate error; the floor of 1 keeps an idle link (0 Mbps /
+				// 0 ms) from producing an infinite error.
 				bandwidthError := abs(entry.Prediction.PredictedBandwidthMbps-actual.BandwidthMbps) /
-					actual.BandwidthMbps
+					max(actual.BandwidthMbps, 1.0)
 				latencyError := abs(entry.Prediction.PredictedLatencyMs-actual.LatencyMs) /
-					actual.LatencyMs
+					max(actual.LatencyMs, 1.0)
 
 				error := (bandwidthError + latencyError) / 2.0
 				s.predictionHistory[i].Actual = &actual
@@ -382,13 +390,13 @@ func (s *PredictionService) updateAccuracy() {
 }
 
 // retrainLoop manages model retraining
-func (s *PredictionService) retrainLoop() {
+func (s *PredictionService) retrainLoop(ctx context.Context) {
 	ticker := time.NewTicker(s.retrainInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-s.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			s.retrainModel()
@@ -410,13 +418,14 @@ func (s *PredictionService) retrainModel() {
 	// For now, just increment version
 	s.mu.Lock()
 	s.modelVersion++
+	version := s.modelVersion
 	s.lastRetrain = time.Now()
 	s.mu.Unlock()
 
-	s.modelVersionGauge.Set(float64(s.modelVersion))
+	s.modelVersionGauge.Set(float64(version))
 	s.retrainCounter.Inc()
 
-	fmt.Printf("Model retrained: version %d\n", s.modelVersion)
+	fmt.Printf("Model retrained: version %d\n", version)
 }
 
 // EnableABTesting enables A/B testing with an alternate model
@@ -528,8 +537,11 @@ func (s *PredictionService) ExportMetrics(outputPath string) error {
 // Stop stops the prediction service
 // Implements the Lifecycle interface
 func (s *PredictionService) Stop() error {
-	if s.cancel != nil {
-		s.cancel()
+	s.mu.Lock()
+	cancel := s.cancel
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 	if s.collector != nil {
 		s.collector.Stop()

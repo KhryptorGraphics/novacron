@@ -48,7 +48,7 @@ func TestManagerRestartReadoptsRunningVM(t *testing.T) {
 	const vmID = "restart-survivor"
 
 	// --- "Node 1": create + start a real VM, then vanish mid-boot. ---
-	drv1, err := newKVMDriverEnhanced(qemuBin, vmBase, 3*time.Second)
+	drv1, err := newKVMDriverEnhanced(qemuBin, vmBase, realQEMUStartupTimeout)
 	if err != nil {
 		t.Skipf("skip: KVM driver init failed: %v", err)
 	}
@@ -72,15 +72,15 @@ func TestManagerRestartReadoptsRunningVM(t *testing.T) {
 	if originalPID <= 0 {
 		t.Fatalf("started VM has no PID: %+v", info1)
 	}
-	defer func() {
-		if syscall.Kill(originalPID, 0) == nil {
-			_ = syscall.Kill(originalPID, syscall.SIGKILL)
-		}
-	}()
+	// d1 launched qemu, so d1's monitorVM reaps it and then writes the PCI
+	// ledger lock next to vmBase; wait for both before t.TempDir is removed.
+	abandoned := d1
+	defer killQEMUAndAwaitMonitor(t, abandoned, vmID, originalPID)
 
 	// Chaos: the manager disappears here -- mid-boot, no graceful Stop, no
-	// cleanup. drv1/d1 is simply dropped; the qemu child process (already
-	// forked, has its own -pidfile) keeps running on its own, unsupervised.
+	// cleanup. The test drops every use of drv1/d1 (abandoned exists only for
+	// the deferred cleanup); the qemu child process (already forked, has its
+	// own -pidfile) keeps running on its own, unsupervised.
 	drv1 = nil
 	d1 = nil
 	_ = drv1
@@ -91,7 +91,7 @@ func TestManagerRestartReadoptsRunningVM(t *testing.T) {
 	time.Sleep(1 * time.Second)
 
 	// --- "Node 1" restarts: a fresh driver instance re-adopts on construction. ---
-	drv2, err := newKVMDriverEnhanced(qemuBin, vmBase, 3*time.Second)
+	drv2, err := newKVMDriverEnhanced(qemuBin, vmBase, realQEMUStartupTimeout)
 	if err != nil {
 		t.Fatalf("restarted driver init failed: %v", err)
 	}

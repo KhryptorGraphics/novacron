@@ -1047,7 +1047,6 @@ func (m *DeltaSyncManager) EnableEBPFFiltering(pid uint32) error {
 // When namespacePath is provided and accessible:
 // - Switches to guest namespace before loading eBPF
 // - Tracks pages from guest's perspective (PID 1 = guest init)
-// - Provides 20-30% improvement in unused page detection
 //
 // When namespacePath is empty or inaccessible:
 // - Falls back to host namespace tracking

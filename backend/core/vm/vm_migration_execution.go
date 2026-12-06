@@ -432,7 +432,7 @@ func (e *MigrationExecutorImpl) transferVMData(migrationID string, vm *VM, targe
 			namespacePath = fmt.Sprintf("/proc/%d/ns/pid", vmPID)
 		}
 
-		// Enable eBPF with guest namespace injection (provides 20-30% improvement)
+		// Enable eBPF with guest namespace injection
 		if err := e.deltaSyncManager.EnableEBPFFilteringWithNamespace(vmPID, namespacePath); err != nil {
 			logger.WithError(err).Warn("Failed to enable eBPF filtering, using standard delta sync")
 		} else {

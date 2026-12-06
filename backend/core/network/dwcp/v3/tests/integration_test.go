@@ -15,7 +15,8 @@ import (
 
 // TestV3WithMigration tests v3 integration with existing VM migration
 func TestV3WithMigration(t *testing.T) {
-	t.Skip("pre-existing failure, see novacron-v4y")
+	// The compression subtest needs memory-like data: random bytes never
+	// compress (see vmMemoryImage).
 	upgrade.EnableAll(100)
 	defer upgrade.DisableAll()
 
@@ -60,14 +61,17 @@ func TestV3WithMigration(t *testing.T) {
 		defer hde.Close()
 
 		// Compress VM memory for migration
-		vmMemory := make([]byte, 1024*1024) // 1MB
-		rand.Read(vmMemory)
+		vmMemory := vmMemoryImage(1024*1024, 1) // 1MB of guest-like pages
 
 		compressed, err := hde.CompressMemory("migration-vm", vmMemory, dwcp.CompressionGlobal)
 		require.NoError(t, err)
 
 		compressionRatio := float64(len(vmMemory)) / float64(len(compressed))
-		assert.Greater(t, compressionRatio, 1.0, "Should achieve compression for migration")
+		assert.Greater(t, compressionRatio, 2.0, "three in four pages are zero; expect well over 2x")
+
+		restored, err := hde.Decompress(compressed)
+		require.NoError(t, err)
+		assert.Equal(t, vmMemory, restored, "migration payload must round-trip")
 
 		t.Logf("✅ Migration compression: %.2fx ratio", compressionRatio)
 	})
@@ -108,7 +112,7 @@ func TestV3WithMigration(t *testing.T) {
 
 // TestV3WithFederation tests v3 integration with federation
 func TestV3WithFederation(t *testing.T) {
-	t.Skip("pre-existing failure, see novacron-v4y")
+	// Cross-region sync compresses memory-like data (see vmMemoryImage).
 	upgrade.EnableAll(100)
 	defer upgrade.DisableAll()
 
@@ -158,9 +162,8 @@ func TestV3WithFederation(t *testing.T) {
 		// Simulate region-to-region sync
 		regions := []string{"us-east", "eu-west", "ap-south"}
 
-		for _, region := range regions {
-			data := make([]byte, 100*1024)
-			rand.Read(data)
+		for i, region := range regions {
+			data := vmMemoryImage(100*1024, uint64(i+10))
 
 			compressed, err := hde.CompressMemory(fmt.Sprintf("region-%s", region), data, dwcp.CompressionGlobal)
 			require.NoError(t, err)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -30,21 +31,47 @@ func (m *SimpleAuthManager) GetJWTSecret() string {
 	return m.jwtSecret
 }
 
+// ErrAuthUnavailable means the credentials could not be checked (the user
+// lookup failed for a reason other than "no such user"); the login handler
+// answers 503 rather than reporting bad credentials.
+var ErrAuthUnavailable = errors.New("authentication temporarily unavailable")
+
+// errUserNotFound is scanUser's answer for a missing user row.
+var errUserNotFound = errors.New("user not found")
+
+// compareHashAndPassword is bcrypt's comparison; a variable so tests can
+// observe that every login attempt pays for exactly one comparison.
+var compareHashAndPassword = bcrypt.CompareHashAndPassword
+
+// dummyPasswordHash is compared against when the username is unknown, so an
+// unknown username costs the same bcrypt work as a known one and login time
+// does not reveal which usernames exist.
+var dummyPasswordHash = sync.OnceValue(func() []byte {
+	hash, err := bcrypt.GenerateFromPassword([]byte("novacron-timing-equalizer"), bcrypt.DefaultCost)
+	if err != nil {
+		panic(fmt.Sprintf("generate dummy bcrypt hash: %v", err))
+	}
+	return hash
+})
+
 // Authenticate validates username/password and returns user and JWT token
 func (m *SimpleAuthManager) Authenticate(username, password string) (*User, string, error) {
 	// Get user from database
 	user, err := m.getUserByUsername(username)
 	if err != nil {
+		if !errors.Is(err, errUserNotFound) {
+			return nil, "", fmt.Errorf("%w: %v", ErrAuthUnavailable, err)
+		}
+		_ = compareHashAndPassword(dummyPasswordHash(), []byte(password))
 		return nil, "", errors.New("invalid credentials")
 	}
+
+	// Verify the password before looking at the status, so an inactive
+	// account takes as long as any other.
+	passwordErr := compareHashAndPassword([]byte(user.PasswordHash), []byte(password))
 
 	// Only active users may authenticate; all other schema statuses are non-login states.
-	if user.Status != UserStatusActive {
-		return nil, "", errors.New("invalid credentials")
-	}
-
-	// Verify password
-	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(password)); err != nil {
+	if user.Status != UserStatusActive || passwordErr != nil {
 		return nil, "", errors.New("invalid credentials")
 	}
 	// Generate JWT token
@@ -160,7 +187,7 @@ func (m *SimpleAuthManager) scanUser(row *sql.Row) (*User, error) {
 
 	if err != nil {
 		if err == sql.ErrNoRows {
-			return nil, errors.New("user not found")
+			return nil, errUserNotFound
 		}
 		return nil, fmt.Errorf("failed to get user: %w", err)
 	}
