@@ -64,7 +64,7 @@
     "@typescript-eslint/eslint-plugin": "^5.62.0",
     "autoprefixer": "^10.4.14",
     "axe-core": "^4.10.3",
-    "cssnano": "^6.0.5",
+    "cssnano": "^10.0.0",
     "eslint": "^8.57.1",
     "eslint-config-next": "^15.5.29",
     "eslint-plugin-cypress": "^3.5.0",
