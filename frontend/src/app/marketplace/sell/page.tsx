@@ -47,7 +47,7 @@ import {
   type OfferStatus,
   type OperatorInput,
 } from '@/lib/api/marketplace';
-import { isOperatorRole } from '@/lib/roles';
+import { isOperatorRole, useRole } from '@/lib/roles';
 
 const MINE = { mine: true } as const;
 
@@ -490,7 +490,17 @@ function SellNeedsOperatorRole() {
 }
 
 function SellBody() {
-  const [canSell] = useState(isOperatorRole);
+  // The role is read after mount (the server render cannot see it); until then
+  // show a neutral loading line and ask the server nothing.
+  const canSell = useRole(isOperatorRole);
+  if (canSell === undefined) {
+    return (
+      <div className="flex items-center p-4 text-sm text-muted-foreground sm:p-6" role="status">
+        <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
+        Loading…
+      </div>
+    );
+  }
   return canSell ? <OperatorSellBody /> : <SellNeedsOperatorRole />;
 }
 

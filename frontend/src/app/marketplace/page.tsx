@@ -21,7 +21,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { useOffers } from '@/lib/api/hooks/useMarketplace';
 import { LoadMoreButton } from '@/components/marketplace/LoadMoreButton';
 import { type Offer, type OfferFilter, type OfferSort } from '@/lib/api/marketplace';
-import { isOperatorRole } from '@/lib/roles';
+import { isOperatorRole, useRole } from '@/lib/roles';
 
 const ANY_ARCH = 'any';
 const MAX_VCPU_FILTER = 64;
@@ -117,7 +117,8 @@ function MarketplaceBrowser() {
   const searchParams = useSearchParams();
   const [filters, setFilters] = useState<Filters>(() => filtersFromParams(searchParams));
   const [deployOffer, setDeployOffer] = useState<Offer | null>(null);
-  const [canDeploy] = useState(isOperatorRole);
+  // Deploy stays hidden until the role is read after mount.
+  const canDeploy = useRole(isOperatorRole) === true;
 
   const debounced = useDebounced(filters, 300);
   const offerFilter = useMemo(() => toOfferFilter(debounced), [debounced]);

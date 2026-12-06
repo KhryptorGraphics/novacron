@@ -10,10 +10,11 @@ import {
   type VolumeRecord,
   type VolumeTier,
 } from '@/lib/graphql/volumes';
-import { isAdminRole } from '@/lib/roles';
+import { isAdminRole, useRole } from '@/lib/roles';
 
 // The server limits the GraphQL volume API to admin/super-admin (403 for
-// everyone else); other roles skip the request and get this explanation.
+// everyone else); other roles skip the request and get this explanation. The
+// role is known only after mount, so nothing is requested before then.
 export const VOLUMES_ADMIN_ONLY = 'The volume API is limited to administrators.';
 
 export function useVolumes() {
@@ -23,9 +24,13 @@ export function useVolumes() {
   const [creating, setCreating] = useState(false);
   const [changingTier, setChangingTier] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [restricted] = useState(() => !isAdminRole());
+  const isAdmin = useRole(isAdminRole);
+  const restricted = isAdmin === false;
 
   const refresh = useCallback(async () => {
+    if (isAdmin === undefined) {
+      return;
+    }
     if (restricted) {
       setVolumes([]);
       setError(VOLUMES_ADMIN_ONLY);
@@ -46,7 +51,7 @@ export function useVolumes() {
     } finally {
       setLoading(false);
     }
-  }, [restricted]);
+  }, [isAdmin, restricted]);
 
   useEffect(() => {
     void refresh();

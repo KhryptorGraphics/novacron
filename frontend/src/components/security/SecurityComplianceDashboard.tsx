@@ -21,7 +21,7 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { useToast } from '@/components/ui/use-toast';
 import { PieChart, Pie, Cell, BarChart, Bar, RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, Area, AreaChart } from 'recharts';
 import { useSecurityEvents, useCompliance, useVulnerabilityScans, useSecurityMetrics } from '@/hooks/useSecurity';
-import { isAdminRole } from '@/lib/roles';
+import { isAdminRole, useRole } from '@/lib/roles';
 
 // Import types from the API service
 import { SECURITY_ADMIN_ONLY, securityAPI, securityCapabilities, type VulnerabilityFinding } from '@/lib/api/security';
@@ -783,8 +783,18 @@ const SecurityComplianceContent: React.FC = () => {
 
 // Every /api/security/* route is admin-only on the server. Other roles see an
 // explanation and the data hooks are never mounted, so nothing is requested.
+// The role is read after mount (the server render cannot see it), so both
+// renders start from the same loading state.
 const SecurityComplianceDashboard: React.FC = () => {
-  const [isAdmin] = useState(isAdminRole);
+  const isAdmin = useRole(isAdminRole);
+
+  if (isAdmin === undefined) {
+    return (
+      <div className="flex items-center justify-center h-96" role="status">
+        <p className="text-muted-foreground">Loading security dashboard...</p>
+      </div>
+    );
+  }
 
   if (!isAdmin) {
     return (

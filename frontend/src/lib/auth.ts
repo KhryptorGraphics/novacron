@@ -148,7 +148,7 @@ export function safeRedirectPath(path: string | null | undefined): string | null
   if (/[\\\u0000-\u001f\u007f]/.test(path)) {
     return null;
   }
-  const base = 'http://novacron.invalid';
+  const base = 'https://novacron.invalid';
   try {
     return new URL(path, base).origin === base ? path : null;
   } catch {

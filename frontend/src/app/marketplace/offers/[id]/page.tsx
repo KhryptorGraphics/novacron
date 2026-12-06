@@ -26,7 +26,7 @@ import {
   formatThroughput,
   type Offer,
 } from '@/lib/api/marketplace';
-import { isOperatorRole } from '@/lib/roles';
+import { isOperatorRole, useRole } from '@/lib/roles';
 
 function Figure({ label, value }: { label: string; value: string }) {
   return (
@@ -39,7 +39,9 @@ function Figure({ label, value }: { label: string; value: string }) {
 
 function OfferDetail({ offer }: { offer: Offer }) {
   const [deployOpen, setDeployOpen] = useState(false);
-  const [canDeploy] = useState(isOperatorRole);
+  // undefined until mounted: Deploy stays disabled, and the role hint waits.
+  const deployRole = useRole(isOperatorRole);
+  const canDeploy = deployRole === true;
   const node = offer.node;
   const used = memoryUse(node);
   const reviews = offer.reviews ?? [];
@@ -179,7 +181,7 @@ function OfferDetail({ offer }: { offer: Offer }) {
                 <Rocket className="mr-2 h-4 w-4" aria-hidden="true" />
                 Deploy
               </Button>
-              {!canDeploy ? (
+              {deployRole === false ? (
                 <p className="text-xs text-muted-foreground">Placing orders needs the operator role.</p>
               ) : null}
             </CardContent>

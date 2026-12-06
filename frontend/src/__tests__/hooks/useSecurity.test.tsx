@@ -14,6 +14,7 @@ jest.mock('../../lib/api/security', () => ({
 
 let mockIsAdmin = true;
 jest.mock('@/lib/roles', () => ({
+  ...jest.requireActual('@/lib/roles'),
   isAdminRole: () => mockIsAdmin,
 }));
 

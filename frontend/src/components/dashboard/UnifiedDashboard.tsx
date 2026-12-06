@@ -31,7 +31,7 @@ import { useSecurityMetrics } from '@/hooks/useSecurity';
 import { VOLUMES_ADMIN_ONLY, useVolumes } from '@/hooks/useVolumes';
 import { useVMs } from '@/lib/api/hooks/useVMs';
 import { authService } from '@/lib/auth';
-import { isAdminRole } from '@/lib/roles';
+import { isAdminRole, useRole } from '@/lib/roles';
 
 // Shown on tiles whose API only admins may read (the server answers 403 to
 // everyone else, so the dashboard does not ask).
@@ -81,7 +81,8 @@ function OverviewCard({
 export default function UnifiedDashboard() {
   const { logout } = useAuth();
   const { items: vms, isLoading: vmsLoading, error: vmsError } = useVMs({ limit: 100 });
-  const [isAdmin] = useState(isAdminRole);
+  // undefined until mounted: the signed-in user is not visible to the server render.
+  const isAdmin = useRole(isAdminRole);
   const { volumes, restricted: volumesRestricted, loading: volumesLoading, error: volumesError } = useVolumes();
   const {
     metrics: securityMetrics,
@@ -93,7 +94,8 @@ export default function UnifiedDashboard() {
   const [monitoringError, setMonitoringError] = useState<string | null>(null);
   const [networkCount, setNetworkCount] = useState<number | null>(null);
   const [userCount, setUserCount] = useState<number | null>(null);
-  const [countsLoaded, setCountsLoaded] = useState(false);
+  const [networksLoaded, setNetworksLoaded] = useState(false);
+  const [usersLoaded, setUsersLoaded] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -125,20 +127,36 @@ export default function UnifiedDashboard() {
 
     // Each tile loads on its own so one failing API does not leave the others
     // waiting; a failed count shows "N/A" rather than a spinner.
-    async function loadCounts() {
-      const [networks, users] = await Promise.all([
-        networkApi.listNetworks().catch(() => null),
-        isAdmin ? adminApi.users.list({ page: 1, page_size: 1 }).catch(() => null) : Promise.resolve(null),
-      ]);
+    async function loadNetworks() {
+      const networks = await networkApi.listNetworks().catch(() => null);
       if (!cancelled) {
         setNetworkCount(Array.isArray(networks) ? networks.length : null);
-        setUserCount(typeof users?.total === 'number' ? users.total : null);
-        setCountsLoaded(true);
+        setNetworksLoaded(true);
       }
     }
 
     void loadMonitoring();
-    void loadCounts();
+    void loadNetworks();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // /api/admin/users is admin-only: ask only once the role is known to allow it.
+  useEffect(() => {
+    if (isAdmin !== true) {
+      return undefined;
+    }
+    let cancelled = false;
+    void adminApi.users
+      .list({ page: 1, page_size: 1 })
+      .catch(() => null)
+      .then((users) => {
+        if (!cancelled) {
+          setUserCount(typeof users?.total === 'number' ? users.total : null);
+          setUsersLoaded(true);
+        }
+      });
     return () => {
       cancelled = true;
     };
@@ -280,12 +298,12 @@ export default function UnifiedDashboard() {
             <div className="grid gap-3 md:grid-cols-2">
               <div className="rounded-lg border p-4">
                 <div className="text-sm font-medium text-muted-foreground">Networks</div>
-                <div className="mt-2 text-2xl font-semibold">{networkCount ?? (countsLoaded ? 'N/A' : '…')}</div>
+                <div className="mt-2 text-2xl font-semibold">{networkCount ?? (networksLoaded ? 'N/A' : '…')}</div>
               </div>
               <div className="rounded-lg border p-4">
                 <div className="text-sm font-medium text-muted-foreground">Users</div>
-                {isAdmin ? (
-                  <div className="mt-2 text-2xl font-semibold">{userCount ?? (countsLoaded ? 'N/A' : '…')}</div>
+                {isAdmin !== false ? (
+                  <div className="mt-2 text-2xl font-semibold">{userCount ?? (usersLoaded ? 'N/A' : '…')}</div>
                 ) : (
                   <>
                     <div className="mt-2 text-2xl font-semibold">{ADMINS_ONLY}</div>

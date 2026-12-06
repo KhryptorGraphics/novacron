@@ -58,7 +58,7 @@ import {
 
 import { buildApiV1Url, buildWebSocketUrls } from '@/lib/api/origin';
 import { authService } from '@/lib/auth';
-import { isOperatorRole } from '@/lib/roles';
+import { isOperatorRole, useRole } from '@/lib/roles';
 
 // Register Chart.js components
 ChartJS.register(
@@ -409,7 +409,7 @@ const VMMetricsTable: React.FC<{ vms: VMMetrics[] }> = ({ vms }) => {
 const MonitoringDashboard: React.FC = () => {
   const { toast } = useToast();
   // Acknowledging needs the operator role; the button is hidden for others.
-  const [canAcknowledge] = useState(isOperatorRole);
+  const canAcknowledge = useRole(isOperatorRole) === true;
   const [timeRange, setTimeRange] = useState<string>(TIME_RANGES[1].value);
   const [activeTab, setActiveTab] = useState<string>('overview');
   

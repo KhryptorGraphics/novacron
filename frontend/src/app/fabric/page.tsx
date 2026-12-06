@@ -6,7 +6,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Loader2, Play, RefreshCw, Server, XCircle } from 'lucide-react';
 
 import AuthGuard from '@/components/auth/AuthGuard';
-import { isAdminRole, isOperatorRole } from '@/lib/roles';
+import { isAdminRole, isOperatorRole, useRole } from '@/lib/roles';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -220,8 +220,9 @@ function buildJobRequest(form: JobFormState): BuildJobRequestResult {
 
 export default function FabricPage() {
   // Cosmetic gates; the server enforces both (admin for submit, operator+ to cancel).
-  const [canSubmitJobs] = useState(isAdminRole);
-  const [canCancelJobs] = useState(isOperatorRole);
+  // Role-gated controls stay hidden until the role is read after mount.
+  const canSubmitJobs = useRole(isAdminRole) === true;
+  const canCancelJobs = useRole(isOperatorRole) === true;
   const { toast } = useToast();
   const [nodes, setNodes] = useState<FabricNode[]>([]);
   const [jobs, setJobs] = useState<FabricJob[]>([]);

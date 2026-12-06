@@ -34,7 +34,7 @@ import {
   type OrderAction,
 } from '@/lib/api/hooks/useMarketplace';
 import { formatDate, formatMemory, type Order, type OrderRole, type OrderStatus } from '@/lib/api/marketplace';
-import { isOperatorRole } from '@/lib/roles';
+import { isOperatorRole, useRole } from '@/lib/roles';
 
 const MAX_COMMENT = 2000;
 
@@ -187,7 +187,8 @@ function OrdersBody() {
   const { toast } = useToast();
   // Only the operator role can hold an operator profile (the server answers 403
   // to others), so buyers without it never ask for one.
-  const [canSell] = useState(isOperatorRole);
+  // The role is read after mount; until then no profile request is made.
+  const canSell = useRole(isOperatorRole) === true;
   const profile = useOperatorProfile(canSell);
   const action = useOrderAction();
   const review = useReviewOrder();

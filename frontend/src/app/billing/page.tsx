@@ -17,7 +17,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { buildApiUrl } from '@/lib/api/origin';
 import { authService } from '@/lib/auth';
 import { billingApi, type Invoice, type InvoiceLine } from '@/lib/api/billing';
-import { isAdminRole } from '@/lib/roles';
+import { isAdminRole, useRole } from '@/lib/roles';
 
 const USAGE_SUMMARY_PATH = '/api/billing/usage/summary';
 
@@ -199,7 +199,8 @@ export default function BillingPage() {
   const [refreshing, setRefreshing] = useState(false);
 
   const searchParams = useSearchParams();
-  const isAdmin = isAdminRole();
+  // Hidden until mounted: the role is read after the server render.
+  const isAdmin = useRole(isAdminRole) === true;
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [invoicesLoading, setInvoicesLoading] = useState(true);
   const [invoicesError, setInvoicesError] = useState<string | null>(null);
