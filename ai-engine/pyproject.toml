@@ -9,13 +9,12 @@ description = "AI-powered operations engine for NovaCron VM management"
 authors = [
     {name = "NovaCron Team", email = "team@novacron.dev"},
 ]
-license = {file = "LICENSE"}
+license = "MIT"
 readme = "README.md"
 requires-python = ">=3.12,<4.0"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: System Administrators",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.12",
@@ -25,6 +24,9 @@ classifiers = [
 Homepage = "https://github.com/khryptorgraphics/novacron"
 Repository = "https://github.com/khryptorgraphics/novacron"
 Issues = "https://github.com/khryptorgraphics/novacron/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["ai_engine"]
 
 [tool.black]
 line-length = 100
@@ -84,8 +86,9 @@ module = [
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
-minversion = "7.0"
-addopts = "-ra -q --cov=ai_engine --cov-report=term-missing --cov-report=xml --cov-report=html"
+minversion = "9.0"
+# Coverage is printed only; pass --cov-report=xml/html to write files.
+addopts = "-ra --cov=ai_engine --cov-report=term-missing"
 testpaths = [
     "tests",
 ]
@@ -93,6 +96,7 @@ python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.coverage.run]
 source = ["ai_engine"]

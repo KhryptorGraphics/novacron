@@ -5,14 +5,16 @@ Provides REST API endpoints for all AI services including failure prediction,
 workload optimization, anomaly detection, and resource optimization.
 """
 
+import hmac
+import ipaddress
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import asyncio
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks, status
+from fastapi import FastAPI, HTTPException, Depends, BackgroundTasks, Query, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse, Response
@@ -117,7 +119,45 @@ if settings.security.enable_cors:
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 
-# Dependency to get services
+def _is_loopback(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host == "localhost"
+
+
+@app.middleware("http")
+async def require_api_access(request: Request, call_next):
+    """Gate every /api/* route.
+
+    With SECURITY_API_KEY set, the request must carry it in the
+    SECURITY_API_KEY_HEADER header (default X-API-Key). Without a key, only
+    loopback clients are served, so a container bound to 0.0.0.0 is not open
+    to its network by default. /, /health, /ready, /metrics and the OpenAPI
+    docs stay open: they expose no model input and change nothing. CORS
+    preflights pass through to the CORS middleware.
+    """
+    if request.url.path.startswith("/api/") and request.method != "OPTIONS":
+        key = settings.security.api_key
+        header = settings.security.api_key_header
+        if key:
+            supplied = request.headers.get(header, "")
+            if not hmac.compare_digest(supplied.encode(), key.encode()):
+                return JSONResponse(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    content={"detail": f"missing or invalid {header} header"},
+                )
+        else:
+            host = request.client.host if request.client else ""
+            if not _is_loopback(host):
+                return JSONResponse(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    content={"detail": "SECURITY_API_KEY is not set: /api/* is served to loopback clients only"},
+                )
+    return await call_next(request)
+
+
+# Model-free dependencies: the service object exists once startup finished.
 async def get_failure_service() -> FailurePredictionService:
     """Get failure prediction service."""
     if failure_service is None:
@@ -142,8 +182,84 @@ async def get_anomaly_service() -> AnomalyDetectionService:
 async def get_resource_service() -> ResourceOptimizationService:
     """Get resource optimization service."""
     if resource_service is None:
-        raise HTTPException(status_code=503, detail="Resource optimization service not initialized")  
+        raise HTTPException(status_code=503, detail="Resource optimization service not initialized")
     return resource_service
+
+
+BOOTSTRAP_HINT = (
+    "train one, or run `python -m ai_engine.bootstrap` to write synthetic "
+    "placeholder models, then restart the engine"
+)
+
+
+def _model_ready(service: Any) -> bool:
+    model = getattr(service, "active_model", None) if service is not None else None
+    return model is not None and bool(getattr(model, "is_trained", False))
+
+
+def _require_model(service: Any, name: str) -> Any:
+    if not _model_ready(service):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"no trained {name} model is loaded; {BOOTSTRAP_HINT}",
+        )
+    return service
+
+
+# Prediction dependencies: 503 until the service has a trained active model.
+async def ready_failure_service(
+    service: FailurePredictionService = Depends(get_failure_service),
+) -> FailurePredictionService:
+    return _require_model(service, "failure_prediction")
+
+
+async def ready_placement_service(
+    service: WorkloadPlacementService = Depends(get_placement_service),
+) -> WorkloadPlacementService:
+    return _require_model(service, "workload_placement")
+
+
+async def ready_anomaly_service(
+    service: AnomalyDetectionService = Depends(get_anomaly_service),
+) -> AnomalyDetectionService:
+    return _require_model(service, "anomaly_detection")
+
+
+async def ready_resource_service(
+    service: ResourceOptimizationService = Depends(get_resource_service),
+) -> ResourceOptimizationService:
+    return _require_model(service, "resource_optimization")
+
+
+def _limit_items(count: int, what: str) -> None:
+    """Refuse requests that would make the models score too many rows."""
+    limit = settings.ml.max_request_items
+    if count > limit:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"{what}: {count} items exceed ML_MAX_REQUEST_ITEMS={limit}",
+        )
+
+
+def _service_states() -> Dict[str, Dict[str, Any]]:
+    states: Dict[str, Dict[str, Any]] = {}
+    for name, service in (
+        ("failure_prediction", failure_service),
+        ("workload_placement", placement_service),
+        ("anomaly_detection", anomaly_service),
+        ("resource_optimization", resource_service),
+    ):
+        if service is None:
+            states[name] = {"status": "not_initialized", "active_model": None,
+                            "predictions_available": False}
+            continue
+        ready = _model_ready(service)
+        states[name] = {
+            "status": "healthy" if ready else "no_model",
+            "active_model": service.active_model.metadata.model_id if ready else None,
+            "predictions_available": ready,
+        }
+    return states
 
 
 # Root endpoint
@@ -162,6 +278,7 @@ async def root():
         },
         "endpoints": {
             "health": "/health",
+            "ready": "/ready",
             "metrics": "/metrics",
             "docs": "/docs",
             "failure_prediction": "/api/v1/failure",
@@ -172,53 +289,35 @@ async def root():
     }
 
 
-# Health check endpoint
+# Liveness: answers 200 while the process serves requests. A fresh
+# deployment has no trained model, which is "degraded", not dead; use
+# /ready to learn whether predictions are available.
 @app.get("/health")
 async def health_check():
-    """Health check endpoint."""
-    try:
-        health_status = {
-            "status": "healthy",
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "services": {
-                "failure_prediction": {
-                    "status": "healthy" if failure_service and failure_service.active_model else "no_model",
-                    "active_model": failure_service.active_model.metadata.model_id if failure_service and failure_service.active_model else None
-                },
-                "workload_placement": {
-                    "status": "healthy" if placement_service and placement_service.active_model else "no_model",
-                    "active_model": placement_service.active_model.metadata.model_id if placement_service and placement_service.active_model else None
-                },
-                "anomaly_detection": {
-                    "status": "healthy" if anomaly_service and anomaly_service.active_model else "no_model",
-                    "active_model": anomaly_service.active_model.metadata.model_id if anomaly_service and anomaly_service.active_model else None
-                },
-                "resource_optimization": {
-                    "status": "healthy" if resource_service and resource_service.active_model else "no_model",
-                    "active_model": resource_service.active_model.metadata.model_id if resource_service and resource_service.active_model else None
-                }
-            }
-        }
-        
-        # Determine overall status
-        service_statuses = [service["status"] for service in health_status["services"].values()]
-        if all(status == "healthy" for status in service_statuses):
-            health_status["status"] = "healthy"
-        elif any(status == "healthy" for status in service_statuses):
-            health_status["status"] = "degraded"
-        else:
-            health_status["status"] = "unhealthy"
-        
-        if health_status["status"] == "unhealthy":
-            return JSONResponse(status_code=503, content=health_status)
-        return health_status
-        
-    except Exception as e:
-        logger.error(f"Health check failed: {str(e)}")
-        return JSONResponse(
-            status_code=503,
-            content={"status": "unhealthy", "error": str(e)}
-        )
+    """Liveness with per-service model state."""
+    services = _service_states()
+    available = [s["predictions_available"] for s in services.values()]
+    body: Dict[str, Any] = {
+        "status": "healthy" if all(available) else "degraded",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "services": services,
+    }
+    if not all(available):
+        missing = [name for name, s in services.items() if not s["predictions_available"]]
+        body["message"] = f"no trained model for: {', '.join(missing)}; {BOOTSTRAP_HINT}"
+    return body
+
+
+# Readiness: 200 only when every service can serve predictions.
+@app.get("/ready")
+async def readiness_check():
+    """Readiness: whether every prediction route is available."""
+    services = _service_states()
+    predictions = {name: s["predictions_available"] for name, s in services.items()}
+    body = {"ready": all(predictions.values()), "predictions_available": predictions}
+    if not body["ready"]:
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=body)
+    return body
 
 
 # Metrics endpoint
@@ -226,26 +325,8 @@ async def health_check():
 async def metrics():
     """Prometheus metrics endpoint."""
     try:
-        # Update active models gauge
-        if failure_service and failure_service.active_model:
-            active_models.labels(model_type="failure_prediction").set(1)
-        else:
-            active_models.labels(model_type="failure_prediction").set(0)
-            
-        if placement_service and placement_service.active_model:
-            active_models.labels(model_type="workload_placement").set(1) 
-        else:
-            active_models.labels(model_type="workload_placement").set(0)
-            
-        if anomaly_service and anomaly_service.active_model:
-            active_models.labels(model_type="anomaly_detection").set(1)
-        else:
-            active_models.labels(model_type="anomaly_detection").set(0)
-            
-        if resource_service and resource_service.active_model:
-            active_models.labels(model_type="resource_optimization").set(1)
-        else:
-            active_models.labels(model_type="resource_optimization").set(0)
+        for name, state in _service_states().items():
+            active_models.labels(model_type=name).set(1 if state["predictions_available"] else 0)
         
         metrics_output = generate_latest(registry)
         return Response(content=metrics_output, media_type=CONTENT_TYPE_LATEST)
@@ -255,12 +336,22 @@ async def metrics():
         raise HTTPException(status_code=500, detail="Metrics generation failed")
 
 
+def _internal_error(operation: str) -> HTTPException:
+    """Log the active exception and answer with a fixed message.
+
+    Exception text can carry request data or internal paths, so it goes to
+    the log only.
+    """
+    logger.exception("%s failed", operation)
+    return HTTPException(status_code=500, detail=f"{operation} failed; see the engine log")
+
+
 # Failure Prediction API
 @app.post("/api/v1/failure/predict", response_model=PredictionResponse)
 async def predict_failure(
     request: PredictionRequest,
     background_tasks: BackgroundTasks,
-    service: FailurePredictionService = Depends(get_failure_service)
+    service: FailurePredictionService = Depends(ready_failure_service)
 ):
     """Predict potential hardware failures."""
     try:
@@ -280,9 +371,8 @@ async def predict_failure(
         
         return response
         
-    except Exception as e:
-        logger.error(f"Failure prediction failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _internal_error("Failure prediction")
 
 
 @app.get("/api/v1/failure/models")
@@ -302,9 +392,8 @@ async def list_failure_models(
         
         return {"models": models}
         
-    except Exception as e:
-        logger.error(f"Failed to list failure models: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _internal_error("Listing failure models")
 
 
 # Workload Placement API  
@@ -312,9 +401,10 @@ async def list_failure_models(
 async def optimize_workload_placement(
     workload_request: Dict[str, Any],
     available_nodes: List[Dict[str, Any]],
-    service: WorkloadPlacementService = Depends(get_placement_service)
+    service: WorkloadPlacementService = Depends(ready_placement_service)
 ):
     """Get optimal workload placement recommendations."""
+    _limit_items(len(available_nodes), "available_nodes")
     try:
         request_count.labels(method="POST", endpoint="/api/v1/placement/optimize").inc()
         
@@ -340,18 +430,19 @@ async def optimize_workload_placement(
             "recommendation": candidates_data[0] if candidates_data else None
         }
         
-    except Exception as e:
-        logger.error(f"Workload placement optimization failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _internal_error("Workload placement optimization")
 
 
 @app.post("/api/v1/placement/batch")
 async def batch_optimize_placement(
     workload_requests: List[Dict[str, Any]],
     available_nodes: List[Dict[str, Any]],
-    service: WorkloadPlacementService = Depends(get_placement_service)
+    service: WorkloadPlacementService = Depends(ready_placement_service)
 ):
     """Optimize placement for multiple workloads."""
+    _limit_items(len(workload_requests) * len(available_nodes),
+                 "workload_requests x available_nodes")
     try:
         request_count.labels(method="POST", endpoint="/api/v1/placement/batch").inc()
         
@@ -375,9 +466,8 @@ async def batch_optimize_placement(
         
         return {"results": batch_results}
         
-    except Exception as e:
-        logger.error(f"Batch placement optimization failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _internal_error("Batch placement optimization")
 
 
 @app.get("/api/v1/placement/factors")
@@ -389,9 +479,8 @@ async def get_placement_factors(
         factors = service.get_placement_factors()
         return {"placement_factors": factors, "total_factors": len(factors)}
         
-    except Exception as e:
-        logger.error(f"Failed to get placement factors: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _internal_error("Listing placement factors")
 
 
 # Anomaly Detection API
@@ -399,7 +488,7 @@ async def get_placement_factors(
 async def detect_anomaly(
     request: PredictionRequest,
     background_tasks: BackgroundTasks,
-    service: AnomalyDetectionService = Depends(get_anomaly_service)
+    service: AnomalyDetectionService = Depends(ready_anomaly_service)
 ):
     """Detect anomalies in system metrics."""
     try:
@@ -419,17 +508,17 @@ async def detect_anomaly(
         
         return response
         
-    except Exception as e:
-        logger.error(f"Anomaly detection failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _internal_error("Anomaly detection")
 
 
 @app.post("/api/v1/anomaly/batch")
 async def batch_detect_anomalies(
     data: List[Dict[str, Any]],
-    service: AnomalyDetectionService = Depends(get_anomaly_service)
+    service: AnomalyDetectionService = Depends(ready_anomaly_service)
 ):
     """Detect anomalies in batch data."""
+    _limit_items(len(data), "samples")
     try:
         request_count.labels(method="POST", endpoint="/api/v1/anomaly/batch").inc()
         
@@ -441,28 +530,24 @@ async def batch_detect_anomalies(
         
         return {"results": results, "total_samples": len(data)}
         
-    except Exception as e:
-        logger.error(f"Batch anomaly detection failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _internal_error("Batch anomaly detection")
 
 
 @app.get("/api/v1/anomaly/trends")
 async def get_anomaly_trends(
-    hours: int = 24,
+    hours: int = Query(24, ge=1, le=24 * 366),
     service: AnomalyDetectionService = Depends(get_anomaly_service)
 ):
     """Get anomaly trends and statistics."""
     try:
-        from datetime import timedelta
-        
         time_window = timedelta(hours=hours)
         trends = await service.get_anomaly_trends(time_window)
         
         return trends
         
-    except Exception as e:
-        logger.error(f"Failed to get anomaly trends: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _internal_error("Anomaly trends")
 
 
 # Resource Optimization API
@@ -470,9 +555,10 @@ async def get_anomaly_trends(
 async def optimize_resources(
     resource_data: List[Dict[str, Any]],
     objective: str = "balanced",
-    service: ResourceOptimizationService = Depends(get_resource_service)
+    service: ResourceOptimizationService = Depends(ready_resource_service)
 ):
     """Get resource optimization recommendations."""
+    _limit_items(len(resource_data), "workloads")
     try:
         request_count.labels(method="POST", endpoint="/api/v1/resource/optimize").inc()
         
@@ -499,16 +585,15 @@ async def optimize_resources(
         
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error(f"Resource optimization failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _internal_error("Resource optimization")
 
 
 @app.post("/api/v1/resource/optimize-single")
 async def optimize_single_workload_resources(
     workload_data: Dict[str, Any],
     objective: str = "balanced", 
-    service: ResourceOptimizationService = Depends(get_resource_service)
+    service: ResourceOptimizationService = Depends(ready_resource_service)
 ):
     """Optimize resources for a single workload."""
     try:
@@ -540,28 +625,24 @@ async def optimize_single_workload_resources(
         
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error(f"Single workload resource optimization failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _internal_error("Single workload resource optimization")
 
 
 @app.get("/api/v1/resource/summary")
 async def get_optimization_summary(
-    hours: int = 24,
+    hours: int = Query(24, ge=1, le=24 * 366),
     service: ResourceOptimizationService = Depends(get_resource_service)
 ):
     """Get resource optimization summary and statistics."""
     try:
-        from datetime import timedelta
-        
         time_window = timedelta(hours=hours)
         summary = await service.get_optimization_summary(time_window)
         
         return summary
         
-    except Exception as e:
-        logger.error(f"Failed to get optimization summary: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _internal_error("Optimization summary")
 
 
 # Model Management API
@@ -592,13 +673,12 @@ async def activate_model(
             "message": f"Model {model_id} activated for {service_type} service"
         }
         
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError:
+        raise HTTPException(status_code=404, detail=f"model not found for {service_type} service")
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error(f"Model activation failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _internal_error("Model activation")
 
 
 @app.get("/api/v1/models/{service_type}/performance")
@@ -615,7 +695,9 @@ async def get_model_performance(
         if service_type == "failure":
             metrics = failure_svc.get_model_metrics(model_id)
         elif service_type == "placement":
-            metrics = placement_svc.get_placement_factors()  # Placeholder
+            if model_id not in placement_svc.models:
+                raise ValueError(model_id)
+            metrics = placement_svc.models[model_id].metadata.model_dump(mode="json")
         elif service_type == "anomaly":
             metrics = anomaly_svc.get_model_performance(model_id)
         elif service_type == "resource":
@@ -625,13 +707,12 @@ async def get_model_performance(
         
         return {"model_id": model_id, "service_type": service_type, "metrics": metrics}
         
-    except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+    except ValueError:
+        raise HTTPException(status_code=404, detail=f"model not found for {service_type} service")
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error(f"Failed to get model performance: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise _internal_error("Model performance")
 
 
 # Background task functions
@@ -660,12 +741,15 @@ async def _log_anomaly_detection(request_id: str, anomaly_types: List[str], seve
 
 
 if __name__ == "__main__":
+    # The container CMD. Binds AI_ENGINE_HOST (127.0.0.1 unless opted in).
+    # No auto-reload here: use `uvicorn ... --reload` for development.
     uvicorn.run(
-        "ai_engine.api.main:app",
+        # Pass the app itself with one worker so the module is not imported
+        # a second time; multiple workers need the import string.
+        app if settings.workers == 1 else "ai_engine.api.main:app",
         host=settings.host,
         port=settings.port,
         workers=settings.workers,
         log_level=settings.monitoring.log_level.lower(),
         access_log=True,
-        reload=settings.debug
     )

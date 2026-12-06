@@ -73,9 +73,10 @@ class FailurePredictionModel(BaseMLModel):
         start_time = utc_now()
         
         try:
-            # Extract time-series features
+            # Extract time-series features: one row per series (node_id).
             logger.info("Extracting time-series features...")
             X_features = self._extract_ts_features(X)
+            y = self._labels_per_series(X, y, X_features.index)
             
             # Split data if validation not provided
             if validation_data is None:
@@ -84,7 +85,8 @@ class FailurePredictionModel(BaseMLModel):
                 )
             else:
                 X_train, y_train = X_features, y
-                X_val, y_val = self._extract_ts_features(validation_data[0]), validation_data[1]
+                X_val = self._extract_ts_features(validation_data[0])
+                y_val = self._labels_per_series(validation_data[0], validation_data[1], X_val.index)
             
             # Scale features
             self._scaler = RobustScaler()
@@ -94,7 +96,7 @@ class FailurePredictionModel(BaseMLModel):
             # Feature selection based on mutual information
             logger.info("Performing feature selection...")
             X_train_selected, selected_features = self._select_features(
-                pd.DataFrame(X_train_scaled, columns=X_train.columns), y_train
+                pd.DataFrame(X_train_scaled, columns=X_train.columns, index=X_train.index), y_train
             )
             X_val_selected = X_val_scaled[:, selected_features]
             
@@ -155,27 +157,31 @@ class FailurePredictionModel(BaseMLModel):
         if not self.is_trained:
             raise ValueError("Model must be trained before making predictions")
         
-        # Extract features and preprocess
+        # Extract features and preprocess. A request may carry more or fewer
+        # metrics than training did; align to the training columns (missing
+        # features score as 0, unknown ones are ignored).
         X_features = self._extract_ts_features(X)
+        columns = getattr(self._scaler, "feature_names_in_", None)
+        if columns is not None:
+            X_features = X_features.reindex(columns=list(columns), fill_value=0.0)
         X_scaled = self._scaler.transform(X_features)
         X_selected = X_scaled[:, [X_features.columns.get_loc(col) for col in self._feature_names]]
-        
-        # Get ensemble predictions
+        return self._ensemble_proba(X_selected)
+
+    def _ensemble_proba(self, X_selected: np.ndarray) -> np.ndarray:
+        """Weighted ensemble probabilities for scaled, selected features."""
         xgb_proba = self._xgb_model.predict_proba(X_selected)
         rf_proba = self._rf_model.predict_proba(X_selected)
         isolation_scores = self._isolation_forest.decision_function(X_selected)
-        
+
         # Convert isolation forest scores to probabilities
         isolation_proba = self._scores_to_proba(isolation_scores)
-        
-        # Weighted ensemble
-        ensemble_proba = (
+
+        return (
             self._ensemble_weights['xgb'] * xgb_proba +
             self._ensemble_weights['rf'] * rf_proba +
             self._ensemble_weights['isolation'] * isolation_proba
         )
-        
-        return ensemble_proba
     
     def _extract_ts_features(self, X: pd.DataFrame) -> pd.DataFrame:
         """Extract time-series features from raw metrics data."""
@@ -197,6 +203,18 @@ class FailurePredictionModel(BaseMLModel):
         )
         
         return ts_features
+
+    @staticmethod
+    def _labels_per_series(X: pd.DataFrame, y: pd.Series, index: pd.Index) -> pd.Series:
+        """Reduce row labels to one label per extracted series.
+
+        Feature extraction yields one row per ``node_id``; a series is labelled
+        a failure when any of its rows is. The result is indexed like the
+        feature matrix so feature selection and splitting stay aligned.
+        """
+        ids = X['node_id'] if 'node_id' in X.columns else pd.Series('default_id', index=X.index)
+        labels = pd.Series(np.asarray(y), index=X.index).groupby(ids.values).max()
+        return labels.reindex(index).astype(int)
     
     def _select_features(self, X: pd.DataFrame, y: pd.Series) -> Tuple[np.ndarray, np.ndarray]:
         """Select most informative features."""
@@ -204,8 +222,13 @@ class FailurePredictionModel(BaseMLModel):
         from tsfresh import select_features
 
         features_filtered = select_features(X, y)
+        if features_filtered.shape[1] == 0:
+            # No feature passed the relevance test; train on all of them
+            # rather than on an empty matrix.
+            logger.warning("Feature selection kept no feature; using all %d", X.shape[1])
+            return X.values, np.arange(X.shape[1])
         selected_indices = [X.columns.get_loc(col) for col in features_filtered.columns]
-        
+
         return features_filtered.values, np.array(selected_indices)
     
     def _train_ensemble(self, X_train: np.ndarray, y_train: pd.Series, 
@@ -262,8 +285,9 @@ class FailurePredictionModel(BaseMLModel):
     
     def _calculate_metrics(self, X_val: np.ndarray, y_val: pd.Series) -> Dict[str, float]:
         """Calculate validation metrics."""
-        y_pred = self.predict(pd.DataFrame(X_val))
-        y_proba = self.predict_proba(pd.DataFrame(X_val))[:, 1]
+        # X_val is already extracted, scaled and selected.
+        y_proba = self._ensemble_proba(X_val)[:, 1]
+        y_pred = (y_proba > 0.5).astype(int)
         
         # Classification metrics
         from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score

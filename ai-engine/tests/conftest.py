@@ -3,25 +3,15 @@ Test configuration and fixtures for the AI Operations Engine.
 """
 
 import pytest
-import asyncio
 from unittest.mock import Mock
 import pandas as pd
 import numpy as np
-from typing import Generator
 
 from ai_engine.config import Settings
 from ai_engine.core.failure_predictor import FailurePredictionService
-from ai_engine.core.workload_optimizer import WorkloadPlacementService  
+from ai_engine.core.workload_optimizer import WorkloadPlacementService
 from ai_engine.core.anomaly_detector import AnomalyDetectionService
 from ai_engine.core.resource_optimizer import ResourceOptimizationService
-
-
-@pytest.fixture(scope="session")
-def event_loop() -> Generator:
-    """Create an instance of the default event loop for the test session."""
-    loop = asyncio.get_event_loop_policy().new_event_loop()
-    yield loop
-    loop.close()
 
 
 @pytest.fixture

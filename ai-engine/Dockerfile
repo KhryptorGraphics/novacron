@@ -48,12 +48,14 @@ RUN mkdir -p /var/lib/novacron/ai-models /var/log/novacron-ai && \
 # Switch to non-root user
 USER aiengine
 
-# Health check
-HEALTHCHECK --interval=30s --timeout=30s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8093/health || exit 1
+# Liveness: /health answers 200 while the server runs, also before any model
+# is trained (status "degraded"). Use /ready to gate traffic on predictions.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD curl -fsS "http://127.0.0.1:${AI_ENGINE_PORT:-8093}/health" || exit 1
 
-# Expose port
 EXPOSE 8093
 
-# Run the application
-CMD ["python", "-m", "uvicorn", "ai_engine.api.main:app", "--host", "0.0.0.0", "--port", "8093"]
+# Binds AI_ENGINE_HOST:AI_ENGINE_PORT, 127.0.0.1:8093 by default. To serve
+# other containers set AI_ENGINE_HOST=0.0.0.0 and SECURITY_API_KEY (without a
+# key /api/* answers loopback callers only).
+CMD ["python", "-m", "ai_engine.api.main"]

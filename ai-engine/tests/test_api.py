@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 from unittest.mock import Mock, MagicMock, AsyncMock, patch
 
+import ai_engine.api.main as main_module
 from ai_engine.api.main import app
 from ai_engine.models.base import PredictionResponse, ModelMetadata, ModelType
 
@@ -16,9 +17,10 @@ def _make_metadata(model_id: str, model_type: ModelType) -> ModelMetadata:
 
 
 @pytest.fixture
-def client():
-    """Create test client."""
-    return TestClient(app)
+def client(monkeypatch):
+    """Test client calling from loopback with no API key configured."""
+    monkeypatch.setattr(main_module.settings.security, "api_key", None)
+    return TestClient(app, client=("127.0.0.1", 50000))
 
 
 @pytest.fixture
@@ -102,8 +104,8 @@ class TestRootEndpoints:
         assert "services" in data
         assert len(data["services"]) == 4  # All AI services
 
-    def test_health_is_unavailable_when_no_model_is_loaded(self, client):
-        """An empty model directory must fail the container health check."""
+    def test_health_is_live_but_degraded_when_no_model_is_loaded(self, client):
+        """A fresh deployment has no model: liveness stays 200, readiness is 503."""
         with patch('ai_engine.api.main.failure_service') as failure_mock, \
              patch('ai_engine.api.main.placement_service') as placement_mock, \
              patch('ai_engine.api.main.anomaly_service') as anomaly_mock, \
@@ -113,10 +115,49 @@ class TestRootEndpoints:
             anomaly_mock.active_model = None
             resource_mock.active_model = None
 
-            response = client.get("/health")
+            health = client.get("/health")
+            ready = client.get("/ready")
 
-        assert response.status_code == 503
-        assert response.json()["status"] == "unhealthy"
+        assert health.status_code == 200
+        body = health.json()
+        assert body["status"] == "degraded"
+        assert {s["status"] for s in body["services"].values()} == {"no_model"}
+        assert "ai_engine.bootstrap" in body["message"]
+        assert ready.status_code == 503
+        assert ready.json() == {
+            "ready": False,
+            "predictions_available": {
+                "failure_prediction": False,
+                "workload_placement": False,
+                "anomaly_detection": False,
+                "resource_optimization": False,
+            },
+        }
+
+    def test_partial_models_report_each_service(self, client, mock_services):
+        """One missing model degrades health and readiness for that service only."""
+        mock_services['anomaly'].active_model = None
+
+        health = client.get("/health").json()
+        ready = client.get("/ready")
+
+        assert health["status"] == "degraded"
+        assert health["services"]["anomaly_detection"]["status"] == "no_model"
+        assert health["services"]["failure_prediction"]["active_model"] == "failure_v1"
+        assert ready.status_code == 503
+        assert ready.json()["predictions_available"]["failure_prediction"] is True
+        assert ready.json()["predictions_available"]["anomaly_detection"] is False
+
+    def test_ready_when_every_model_is_loaded(self, client, mock_services):
+        response = client.get("/ready")
+        assert response.status_code == 200
+        assert response.json()["ready"] is True
+        assert client.get("/health").json()["status"] == "healthy"
+
+    def test_untrained_active_model_is_not_ready(self, client, mock_services):
+        """A model object that never finished training must not count."""
+        mock_services['failure'].active_model.is_trained = False
+        assert client.get("/health").json()["services"]["failure_prediction"]["status"] == "no_model"
 
     def test_metrics_returns_prometheus_text(self, client, mock_services):
         """Prometheus exposition must not be JSON-encoded."""
@@ -391,3 +432,110 @@ class TestModelManagementAPI:
         data = response.json()
         assert "metrics" in data
         assert "model_id" in data
+
+
+class TestModelRequiredRoutes:
+    """Prediction routes answer 503 with a clear message until a model exists."""
+
+    @pytest.mark.parametrize("path,body,service", [
+        ("/api/v1/failure/predict", {"request_id": "r", "features": {"cpu_utilization": 0.5}}, "failure_prediction"),
+        ("/api/v1/placement/optimize", {"workload_request": {"cpu_cores": 2}, "available_nodes": [{"node_id": "n"}]}, "workload_placement"),
+        ("/api/v1/placement/batch", {"workload_requests": [{"cpu_cores": 2}], "available_nodes": [{"node_id": "n"}]}, "workload_placement"),
+        ("/api/v1/anomaly/detect", {"request_id": "r", "features": {"cpu_utilization": 0.5}}, "anomaly_detection"),
+        ("/api/v1/anomaly/batch", [{"cpu_utilization": 0.5}], "anomaly_detection"),
+        ("/api/v1/resource/optimize", [{"cpu_cores": 2}], "resource_optimization"),
+        ("/api/v1/resource/optimize-single", {"cpu_cores": 2}, "resource_optimization"),
+    ])
+    def test_prediction_route_without_model_is_503(self, client, mock_services, path, body, service):
+        for mock in mock_services.values():
+            mock.active_model = None
+
+        response = client.post(path, json=body)
+
+        assert response.status_code == 503
+        detail = response.json()["detail"]
+        assert f"no trained {service} model is loaded" in detail
+        assert "python -m ai_engine.bootstrap" in detail
+        for mock in mock_services.values():
+            for name in ("predict_failures", "optimize_placement", "batch_optimize",
+                         "detect_anomalies", "batch_detect",
+                         "get_optimization_recommendations", "optimize_single_workload"):
+                attr = getattr(mock, name, None)
+                if isinstance(attr, AsyncMock):
+                    attr.assert_not_awaited()
+
+    def test_model_free_routes_still_answer_without_model(self, client, mock_services):
+        for mock in mock_services.values():
+            mock.active_model = None
+        assert client.get("/api/v1/anomaly/trends?hours=1").status_code == 200
+        assert client.get("/api/v1/resource/summary?hours=1").status_code == 200
+
+    def test_trend_window_is_bounded(self, client, mock_services):
+        assert client.get("/api/v1/anomaly/trends?hours=0").status_code == 422
+        assert client.get("/api/v1/resource/summary?hours=99999999").status_code == 422
+
+
+class TestAPIAccessGate:
+    """/api/* needs the shared key, or a loopback caller when no key is set."""
+
+    def test_remote_caller_without_configured_key_is_refused(self, monkeypatch, mock_services):
+        monkeypatch.setattr(main_module.settings.security, "api_key", None)
+        remote = TestClient(app, client=("10.1.2.3", 40000))
+
+        response = remote.post("/api/v1/failure/predict",
+                                json={"request_id": "r", "features": {"cpu_utilization": 0.5}})
+
+        assert response.status_code == 403
+        assert "SECURITY_API_KEY" in response.json()["detail"]
+        mock_services['failure'].predict_failures.assert_not_awaited()
+
+    def test_open_routes_stay_open_for_remote_callers(self, monkeypatch, mock_services):
+        monkeypatch.setattr(main_module.settings.security, "api_key", None)
+        remote = TestClient(app, client=("10.1.2.3", 40000))
+        assert remote.get("/health").status_code == 200
+        assert remote.get("/ready").status_code == 200
+        assert remote.get("/metrics").status_code == 200
+
+    def test_configured_key_is_required_even_from_loopback(self, monkeypatch, mock_services):
+        monkeypatch.setattr(main_module.settings.security, "api_key", "k-123")
+        local = TestClient(app, client=("127.0.0.1", 40000))
+
+        missing = local.get("/api/v1/failure/models")
+        wrong = local.get("/api/v1/failure/models", headers={"X-API-Key": "k-124"})
+        right = TestClient(app, client=("10.1.2.3", 40000)).get(
+            "/api/v1/failure/models", headers={"X-API-Key": "k-123"})
+
+        assert missing.status_code == 401
+        assert wrong.status_code == 401
+        assert right.status_code == 200
+
+    def test_ipv6_loopback_is_local(self, monkeypatch, mock_services):
+        monkeypatch.setattr(main_module.settings.security, "api_key", None)
+        local = TestClient(app, client=("::1", 40000))
+        assert local.get("/api/v1/failure/models").status_code == 200
+
+
+class TestRequestSizeLimits:
+    """ML_MAX_REQUEST_ITEMS bounds the rows one request makes the models score."""
+
+    def test_batch_placement_product_over_limit_is_413(self, client, mock_services, monkeypatch):
+        monkeypatch.setattr(main_module.settings.ml, "max_request_items", 10)
+        response = client.post("/api/v1/placement/batch", json={
+            "workload_requests": [{"cpu_cores": 1}] * 4,
+            "available_nodes": [{"node_id": f"n{i}"} for i in range(3)],
+        })
+        assert response.status_code == 413
+        assert "ML_MAX_REQUEST_ITEMS=10" in response.json()["detail"]
+        mock_services['placement'].batch_optimize.assert_not_awaited()
+
+    def test_batch_at_limit_is_served(self, client, mock_services, monkeypatch):
+        monkeypatch.setattr(main_module.settings.ml, "max_request_items", 10)
+        response = client.post("/api/v1/anomaly/batch", json=[{"cpu_utilization": 0.1}] * 10)
+        assert response.status_code == 200
+        assert client.post("/api/v1/anomaly/batch",
+                           json=[{"cpu_utilization": 0.1}] * 11).status_code == 413
+        assert client.post("/api/v1/resource/optimize",
+                           json=[{"cpu_cores": 1}] * 11).status_code == 413
+        assert client.post("/api/v1/placement/optimize", json={
+            "workload_request": {"cpu_cores": 1},
+            "available_nodes": [{"node_id": "n"}] * 11}).status_code == 413

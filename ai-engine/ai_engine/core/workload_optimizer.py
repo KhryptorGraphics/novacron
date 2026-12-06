@@ -183,6 +183,11 @@ class WorkloadPlacementModel(BaseMLModel):
         # Process features
         X_features = self._feature_extractor.extract_placement_features(X)
         X_encoded = self._encode_features(X_features, fit=False)
+        # Requests may describe workloads or nodes with fewer or extra fields
+        # than training did: align to the training columns (missing -> 0).
+        columns = getattr(self._scaler, "feature_names_in_", None)
+        if columns is not None:
+            X_encoded = X_encoded.reindex(columns=list(columns), fill_value=0)
         X_scaled = self._scaler.transform(X_encoded)
         
         # Get predictions from each model

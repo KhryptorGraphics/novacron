@@ -53,6 +53,15 @@ class MLSettings(PydanticBaseSettings):
     failure_prediction_threshold: float = 0.7
     anomaly_detection_threshold: float = 0.95
     drift_detection_threshold: float = 0.1
+
+    # Largest number of rows (or workload x node pairs) one request may ask
+    # the models to score. Bounds the CPU a single request can consume.
+    max_request_items: int = Field(default=1000, ge=1)
+
+    # HMAC-SHA256 key for model files (see models.persistence). When set,
+    # files are signed on save and unsigned or mismatching files are refused
+    # before they are unpickled. Required in production.
+    model_signing_key: Optional[str] = None
     
     model_config = SettingsConfigDict(env_prefix="ML_", protected_namespaces=())
 
@@ -66,10 +75,10 @@ class NovaCronSettings(PydanticBaseSettings):
     max_retries: int = 3
     retry_backoff: float = 1.0
     
-    # Authentication
+    # Authentication: the engine logs in to the api-server with this account
+    # (POST /api/auth/login) and uses the returned bearer token.
     username: str = "ai-engine"
     password: str = "changeme"
-    jwt_secret: Optional[str] = None
     
     model_config = SettingsConfigDict(env_prefix="NOVACRON_")
 
@@ -96,14 +105,14 @@ class MonitoringSettings(PydanticBaseSettings):
 class SecuritySettings(PydanticBaseSettings):
     """Security and authentication settings."""
     
-    secret_key: str = "changeme_in_production"
-    algorithm: str = "HS256"
-    access_token_expire_minutes: int = 30
-    
-    # API security
+    # Shared secret for every /api/* route, sent in the api_key_header header.
+    # Unset: /api/* answers only loopback clients (see api.main).
+    api_key: Optional[str] = None
+    api_key_header: str = "X-API-Key"
+
+    # CORS
     enable_cors: bool = True
     allowed_origins: List[str] = ["http://localhost:8092", "http://localhost:3001"]
-    api_key_header: str = "X-API-Key"
     
     model_config = SettingsConfigDict(env_prefix="SECURITY_")
 
@@ -116,9 +125,11 @@ class Settings(PydanticBaseSettings):  # Python 3.12 optimized
     debug: bool = False
     testing: bool = False
     
-    # API server
-    host: str = "0.0.0.0"
-    port: int = 8093
+    # API server for `python -m ai_engine.api.main` (the container CMD).
+    # Loopback by default; set AI_ENGINE_HOST=0.0.0.0 to serve other hosts
+    # (then also set SECURITY_API_KEY, or /api/* stays loopback-only).
+    host: str = Field(default="127.0.0.1", validation_alias="AI_ENGINE_HOST")
+    port: int = Field(default=8093, validation_alias="AI_ENGINE_PORT")
     workers: int = 1
     
     # Sub-configurations
@@ -154,12 +165,12 @@ class Settings(PydanticBaseSettings):  # Python 3.12 optimized
         if self.environment.lower() != "production":
             return self
         problems = []
-        if self.security.secret_key == "changeme_in_production":
-            problems.append("SECURITY_SECRET_KEY")
+        if not self.security.api_key:
+            problems.append("SECURITY_API_KEY")
+        if not self.ml.model_signing_key:
+            problems.append("ML_MODEL_SIGNING_KEY")
         if self.novacron.password in ("changeme", ""):
             problems.append("NOVACRON_PASSWORD")
-        if not self.novacron.jwt_secret:
-            problems.append("NOVACRON_JWT_SECRET")
         if problems:
             raise ValueError(
                 "placeholder credentials are not allowed in production; set: "
@@ -167,6 +178,8 @@ class Settings(PydanticBaseSettings):  # Python 3.12 optimized
             )
         return self
     
+    # No populate_by_name: it would also read the generic HOST/PORT env vars
+    # (zsh exports HOST=<hostname>), bypassing the AI_ENGINE_* aliases.
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", case_sensitive=False)
 
 

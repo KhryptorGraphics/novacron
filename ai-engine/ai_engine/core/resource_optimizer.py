@@ -63,8 +63,12 @@ class ResourceRecommendation:
         self.timestamp = utc_now_naive()
     
     def to_dict(self) -> Dict[str, Any]:
-        """Convert recommendation to dictionary."""
-        return {
+        """Convert recommendation to a JSON-serialisable dictionary.
+
+        Model outputs arrive as numpy scalars, which the JSON encoder
+        rejects; they are converted to Python numbers here.
+        """
+        return _native({
             'action': self.action,
             'target_resources': self.target_resources,
             'expected_impact': self.expected_impact,
@@ -72,7 +76,20 @@ class ResourceRecommendation:
             'reasoning': self.reasoning,
             'priority': self.priority,
             'timestamp': self.timestamp.isoformat()
-        }
+        })
+
+
+def _native(value: Any) -> Any:
+    """Recursively replace numpy scalars and arrays with Python values."""
+    if isinstance(value, dict):
+        return {key: _native(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_native(item) for item in value]
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
 
 
 class ResourceOptimizationModel(BaseMLModel):

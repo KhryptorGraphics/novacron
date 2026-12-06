@@ -34,6 +34,9 @@ class NovaCronAPIError(RuntimeError):
     """Raised when the NovaCron API cannot be reached or rejects requests."""
 
 
+# Largest ?limit= the api-server accepts on GET /api/v1/monitoring/vms.
+_VM_PAGE_LIMIT = 1000
+
 _FRACTION_TRIM = re.compile(r"(\.\d{6})\d+")
 
 
@@ -107,7 +110,8 @@ class NovaCronClient:
                 await self._login()
             return self._token
 
-    async def _request(self, method: str, path: str) -> Any:
+    async def _request(self, method: str, path: str,
+                       params: Optional[Dict[str, Any]] = None) -> Any:
         attempts = 1 + max(0, self._settings.max_retries)
         retried_auth = False
         last_error: Optional[Exception] = None
@@ -117,7 +121,7 @@ class NovaCronClient:
             try:
                 token = await self._ensure_token()
                 response = await self._client.request(
-                    method, path,
+                    method, path, params=params,
                     headers={"Authorization": f"Bearer {token}"},
                 )
             except (httpx.ConnectError, httpx.TimeoutException) as exc:
@@ -159,9 +163,25 @@ class NovaCronClient:
         return data if isinstance(data, dict) else {}
 
     async def get_vm_metrics(self) -> List[Dict[str, Any]]:
-        """Per-VM metric samples (cpuUsage/memoryUsage present only when sampled)."""
-        data = await self._request("GET", "/api/v1/monitoring/vms")
-        return data if isinstance(data, list) else []
+        """Per-VM metric samples (cpuUsage/memoryUsage present only when sampled).
+
+        Walks every page of ``{"vms": [...], "limit", "offset", "has_more"}``.
+        An answer of any other shape raises ``NovaCronAPIError`` rather than
+        reading as "no VMs".
+        """
+        path = "/api/v1/monitoring/vms"
+        vms: List[Dict[str, Any]] = []
+        while True:
+            data = await self._request(
+                "GET", path, params={"limit": _VM_PAGE_LIMIT, "offset": len(vms)})
+            page = data.get("vms") if isinstance(data, dict) else None
+            if not isinstance(page, list):
+                raise NovaCronAPIError(
+                    f"NovaCron GET {path} answered an unexpected shape: "
+                    f"{type(data).__name__} without a 'vms' list")
+            vms.extend(page)
+            if not page or not data.get("has_more"):
+                return vms
 
 
 def fetch_metric_rows(host: Dict[str, Any], vms: List[Dict[str, Any]],

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
 
-from ai_engine.config import NovaCronSettings, SecuritySettings, Settings
+from ai_engine.config import MLSettings, NovaCronSettings, SecuritySettings, Settings
 from ai_engine.core.failure_predictor import FailurePredictionService
 from ai_engine.core.resource_optimizer import ResourceOptimizationService
 from ai_engine.integrations.novacron_client import (
@@ -24,8 +24,7 @@ from ai_engine.integrations.novacron_client import (
 def _settings(**kwargs) -> NovaCronSettings:
     defaults = dict(api_url="http://novacron.test", api_timeout=5,
                     max_retries=0, retry_backoff=0.0,
-                    username="ai-engine", password="s3cret",
-                    jwt_secret="test-secret")
+                    username="ai-engine", password="s3cret")
     defaults.update(kwargs)
     return NovaCronSettings(**defaults)
 
@@ -101,6 +100,60 @@ class TestAuthAndRetry:
         try:
             with pytest.raises(NovaCronAPIError):
                 await client.get_host_metrics()
+        finally:
+            await client.aclose()
+
+
+class TestVMMetricsPaging:
+    @staticmethod
+    def _client(handler):
+        def wrapped(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/auth/login":
+                return httpx.Response(200, json={"token": "tok", "expiresAt": _expiry()})
+            return handler(request)
+        return NovaCronClient(_settings(), transport=httpx.MockTransport(wrapped))
+
+    async def test_reads_every_page(self):
+        rows = [{"vmId": f"vm-{i}", "cpuUsage": float(i)} for i in range(5)]
+        queries = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/api/v1/monitoring/vms"
+            queries.append(dict(request.url.params))
+            offset = int(request.url.params["offset"])
+            page = rows[offset:offset + 3]  # the fake pages at 3 whatever the limit
+            return httpx.Response(200, json={"vms": page, "limit": 3, "offset": offset,
+                                             "has_more": offset + len(page) < len(rows)})
+
+        client = self._client(handler)
+        try:
+            vms = await client.get_vm_metrics()
+        finally:
+            await client.aclose()
+
+        assert [vm["vmId"] for vm in vms] == [f"vm-{i}" for i in range(5)]
+        assert queries == [{"limit": "1000", "offset": "0"}, {"limit": "1000", "offset": "3"}]
+
+    async def test_empty_page_ends_the_walk(self):
+        calls = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(200, json={"vms": [], "limit": 1000, "offset": 0, "has_more": True})
+
+        client = self._client(handler)
+        try:
+            assert await client.get_vm_metrics() == []
+        finally:
+            await client.aclose()
+        assert len(calls) == 1
+
+    @pytest.mark.parametrize("body", [[{"vmId": "vm-1"}], {"data": []}, {"vms": None}])
+    async def test_unexpected_shape_raises(self, body):
+        client = self._client(lambda request: httpx.Response(200, json=body))
+        try:
+            with pytest.raises(NovaCronAPIError, match="unexpected shape"):
+                await client.get_vm_metrics()
         finally:
             await client.aclose()
 
@@ -189,23 +242,38 @@ class TestProductionSecretGuards:
     def test_placeholder_credentials_rejected_in_production(self):
         with pytest.raises(ValueError, match="NOVACRON_PASSWORD"):
             Settings(environment="production",
-                     security=SecuritySettings(secret_key="real-secret"))
-
-    def test_missing_jwt_secret_rejected_in_production(self):
-        with pytest.raises(ValueError, match="NOVACRON_JWT_SECRET"):
-            Settings(environment="production",
-                     security=SecuritySettings(secret_key="real-secret"),
-                     novacron=NovaCronSettings(password="real-password"))
+                     security=SecuritySettings(api_key="real-key"))
 
     def test_real_credentials_accepted_in_production(self):
         settings = Settings(
             environment="production",
-            security=SecuritySettings(secret_key="real-secret"),
-            novacron=NovaCronSettings(password="real-password",
-                                      jwt_secret="real-jwt"),
+            security=SecuritySettings(api_key="real-key"),
+            ml=MLSettings(model_signing_key="real-signing-key"),
+            novacron=NovaCronSettings(password="real-password"),
         )
         assert settings.environment == "production"
+
+    def test_missing_api_key_rejected_in_production(self):
+        with pytest.raises(ValueError, match="SECURITY_API_KEY"):
+            Settings(environment="production",
+                     ml=MLSettings(model_signing_key="real-signing-key"),
+                     novacron=NovaCronSettings(password="real-password"))
+
+    def test_missing_model_signing_key_rejected_in_production(self):
+        with pytest.raises(ValueError, match="ML_MODEL_SIGNING_KEY"):
+            Settings(environment="production",
+                     security=SecuritySettings(api_key="real-key"),
+                     novacron=NovaCronSettings(password="real-password"))
 
     def test_placeholders_allowed_outside_production(self):
         settings = Settings(environment="development")
         assert settings.novacron.password == "changeme"
+
+    def test_bind_address_is_loopback_unless_opted_in(self, monkeypatch):
+        monkeypatch.delenv("AI_ENGINE_HOST", raising=False)
+        monkeypatch.setenv("HOST", "0.0.0.0")  # zsh exports HOST=<hostname>
+        assert Settings().host == "127.0.0.1"
+        monkeypatch.setenv("AI_ENGINE_HOST", "0.0.0.0")
+        monkeypatch.setenv("AI_ENGINE_PORT", "18493")
+        settings = Settings()
+        assert (settings.host, settings.port) == ("0.0.0.0", 18493)

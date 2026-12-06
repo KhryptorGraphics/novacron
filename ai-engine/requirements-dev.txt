@@ -1,20 +1,20 @@
-# NovaCron AI Operations Engine — test, lint and auth tooling
+# NovaCron AI Operations Engine — test and lint tooling
 #
 # Not needed to boot or serve the API; used by the AI-engine test suite and CI.
+# Lower bounds are the first releases without the advisories pip-audit
+# reported against the previous pins (pytest PYSEC-2026-1845, black
+# PYSEC-2024-48 / PYSEC-2026-2120 / PYSEC-2026-2121 / CVE-2026-114134).
+# cryptography and python-jose were removed: nothing in ai_engine imports
+# them, and python-jose (PYSEC-2026-4298) and its ecdsa dependency
+# (PYSEC-2026-1325) have no fixed release.
 
 # --- Testing ---
-pytest>=7.4.0,<8.0.0
-pytest-asyncio>=0.21.0,<1.0.0
-pytest-cov>=4.1.0,<5.0.0
+pytest>=9.0.3,<10.0.0
+pytest-asyncio>=1.2.0,<2.0.0
+pytest-cov>=6.0.0,<8.0.0
 
 # --- Formatting & static analysis ---
-black>=23.0.0,<24.0.0
+black>=26.10.1,<27.0.0
 isort>=5.12.0,<6.0.0
 flake8>=6.0.0,<7.0.0
 mypy>=1.5.0,<2.0.0
-
-# --- Security ---
-# cryptography 41 ships the cp37-abi3 manylinux aarch64 wheel, which CPython 3.13
-# accepts — no bump needed for 3.13/arm64.
-cryptography>=41.0.0,<42.0.0
-python-jose[cryptography]>=3.3.0,<4.0.0

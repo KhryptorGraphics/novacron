@@ -82,17 +82,27 @@ class TimeSeriesFeatureExtractor:
             # Return basic statistical features as fallback
             return self._extract_basic_features(df)
     
-    def _extract_custom_features(self, df: pd.DataFrame, column_id: str, 
+    def _extract_custom_features(self, df: pd.DataFrame, column_id: str,
                                column_sort: str) -> pd.DataFrame:
-        """Extract custom time-series features."""
-        
-        custom_features = {}
-        
-        # Get numeric columns (excluding ID and timestamp)
+        """Extract custom time-series features, one row per series id.
+
+        The rows are indexed like tsfresh's output so the two frames align
+        when concatenated column-wise.
+        """
         numeric_cols = df.select_dtypes(include=[np.number]).columns
         exclude_cols = {column_id, column_sort}
         feature_cols = [col for col in numeric_cols if col not in exclude_cols]
-        
+
+        rows: Dict[Any, Dict[str, float]] = {}
+        for series_id, group in df.sort_values(column_sort).groupby(column_id, sort=False):
+            rows[series_id] = self._series_custom_features(group, feature_cols)
+        return pd.DataFrame.from_dict(rows, orient='index')
+
+    @staticmethod
+    def _series_custom_features(df: pd.DataFrame, feature_cols: List[str]) -> Dict[str, float]:
+        """Custom features of one series (rows already in time order)."""
+        custom_features: Dict[str, float] = {}
+
         for col in feature_cols:
             if col not in df.columns or df[col].empty:
                 continue
@@ -136,7 +146,7 @@ class TimeSeriesFeatureExtractor:
                 else:
                     custom_features[f'{col}_cv'] = 0
         
-        return pd.DataFrame([custom_features])
+        return custom_features
     
     def _extract_basic_features(self, df: pd.DataFrame) -> pd.DataFrame:
         """Extract basic statistical features as fallback."""

@@ -65,7 +65,10 @@ class AnomalyDetectionModel(BaseMLModel):
         # Training decision_function range per detector. Request min/max
         # collapses a one-row detect to 0.5 and drops the detector score.
         self._detector_score_range: Dict[str, Tuple[float, float]] = {}
-        
+        # Score above which a row is an anomaly; fitted on labelled training
+        # data (best F1), 0.5 for unlabelled training.
+        self._decision_threshold: float = 0.5
+
         # Feature processing
         self._scaler: Optional[StandardScaler] = None
         self._feature_extractor = AnomalyFeatureExtractor()
@@ -146,6 +149,16 @@ class AnomalyDetectionModel(BaseMLModel):
             
             # Train statistical anomaly detectors
             self._train_statistical_detectors(X_train_scaled)
+
+            # With labels, place the decision threshold where the full
+            # ensemble (statistical detectors included) separates the
+            # training classes best, then re-measure on the held-out set.
+            if is_supervised:
+                self._decision_threshold = self._fit_threshold(
+                    self._score_scaled(X_train_scaled), np.asarray(y_train))
+                if X_val is not None and y_val is not None:
+                    metrics = self._classification_metrics(
+                        self._score_scaled(self._scaler.transform(X_val)), np.asarray(y_val))
             
             # Train anomaly type classifiers if supervised
             if is_supervised:
@@ -184,8 +197,31 @@ class AnomalyDetectionModel(BaseMLModel):
             Binary predictions (1 = anomaly, 0 = normal)
         """
         anomaly_scores = self.decision_function(X)
-        threshold = 0.5  # Could be tuned based on validation data
-        return (anomaly_scores > threshold).astype(int)
+        return (anomaly_scores > self._decision_threshold).astype(int)
+
+    @staticmethod
+    def _fit_threshold(scores: np.ndarray, labels: np.ndarray) -> float:
+        """Threshold with the best F1 on (scores, labels); 0.5 without positives."""
+        if labels.sum() == 0 or labels.sum() == len(labels):
+            return 0.5
+        candidates = np.unique(scores)
+        best, best_f1 = 0.5, -1.0
+        for threshold in candidates[:-1]:
+            f1 = f1_score(labels, (scores > threshold).astype(int), zero_division=0)
+            if f1 > best_f1:
+                best, best_f1 = float(threshold), f1
+        return best
+
+    def _classification_metrics(self, scores: np.ndarray, labels: np.ndarray) -> Dict[str, float]:
+        from sklearn.metrics import accuracy_score, precision_score, recall_score
+
+        predicted = (scores > self._decision_threshold).astype(int)
+        return {
+            'accuracy': accuracy_score(labels, predicted),
+            'precision': precision_score(labels, predicted, zero_division=0),
+            'recall': recall_score(labels, predicted, zero_division=0),
+            'f1_score': f1_score(labels, predicted, zero_division=0),
+        }
     
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
         """
@@ -216,10 +252,15 @@ class AnomalyDetectionModel(BaseMLModel):
         if not self.is_trained:
             raise ValueError("Model must be trained before making predictions")
         
-        # Extract features and preprocess
+        # Extract features and preprocess. Requests may carry fewer or more
+        # metrics than training did: align to the training columns.
         X_features = self._feature_extractor.extract_features(X)
+        X_features = X_features.reindex(columns=self._feature_names, fill_value=0.0)
         X_scaled = self._scaler.transform(X_features)
-        
+        return self._score_scaled(X_scaled)
+
+    def _score_scaled(self, X_scaled: np.ndarray) -> np.ndarray:
+        """Ensemble anomaly scores for already extracted and scaled rows."""
         # Get ensemble predictions. Optional detectors (autoencoder, LSTM)
         # are often absent. Divide by the weights that voted so a missing
         # detector does not shrink every anomaly score.
@@ -374,8 +415,8 @@ class AnomalyDetectionModel(BaseMLModel):
 
             self._autoencoder = AutoEncoder(
                 contamination=self._contamination_rate,
-                hidden_neurons=[128, 64, 32, 64, 128],
-                epochs=100,
+                hidden_neuron_list=[128, 64, 32, 64, 128],
+                epoch_num=100,
                 batch_size=32,
                 verbose=0
             )
@@ -399,8 +440,9 @@ class AnomalyDetectionModel(BaseMLModel):
         # Calculate validation metrics if available
         if is_supervised and X_val is not None and y_val is not None:
             self.mark_trained(self._isolation_forest)
+            # X_val is already extracted; score it without extracting again.
             X_val_scaled = self._scaler.transform(X_val)
-            val_predictions = self.predict(pd.DataFrame(X_val_scaled, columns=self._feature_names))
+            val_predictions = (self._score_scaled(X_val_scaled) > 0.5).astype(int)
             
             from sklearn.metrics import accuracy_score, precision_score, recall_score
             
@@ -617,6 +659,7 @@ class AnomalyDetectionModel(BaseMLModel):
             'feature_names': self._feature_names,
             'statistical_thresholds': self._statistical_thresholds,
             'detector_score_range': self._detector_score_range,
+            'decision_threshold': self._decision_threshold,
             'ensemble_weights': self._ensemble_weights,
             'contamination_rate': self._contamination_rate,
             'metadata': self.metadata.model_dump()
@@ -653,6 +696,7 @@ class AnomalyDetectionModel(BaseMLModel):
             for name, bounds in stored_ranges.items()
         }
         self._ensemble_weights = model_data['ensemble_weights']
+        self._decision_threshold = float(model_data.get('decision_threshold', 0.5))
         self._contamination_rate = model_data['contamination_rate']
         
         # Load LSTM model if available. Fall back to the sidecar next to this
