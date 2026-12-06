@@ -229,8 +229,10 @@ func NewHDE(config HDEConfig) (*HDE, error) {
 		}
 	}
 
-	// Start cleanup routine
-	go hde.cleanupLoop()
+	// Start cleanup routine. It gets the context directly: Stop clears
+	// hde.ctx, and reading the field from the goroutine raced that (a nil
+	// dereference when Stop ran before the goroutine's first select).
+	go hde.cleanupLoop(ctx)
 
 	return hde, nil
 }
@@ -831,14 +833,14 @@ func (hde *HDE) getCompressionLevel(tier CompressionLevel) int {
 	}
 }
 
-// cleanupLoop periodically cleans up old baselines and deltas
-func (hde *HDE) cleanupLoop() {
+// cleanupLoop periodically cleans up old baselines and deltas until ctx ends.
+func (hde *HDE) cleanupLoop(ctx context.Context) {
 	ticker := time.NewTicker(hde.config.CleanupInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-hde.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			hde.cleanup()

@@ -21,9 +21,12 @@ jest.mock('@/components/auth/AuthGuard', () => ({
   default: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 
-jest.mock('@/components/ui/use-toast', () => ({
-  useToast: () => ({ toast: jest.fn() }),
-}));
+// One stable toast function, like the real module: a new jest.fn() per
+// render would re-run every effect that lists toast as a dependency.
+jest.mock('@/components/ui/use-toast', () => {
+  const toast = jest.fn();
+  return { useToast: () => ({ toast }) };
+});
 
 jest.mock('next/navigation', () => ({
   useRouter: () => ({ replace: jest.fn(), push: jest.fn() }),

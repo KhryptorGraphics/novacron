@@ -86,7 +86,7 @@ item against the final code (`SecVerify.txt`).
 
 | Check | Result |
 |---|---|
-| Root module `go test -race ./...`, Postgres 17 + stripe-mock | 780 pass, 0 fail, 6 skip (with subtests); the skips need root |
+| Root module `go test -race ./...`, Postgres 17 + stripe-mock | 780 pass, 0 fail, 6 skip (with subtests): 3 `vm_lifecycle` subtests need root; 3 DB tests read `DB_TEST_URL` / `NOVACRON_TEST_DATABASE_URL`, unset in that run, and pass when set (CI sets both) |
 | backend/core `go test -short ./...` (ONNX Runtime 1.22.1) | 1531 pass, 0 fail, 28 skip |
 | backend/core non-short census (CoreFinish) | 1611 pass, 0 fail, 22 skip |
 | Privileged core tests (sudo, `unshare -rn`, delegated cgroup, Vault 1.21.4 PKI) | all pass |
@@ -95,12 +95,20 @@ item against the final code (`SecVerify.txt`).
 | ai-engine pytest (locked env; bootstrap again with torch present) | 95 pass; 6 pass |
 | Frontend: tsc, lint, Jest, build | 0 errors; 0 errors (108 warnings); 48 suites / 210 tests; ok |
 | Browser pass, production build vs real api-server | 34 routes as admin, 20 as viewer, 20 as operator: no error boundary, no hydration error, no unexpected console error or failed request; 48 theme x width cells (12 routes, light/dark, 1440/390): no sideways scroll |
-| CI on `e3f68850` | all 11 CI jobs, E2E (smoke + live stack), integration: success |
+| CI | all 11 CI jobs, E2E (smoke + live stack), integration: success on `e3f68850`; two flaky tests found on later runs and fixed (below) |
 | Two-node fabric harness under sudo, `FABRIC_REQUIRE_ALL=1 FABRIC_DRILL=1` | 28 pass, 0 fail, 0 skip |
 | Images (api, frontend, migrate) | build; api 80 MB uid 1000, frontend 332 MB; api `/health` healthy |
 | Compose | unfilled `.env.production.example` refused; filled copy validates with and without `--profile ai` |
 | Migrations 000023-000027 | up/down/up on Postgres 15 and 17 |
 | govulncheck, every Go module | no called vulnerabilities |
+
+**Flaky tests fixed after the first green CI run.** `network/dwcp`: the HDE
+cleanup goroutine read `hde.ctx`, which `Stop` sets to nil, so a Stop right
+after `NewHDE` could panic (seen once on arm64; `-race` reports it every time;
+`TestHDEStopRightAfterNew`). Jest: twelve tests mocked `useToast` with a new
+`jest.fn()` per render, so components whose effects depend on `toast` reloaded
+in a loop and `TwoFactorSettings` failed about one run in three; the mocks now
+return one stable function, like the real module (0 failures in 10 runs).
 
 **Load and resilience** (`scripts/perf`, `PerfDrills.txt`; shared host, load
 8-52, so small differences are noise): the admin VM list at 200 req/s went
