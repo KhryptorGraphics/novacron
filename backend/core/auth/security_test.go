@@ -454,6 +454,32 @@ func TestSecurityManagerOAuth2CallbackCreatesNewGitHubUser(t *testing.T) {
 	}
 }
 
+// The allow-internal policy matches private addresses on both ends only; a
+// public or unparsable address on either side must not match it.
+func TestZeroTrustPrivateNetworksSelector(t *testing.T) {
+	zt := NewZeroTrustNetworkService(NewInMemoryAuditService(), NewEncryptionService(DefaultEncryptionConfig()))
+	selector := NetworkPolicySelector{PrivateNetworks: true}
+	cases := []struct {
+		src, dst string
+		want     bool
+	}{
+		{"10.1.2.3", "192.168.4.5", true},
+		{"172.16.0.9", "172.31.255.1", true},
+		{"fd00::1", "fd12:3456::7", true},
+		{"172.32.0.1", "10.0.0.1", false},
+		{"8.8.8.8", "10.0.0.1", false},
+		{"10.0.0.1", "2001:4860::8888", false},
+		{"not-an-ip", "10.0.0.1", false},
+	}
+	for _, c := range cases {
+		conn := &NetworkConnection{SourceIP: c.src, DestinationIP: c.dst}
+		got := zt.evaluateSelector(selector, conn, "source") && zt.evaluateSelector(selector, conn, "destination")
+		if got != c.want {
+			t.Errorf("%s -> %s matched = %v, want %v", c.src, c.dst, got, c.want)
+		}
+	}
+}
+
 // Test Zero Trust Network Service
 func TestZeroTrustNetworkService(t *testing.T) {
 	auditService := NewInMemoryAuditService()

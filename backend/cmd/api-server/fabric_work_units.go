@@ -904,21 +904,24 @@ func storeWorkUnitArtifactAtHash(storagePath, expectedHash string, source io.Rea
 	if expectedHash != "" && sha256Hex != expectedHash {
 		return "", 0, false, errWorkUnitArtifactHashMismatch
 	}
-	destination, err := workUnitArtifactPath(storagePath, sha256Hex)
+	// The cache entry is replaced through an os.Root opened on the cache
+	// directory, so no name can resolve outside it.
+	cache, err := os.OpenRoot(workUnitArtifactDir(storagePath))
 	if err != nil {
-		return "", 0, false, err
+		return "", 0, false, fmt.Errorf("open artifact cache: %w", err)
 	}
-	if _, err := os.Lstat(destination); err == nil {
+	defer cache.Close()
+	if _, err := cache.Lstat(sha256Hex); err == nil {
 		if existingSize, verifyErr := verifyWorkUnitArtifact(storagePath, sha256Hex); verifyErr == nil && existingSize == size {
 			return sha256Hex, size, true, nil
 		}
-		if err := os.Remove(destination); err != nil && !os.IsNotExist(err) {
+		if err := cache.Remove(sha256Hex); err != nil && !os.IsNotExist(err) {
 			return "", 0, false, fmt.Errorf("replace corrupt cached artifact: %w", err)
 		}
 	} else if !os.IsNotExist(err) {
 		return "", 0, false, fmt.Errorf("inspect artifact cache: %w", err)
 	}
-	if err := os.Rename(tempPath, destination); err != nil {
+	if err := cache.Rename(filepath.Base(tempPath), sha256Hex); err != nil {
 		return "", 0, false, fmt.Errorf("commit artifact cache file: %w", err)
 	}
 	keepTemp = true

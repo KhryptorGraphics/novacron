@@ -30,15 +30,18 @@ type NetworkPolicy struct {
 
 // NetworkPolicySelector defines network policy selectors
 type NetworkPolicySelector struct {
-	TenantIDs  []string          `json:"tenant_ids,omitempty"`
-	UserIDs    []string          `json:"user_ids,omitempty"`
-	Roles      []string          `json:"roles,omitempty"`
-	Services   []string          `json:"services,omitempty"`
-	Namespaces []string          `json:"namespaces,omitempty"`
-	IPRanges   []string          `json:"ip_ranges,omitempty"`
-	Domains    []string          `json:"domains,omitempty"`
-	Labels     map[string]string `json:"labels,omitempty"`
-	Any        bool              `json:"any,omitempty"`
+	TenantIDs  []string `json:"tenant_ids,omitempty"`
+	UserIDs    []string `json:"user_ids,omitempty"`
+	Roles      []string `json:"roles,omitempty"`
+	Services   []string `json:"services,omitempty"`
+	Namespaces []string `json:"namespaces,omitempty"`
+	IPRanges   []string `json:"ip_ranges,omitempty"`
+	// PrivateNetworks matches private addresses as net.IP.IsPrivate defines
+	// them (RFC 1918 IPv4 and RFC 4193 IPv6 unique-local).
+	PrivateNetworks bool              `json:"private_networks,omitempty"`
+	Domains         []string          `json:"domains,omitempty"`
+	Labels          map[string]string `json:"labels,omitempty"`
+	Any             bool              `json:"any,omitempty"`
 }
 
 // NetworkPolicyAction defines policy actions
@@ -517,6 +520,16 @@ func (z *ZeroTrustNetworkService) evaluateSelector(selector NetworkPolicySelecto
 			ip = conn.DestinationIP
 		}
 		if !z.ipInRanges(ip, selector.IPRanges) {
+			return false
+		}
+	}
+
+	if selector.PrivateNetworks {
+		ip := conn.SourceIP
+		if side == "destination" {
+			ip = conn.DestinationIP
+		}
+		if parsed := net.ParseIP(ip); parsed == nil || !parsed.IsPrivate() {
 			return false
 		}
 	}

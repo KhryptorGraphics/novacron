@@ -129,7 +129,7 @@ jobs:
       - name: Migrate and seed Postgres
         run: |
           # Release tarball checked against the SHA-256 in that release's sha256sum.txt.
-          curl -fsSL -o "$RUNNER_TEMP/migrate.tar.gz" \
+          curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 -o "$RUNNER_TEMP/migrate.tar.gz" \
             "https://github.com/golang-migrate/migrate/releases/download/${MIGRATE_VERSION}/migrate.linux-amd64.tar.gz"
           echo "${MIGRATE_SHA256}  $RUNNER_TEMP/migrate.tar.gz" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/migrate"

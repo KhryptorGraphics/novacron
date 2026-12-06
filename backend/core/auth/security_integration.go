@@ -487,13 +487,9 @@ func setupDefaultNetworkPolicies(ztService *ZeroTrustNetworkService) error {
 		Description: "Allow communication between internal services",
 		Enabled:     true,
 		Priority:    50,
-		Source: NetworkPolicySelector{
-			IPRanges: []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"},
-		},
-		Destination: NetworkPolicySelector{
-			IPRanges: []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"},
-		},
-		Action: NetworkPolicyAllow,
+		Source:      NetworkPolicySelector{PrivateNetworks: true},
+		Destination: NetworkPolicySelector{PrivateNetworks: true},
+		Action:      NetworkPolicyAllow,
 		Protocols: []NetworkProtocol{
 			{Protocol: "TCP", Ports: []int{80, 443, 8080, 8090, 8091}},
 			{Protocol: "UDP", Ports: []int{53}}, // DNS
