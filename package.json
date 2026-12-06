@@ -20,7 +20,7 @@
 		"build": "npm run build:frontend && npm run build:backend"
 	},
 	"devDependencies": {
-		"@playwright/test": "1.63.0",
+		"@playwright/test": "1.65.2",
 		"@types/node": "20.19.24",
 		"typescript": "5.9.3"
 	},
