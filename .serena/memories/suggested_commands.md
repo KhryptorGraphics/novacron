@@ -31,11 +31,9 @@ npm run test:coverage
 
 ## Full Stack Development
 ```bash
-# Start both backend and frontend (Windows)
-.\start_development.ps1
-
-# Start both backend and frontend (Linux/macOS)
-./start_development.sh
+# Start the backend (api-server on :8090) and the frontend (:8092) in two terminals
+make serve
+cd frontend && npm run dev
 
 # Docker development
 docker-compose -f docker-compose.dev.yml up

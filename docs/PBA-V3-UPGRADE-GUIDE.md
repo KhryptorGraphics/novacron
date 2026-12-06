@@ -334,7 +334,7 @@ python test_bandwidth_predictor_v3.py
 
 ## References
 
-- [DWCP v3 Overview](DWCP-V3-QUICK-START.md)
+- [DWCP v3 Overview](archive/reports/docs/DWCP-V3-QUICK-START.md)
 - [LSTM Architecture](https://www.tensorflow.org/guide/keras/rnn)
 - [ONNX Runtime](https://onnxruntime.ai/)
 - [Feature Flags](../backend/core/network/dwcp/upgrade/feature_flags.go)

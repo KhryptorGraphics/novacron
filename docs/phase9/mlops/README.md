@@ -192,7 +192,7 @@ response, err := store.GetOnlineFeatures(ctx, request)
   - API reference
   - Best practices
 
-- [Delivery Summary](./PHASE9_AGENT3_MLOPS_SUMMARY.md) - 1,200+ lines
+- [Delivery Summary](../../archive/reports/docs/phase9/mlops/PHASE9_AGENT3_MLOPS_SUMMARY.md) - 1,200+ lines
   - Technical specs
   - Example use cases
   - Integration guide

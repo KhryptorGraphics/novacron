@@ -165,5 +165,5 @@ fmt.Printf("Prediction enabled: %v\n",
 ## 📚 References
 
 - **Full Guide**: [PBA-V3-UPGRADE-GUIDE.md](PBA-V3-UPGRADE-GUIDE.md)
-- **Implementation**: [PBA-V3-IMPLEMENTATION-SUMMARY.md](PBA-V3-IMPLEMENTATION-SUMMARY.md)
-- **DWCP v3**: [DWCP-V3-QUICK-START.md](DWCP-V3-QUICK-START.md)
+- **Implementation**: [PBA-V3-IMPLEMENTATION-SUMMARY.md](archive/reports/docs/PBA-V3-IMPLEMENTATION-SUMMARY.md)
+- **DWCP v3**: [DWCP-V3-QUICK-START.md](archive/reports/docs/DWCP-V3-QUICK-START.md)

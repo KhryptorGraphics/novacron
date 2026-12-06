@@ -316,7 +316,7 @@ mode_detection:
 ### For Datacenter Deployments
 1. ✅ Verify RDMA working: `ibv_devices`
 2. ✅ Tune for performance: [DWCP_V3_PERFORMANCE_TUNING.md](/docs/DWCP_V3_PERFORMANCE_TUNING.md)
-3. ✅ Set up monitoring: [DWCP_V3_OPERATIONS.md](/docs/DWCP_V3_OPERATIONS.md)
+3. ✅ Set up monitoring: [DWCP_V3_OPERATIONS.md](archive/reports/docs/DWCP_V3_OPERATIONS.md)
 
 ### For Internet Deployments
 1. ✅ Enable BBR: `sudo sysctl net.ipv4.tcp_congestion_control=bbr`
@@ -325,8 +325,8 @@ mode_detection:
 
 ### For Hybrid Deployments
 1. ✅ Calibrate mode detection: [DWCP_V3_ARCHITECTURE.md](/docs/DWCP_V3_ARCHITECTURE.md)
-2. ✅ Enable gradual rollout: [UPGRADE_GUIDE_V1_TO_V3.md](/docs/UPGRADE_GUIDE_V1_TO_V3.md)
-3. ✅ Monitor mode transitions: [DWCP_V3_OPERATIONS.md](/docs/DWCP_V3_OPERATIONS.md)
+2. ✅ Enable gradual rollout: [UPGRADE_GUIDE_V1_TO_V3.md](archive/reports/docs/UPGRADE_GUIDE_V1_TO_V3.md)
+3. ✅ Monitor mode transitions: [DWCP_V3_OPERATIONS.md](archive/reports/docs/DWCP_V3_OPERATIONS.md)
 
 ---
 
@@ -368,9 +368,9 @@ dwcp ml retrain --component=compression-selector
 
 - **Architecture**: [DWCP_V3_ARCHITECTURE.md](/docs/DWCP_V3_ARCHITECTURE.md)
 - **API Reference**: [DWCP_V3_API_REFERENCE.md](/docs/DWCP_V3_API_REFERENCE.md)
-- **Operations**: [DWCP_V3_OPERATIONS.md](/docs/DWCP_V3_OPERATIONS.md)
+- **Operations**: [DWCP_V3_OPERATIONS.md](archive/reports/docs/DWCP_V3_OPERATIONS.md)
 - **Performance**: [DWCP_V3_PERFORMANCE_TUNING.md](/docs/DWCP_V3_PERFORMANCE_TUNING.md)
-- **Upgrade Guide**: [UPGRADE_GUIDE_V1_TO_V3.md](/docs/UPGRADE_GUIDE_V1_TO_V3.md)
+- **Upgrade Guide**: [UPGRADE_GUIDE_V1_TO_V3.md](archive/reports/docs/UPGRADE_GUIDE_V1_TO_V3.md)
 
 ---
 

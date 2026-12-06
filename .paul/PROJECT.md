@@ -26,7 +26,7 @@ Users run distributed VMs across internet-connected nodes that self-organize by 
 - [x] ML-based predictive scaling — backend/core/ml/
 - [x] KVM/libvirt hypervisor integration — backend/core/hypervisor/
 - [x] Multi-cloud federation — backend/core/federation/
-- [x] Backup system with CBT — backend/core/backup/
+- [x] VM disk backups (full copy, guest paused; restore on the node holding the file) — backend/cmd/api-server/vm_backups.go
 - [x] SDN/Network management — backend/core/network/
 - [x] Monitoring system — backend/core/monitoring/
 - [x] Auth system (JWT, OAuth2, 2FA, RBAC) — backend/core/auth/
