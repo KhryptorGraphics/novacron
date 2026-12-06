@@ -22,6 +22,25 @@ IMAGE = re.compile(r"^[A-Za-z0-9._-]+$")
 HOST = re.compile(r"^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?)$" )
 
 
+def inventory_file(value):
+    """Resolve --inventory to an existing regular file (symlinks followed).
+
+    The operator may validate a draft inventory anywhere, so no root is
+    imposed; directories, FIFOs and devices are refused."""
+    path = Path(value).resolve()
+    if not path.is_file():
+        raise ValueError(f"inventory {path} is not a regular file")
+    return path
+
+
+def render_dir(value):
+    """Resolve render-all --out: created when absent, otherwise a directory."""
+    path = Path(value).resolve()
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"--out {path} exists and is not a directory")
+    return path
+
+
 def load(path):
     try:
         with open(path, encoding="utf-8") as stream:
@@ -504,7 +523,7 @@ def main():
     p=sub.add_parser("render-all"); p.add_argument("--out",required=True)
     args=parser.parse_args()
     try:
-        data=load(args.inventory)
+        data=load(inventory_file(args.inventory))
         if args.command=="validate":
             errors,warnings=validate(data)
             for warning in warnings: print("WARN " + warning)
@@ -534,7 +553,7 @@ def main():
             if not args.all and not args.vm: raise ValueError("place requires VM or --all")
             place_cli(data,args)
         elif args.command=="render-all":
-            out=Path(args.out); out.mkdir(parents=True,exist_ok=True)
+            out=render_dir(args.out); out.mkdir(parents=True,exist_ok=True)
             for n in nodes_of(data):
                 d=out/n["name"]; d.mkdir(parents=True,exist_ok=True)
                 (d/"wg0.conf").write_text(render_wg(data,n["name"]),encoding="utf-8")

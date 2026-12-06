@@ -28,6 +28,12 @@ from ..utils.clock import utc_now, utc_now_naive
 logger = logging.getLogger(__name__)
 
 
+def _one_line(value: Any) -> str:
+    """Render a request-supplied value for a log line without CR or LF, so a
+    caller cannot forge extra log records."""
+    return str(value).replace("\r", " ").replace("\n", " ")
+
+
 class PlacementCandidate(NamedTuple):
     """Represents a potential VM placement option."""
     node_id: str
@@ -600,7 +606,8 @@ class WorkloadPlacementService:
                 candidates.append(candidate)
                 
             except Exception as e:
-                logger.warning(f"Failed to evaluate node {node.get('node_id')}: {str(e)}")
+                logger.warning("Failed to evaluate node %s: %s",
+                               _one_line(node.get('node_id')), _one_line(e))
                 continue
         
         # Sort candidates by score (descending)

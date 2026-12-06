@@ -1,9 +1,15 @@
 #!/usr/bin/python3
 import base64
 import copy
+import contextlib
+import io
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "libexec"))
 import inventory
@@ -214,6 +220,34 @@ class InventoryValidationTests(unittest.TestCase):
         self.assertEqual(values["P2P_MIG_PORT_MASK"], "0xffc0")
         for value in values.values():
             self.assertRegex(str(value), r"^[A-Za-z0-9_.:/@%+,=?&~-]*$")
+
+
+class CommandLinePathTests(unittest.TestCase):
+    def run_cli(self, *argv):
+        err = io.StringIO()
+        with mock.patch.object(sys, "argv", ["inventory.py", *argv]), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            return inventory.main(), err.getvalue()
+
+    def test_inventory_must_be_a_regular_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad in (tmp, str(Path(tmp) / "missing.yaml")):
+                code, err = self.run_cli("--inventory", bad, "validate")
+                self.assertEqual(code, 1)
+                self.assertIn("is not a regular file", err)
+
+    def test_render_all_writes_under_resolved_out_and_refuses_a_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            inv = Path(tmp) / "inventory.yaml"
+            inv.write_text(yaml.safe_dump(base_inventory()), encoding="utf-8")
+            out = Path(tmp) / "x" / ".." / "rendered"
+            code, err = self.run_cli("--inventory", str(inv), "render-all", "--out", str(out))
+            self.assertEqual((code, err), (0, ""))
+            self.assertTrue((Path(tmp) / "rendered" / "node-a" / "wg0.conf").is_file())
+            self.assertTrue((Path(tmp) / "rendered" / "node-b" / "node.env").is_file())
+            code, err = self.run_cli("--inventory", str(inv), "render-all", "--out", str(inv))
+            self.assertEqual(code, 1)
+            self.assertIn("is not a directory", err)
 
 
 if __name__ == "__main__":

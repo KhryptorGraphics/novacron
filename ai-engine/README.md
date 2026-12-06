@@ -31,7 +31,7 @@ The image (`ai-engine/Dockerfile`) runs `python -m ai_engine.api.main` as uid
 
 ```bash
 python -m ai_engine.bootstrap                     # writes to ML_MODEL_STORAGE_PATH
-python -m ai_engine.bootstrap --model-dir /tmp/models --samples 1500 --services failure,anomaly
+ML_MODEL_STORAGE_PATH=/tmp/models python -m ai_engine.bootstrap --samples 1500 --services failure,anomaly
 ```
 
 This trains one model per service on deterministic synthetic telemetry (hot,

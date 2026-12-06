@@ -293,7 +293,7 @@ jobs:
         run: npm ci --ignore-scripts
 
       - name: Type-check
-        run: npx tsc --noEmit
+        run: npx --no-install tsc --noEmit
 
       - name: Run the full Jest suite
         env:
@@ -344,8 +344,10 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Python SDK (pytest)
         working-directory: sdk/python
+        # The lock holds the runtime and test dependencies; `python -m pytest`
+        # imports the SDK from this directory, so the package is not built.
         run: |
-          python -m pip install '.[test]'
+          python -m pip install --require-hashes --only-binary :all: -r requirements-test.lock
           python -m pytest
 
   ai-engine:

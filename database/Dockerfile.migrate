@@ -1,4 +1,4 @@
-FROM golang:1.27-alpine
+FROM alpine:3.24.4
 
 # Install required packages
 RUN apk add --no-cache \
@@ -6,9 +6,23 @@ RUN apk add --no-cache \
     bash \
     make
 
-# Install golang-migrate at an exact version (resolved through that release's
-# go.sum, so every dependency is fixed too)
-RUN go install -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@v4.20.1
+# golang-migrate at an exact version: the release tarball for the build
+# architecture, checked against the SHA-256 published in that release's
+# sha256sum.txt. The release binary includes the postgres driver.
+ARG TARGETARCH
+RUN set -eu; \
+    version=v4.20.1; \
+    arch="${TARGETARCH:-$(apk --print-arch)}"; \
+    case "$arch" in \
+      amd64|x86_64) arch=amd64; sum=b1e13121d4178b7804a9fb29dca62d57b732390f7e5ae33f2cd65e9b192e1bd4 ;; \
+      arm64|aarch64) arch=arm64; sum=03ea70d9ba535b68fe03602120d1856a567cd0fa2fbca3748ba8070e9d4b8f60 ;; \
+      *) echo "no pinned golang-migrate checksum for architecture $arch" >&2; exit 1 ;; \
+    esac; \
+    wget -q -O /tmp/migrate.tar.gz "https://github.com/golang-migrate/migrate/releases/download/${version}/migrate.linux-${arch}.tar.gz"; \
+    echo "${sum}  /tmp/migrate.tar.gz" | sha256sum -c -; \
+    tar -xzof /tmp/migrate.tar.gz -C /usr/local/bin migrate; \
+    rm /tmp/migrate.tar.gz; \
+    migrate -version
 
 # Set working directory
 WORKDIR /app

@@ -6,7 +6,11 @@ deterministic synthetic telemetry, so the engine can serve predictions until
 models trained on real history replace them::
 
     python -m ai_engine.bootstrap                  # ML_MODEL_STORAGE_PATH
-    python -m ai_engine.bootstrap --model-dir /tmp/models --samples 1500
+    ML_MODEL_STORAGE_PATH=/tmp/models python -m ai_engine.bootstrap --samples 1500
+
+``--model-dir`` must be ML_MODEL_STORAGE_PATH or a directory inside it: the
+engine loads models only from ML_MODEL_STORAGE_PATH, so to write elsewhere set
+that variable for both this command and the engine.
 
 The engine loads model files at startup; restart it afterwards. The synthetic
 data encodes plausible relations (hot, error-prone nodes fail; idle VMs are
@@ -223,13 +227,35 @@ def train_all(
     return results
 
 
+def resolve_model_dir(requested: Optional[str], model_root: str) -> Path:
+    """Return the directory to write models to, confined to the model root.
+
+    `requested` (``--model-dir``) is resolved against the working directory
+    and must be `model_root` itself or a directory below it; symlinks and
+    ``..`` cannot lead outside. Raises ValueError otherwise.
+    """
+    root = Path(model_root).resolve()
+    if requested is None:
+        target = root
+    else:
+        target = Path(requested).resolve()
+        if target != root and not target.is_relative_to(root):
+            raise ValueError(f"--model-dir {target} is outside the model root {root} "
+                             "(ML_MODEL_STORAGE_PATH); set ML_MODEL_STORAGE_PATH to "
+                             "write models elsewhere")
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"model directory {target} exists and is not a directory")
+    return target
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m ai_engine.bootstrap",
         description="Train every engine model on synthetic telemetry and save it.",
     )
     parser.add_argument("--model-dir", default=None,
-                        help="model directory (default: ML_MODEL_STORAGE_PATH)")
+                        help="model directory: ML_MODEL_STORAGE_PATH (the default) "
+                             "or a directory inside it")
     parser.add_argument("--samples", type=int, default=2000,
                         help="rows generated per model (default 2000, minimum 200)")
     parser.add_argument("--seed", type=int, default=42, help="random seed (default 42)")
@@ -244,8 +270,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.samples < 200:
         parser.error("--samples must be at least 200")
 
+    try:
+        model_dir = resolve_model_dir(args.model_dir, get_settings().ml.model_storage_path)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
-    model_dir = Path(args.model_dir or get_settings().ml.model_storage_path)
     results = train_all(model_dir, args.samples, args.seed, services)
     for name, result in results.items():
         metrics = ", ".join(f"{k}={v:.3f}" for k, v in sorted(result["metrics"].items()))

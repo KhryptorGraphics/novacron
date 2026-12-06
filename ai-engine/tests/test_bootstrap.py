@@ -137,3 +137,45 @@ def test_resource_model_recommends_for_idle_oversized_vm(model_dir):
     assert json.loads(json.dumps(body)) == body
     assert body["action"]
     assert 0.0 <= body["confidence"] <= 1.0
+
+
+def test_model_dir_is_confined_to_the_model_root(tmp_path):
+    root = tmp_path / "models"
+    root.mkdir()
+    (root / "staging").mkdir()
+    (tmp_path / "outside").mkdir()
+    (root / "escape").symlink_to(tmp_path / "outside")
+    (root / "file.joblib").write_text("x")
+
+    assert bootstrap.resolve_model_dir(None, str(root)) == root.resolve()
+    assert bootstrap.resolve_model_dir(str(root / "staging"), str(root)) == (root / "staging").resolve()
+    assert bootstrap.resolve_model_dir(str(root / "new"), str(root)) == (root / "new").resolve()
+    for bad in (str(tmp_path / "outside"), str(root / ".." / "outside"), str(root / "escape"),
+                str(root / "file.joblib")):
+        with pytest.raises(ValueError):
+            bootstrap.resolve_model_dir(bad, str(root))
+
+
+def test_cli_refuses_model_dir_outside_the_model_root(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "models"
+    monkeypatch.setenv("ML_MODEL_STORAGE_PATH", str(root))
+    with pytest.raises(SystemExit):
+        bootstrap.main(["--model-dir", str(tmp_path / "elsewhere"), "--services", "failure"])
+    assert "outside the model root" in capsys.readouterr().err
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def test_placement_failure_log_is_one_line(model_dir, caplog):
+    async def run():
+        service = await _loaded(WorkloadPlacementService, model_dir)
+        workload = {"workload_id": "w1", "cpu_cores": 4, "memory_gb": 8,
+                    "storage_gb": 100, "workload_type": "web_server"}
+        nodes = [{"node_id": "n1\nCRITICAL forged record\r", "cpu_cores_available": object(),
+                  "memory_available": 256, "storage_available": 4000}]
+        return await service.optimize_placement(workload, nodes)
+
+    with caplog.at_level("WARNING", logger="ai_engine.core.workload_optimizer"):
+        assert asyncio.run(run()) == []
+    messages = [r.getMessage() for r in caplog.records if "Failed to evaluate node" in r.getMessage()]
+    assert messages and all("\n" not in m and "\r" not in m for m in messages)
+    assert "n1 CRITICAL forged record" in messages[0]

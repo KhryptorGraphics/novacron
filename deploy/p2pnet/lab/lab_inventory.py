@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Build the deterministic three-node test inventory from real guest public keys."""
 import argparse
+import os
 import pathlib
 import sys
 
@@ -100,15 +101,36 @@ def inventory(keys_dir: pathlib.Path) -> dict:
     }
 
 
-def main() -> int:
+def lab_dir() -> pathlib.Path:
+    """The lab working directory, chosen exactly as lab.sh chooses it."""
+    configured = os.environ.get("P2PNET_LAB_DIR") or pathlib.Path.home() / ".cache" / "p2pnet-lab"
+    return pathlib.Path(configured).resolve()
+
+
+def inside_lab(value: str, lab: pathlib.Path, what: str) -> pathlib.Path:
+    """Resolve an argument and refuse it unless it lies inside the lab directory."""
+    path = pathlib.Path(value).resolve()
+    if not path.is_relative_to(lab):
+        raise ValueError(f"{what} {path} is outside the lab directory {lab} (P2PNET_LAB_DIR)")
+    return path
+
+
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--keys-dir", type=pathlib.Path, required=True)
-    parser.add_argument("--output", type=pathlib.Path, required=True)
-    args = parser.parse_args()
+    parser.add_argument("--keys-dir", required=True)
+    parser.add_argument("--output", required=True)
+    args = parser.parse_args(argv)
     try:
-        data = inventory(args.keys_dir)
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+        lab = lab_dir()
+        keys_dir = inside_lab(args.keys_dir, lab, "--keys-dir")
+        if not keys_dir.is_dir():
+            raise ValueError(f"--keys-dir {keys_dir} is not a directory")
+        output = inside_lab(args.output, lab, "--output")
+        if output.is_dir():
+            raise ValueError(f"--output {output} is a directory")
+        data = inventory(keys_dir)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     except (OSError, ValueError, yaml.YAMLError) as error:
         print(f"lab_inventory: {error}", file=sys.stderr)
         return 1
