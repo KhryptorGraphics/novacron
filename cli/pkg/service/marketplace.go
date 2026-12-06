@@ -22,8 +22,8 @@ func NewMarketplaceService(client *api.Client) *MarketplaceService {
 	return &MarketplaceService{client: client}
 }
 
-// ListOffers returns the active offers of active operators, narrowed and
-// ordered by the filter.
+// ListOffers returns every active offer of active operators, narrowed and
+// ordered by the filter, reading every page.
 func (s *MarketplaceService) ListOffers(ctx context.Context, filter api.MarketplaceOfferFilter) ([]api.MarketplaceOffer, error) {
 	query := url.Values{}
 	if filter.Arch != "" {
@@ -33,14 +33,12 @@ func (s *MarketplaceService) ListOffers(ctx context.Context, filter api.Marketpl
 		query.Set("sort", filter.Sort)
 	}
 
-	var out struct {
-		Offers []api.MarketplaceOffer `json:"offers"`
-	}
-	if err := s.client.Get(ctx, withQuery(marketplaceBase+"/offers", query), &out); err != nil {
+	offers, err := listAll[api.MarketplaceOffer](ctx, s.client, marketplaceBase+"/offers", query, "offers", listPageLimit)
+	if err != nil {
 		return nil, fmt.Errorf("failed to list offers: %w", err)
 	}
 
-	return out.Offers, nil
+	return offers, nil
 }
 
 // CreateOrder buys a KVM guest on an offer. The call returns once the guest
@@ -56,21 +54,19 @@ func (s *MarketplaceService) CreateOrder(ctx context.Context, req api.Marketplac
 
 // ListOrders returns the caller's purchases (role "buyer" or empty) or the
 // orders placed on the caller's offers (role "operator"), each with its live
-// VM state.
+// VM state, reading every page.
 func (s *MarketplaceService) ListOrders(ctx context.Context, role string) ([]api.MarketplaceOrder, error) {
 	query := url.Values{}
 	if role != "" {
 		query.Set("role", role)
 	}
 
-	var out struct {
-		Orders []api.MarketplaceOrder `json:"orders"`
-	}
-	if err := s.client.Get(ctx, withQuery(marketplaceBase+"/orders", query), &out); err != nil {
+	orders, err := listAll[api.MarketplaceOrder](ctx, s.client, marketplaceBase+"/orders", query, "orders", listPageLimit)
+	if err != nil {
 		return nil, fmt.Errorf("failed to list orders: %w", err)
 	}
 
-	return out.Orders, nil
+	return orders, nil
 }
 
 // CancelOrder deletes an active order's guest and ends the order.
@@ -92,12 +88,4 @@ func (s *MarketplaceService) Earnings(ctx context.Context) (*api.MarketplaceEarn
 	}
 
 	return &out, nil
-}
-
-// withQuery appends an encoded query string when there is one.
-func withQuery(path string, query url.Values) string {
-	if len(query) == 0 {
-		return path
-	}
-	return path + "?" + query.Encode()
 }

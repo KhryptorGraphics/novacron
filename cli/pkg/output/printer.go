@@ -19,10 +19,10 @@ import (
 type Format string
 
 const (
-	FormatTable Format = "table"
-	FormatJSON  Format = "json"
-	FormatYAML  Format = "yaml"
-	FormatWide  Format = "wide"
+	FormatTable  Format = "table"
+	FormatJSON   Format = "json"
+	FormatYAML   Format = "yaml"
+	FormatWide   Format = "wide"
 	FormatCustom Format = "custom"
 )
 
@@ -45,8 +45,8 @@ func GetFormat() Format {
 
 // Printer handles output formatting
 type Printer struct {
-	format Format
-	writer io.Writer
+	format  Format
+	writer  io.Writer
 	noColor bool
 }
 
@@ -97,7 +97,7 @@ func (p *Printer) printYAML(data interface{}) error {
 func (p *Printer) printTable(data interface{}) error {
 	// Handle different data types
 	v := reflect.ValueOf(data)
-	
+
 	switch v.Kind() {
 	case reflect.Slice, reflect.Array:
 		return p.printSliceTable(v)
@@ -131,7 +131,7 @@ func (p *Printer) printSliceTable(v reflect.Value) error {
 
 	// Create table
 	table := tablewriter.NewWriter(p.writer)
-	
+
 	// Configure table style
 	table.SetBorder(false)
 	table.SetHeaderLine(false)
@@ -156,7 +156,7 @@ func (p *Printer) printSliceTable(v reflect.Value) error {
 // printStructTable prints a struct as a table
 func (p *Printer) printStructTable(v reflect.Value) error {
 	table := tablewriter.NewWriter(p.writer)
-	
+
 	// Configure table style
 	table.SetBorder(false)
 	table.SetHeaderLine(false)
@@ -171,7 +171,7 @@ func (p *Printer) printStructTable(v reflect.Value) error {
 	for i := 0; i < v.NumField(); i++ {
 		field := t.Field(i)
 		value := v.Field(i)
-		
+
 		// Skip unexported fields
 		if !field.IsExported() {
 			continue
@@ -188,7 +188,7 @@ func (p *Printer) printStructTable(v reflect.Value) error {
 
 		// Format value
 		valueStr := p.formatValue(value.Interface())
-		
+
 		table.Append([]string{name, valueStr})
 	}
 
@@ -199,7 +199,7 @@ func (p *Printer) printStructTable(v reflect.Value) error {
 // printMapTable prints a map as a table
 func (p *Printer) printMapTable(v reflect.Value) error {
 	table := tablewriter.NewWriter(p.writer)
-	
+
 	// Configure table style
 	table.SetBorder(false)
 	table.SetHeaderLine(false)
@@ -224,10 +224,10 @@ func (p *Printer) printMapTable(v reflect.Value) error {
 // getStructHeaders gets headers from a struct type
 func (p *Printer) getStructHeaders(t reflect.Type) []string {
 	var headers []string
-	
+
 	for i := 0; i < t.NumField(); i++ {
 		field := t.Field(i)
-		
+
 		// Skip unexported fields
 		if !field.IsExported() {
 			continue

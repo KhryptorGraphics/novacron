@@ -141,29 +141,21 @@ func (s *FabricService) UsageSummary(ctx context.Context, orgID string) (*api.Fa
 }
 
 // ListInvoices returns the caller's (or, for admins with orgID set, that
-// org's) invoices, newest first. An empty status asks for every status.
+// org's) invoices, newest first, reading every page. An empty status asks for
+// every status.
 func (s *FabricService) ListInvoices(ctx context.Context, orgID, status string) ([]api.FabricInvoice, error) {
-	path := "/api/billing/invoices"
-	query := ""
+	query := url.Values{}
 	if orgID != "" {
-		query += "org_id=" + url.QueryEscape(orgID)
+		query.Set("org_id", orgID)
 	}
 	if status != "" {
-		if query != "" {
-			query += "&"
-		}
-		query += "status=" + url.QueryEscape(status)
+		query.Set("status", status)
 	}
-	if query != "" {
-		path += "?" + query
-	}
-	var out struct {
-		Invoices []api.FabricInvoice `json:"invoices"`
-	}
-	if err := s.client.Get(ctx, path, &out); err != nil {
+	invoices, err := listAll[api.FabricInvoice](ctx, s.client, "/api/billing/invoices", query, "invoices", listPageLimit)
+	if err != nil {
 		return nil, fmt.Errorf("failed to list invoices: %w", err)
 	}
-	return out.Invoices, nil
+	return invoices, nil
 }
 
 func fabricJobPath(id string) string {

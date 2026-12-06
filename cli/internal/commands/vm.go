@@ -2,443 +2,318 @@ package commands
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"os"
-	"strings"
+	"io"
 	"time"
 
 	"github.com/novacron/cli/pkg/api"
-	"github.com/novacron/cli/pkg/config"
-	"github.com/novacron/cli/pkg/output"
 	"github.com/novacron/cli/pkg/service"
 	"github.com/spf13/cobra"
 )
 
-// NewVMCommand creates the VM command
+// VM request budgets. Creating a VM can copy a multi-hundred-megabyte image
+// and dispatch to a peer; a live migration waits for the move to finish.
+const (
+	vmReadTimeout    = 30 * time.Second
+	vmCreateTimeout  = 3 * time.Minute
+	vmActionTimeout  = 2 * time.Minute
+	vmMigrateTimeout = 10 * time.Minute
+)
+
+// newVMService builds the VM service for the current cluster. It is a package
+// variable so tests can point the commands at a test server.
+var newVMService = func() (*service.VMService, error) {
+	client, err := clusterAPIClient()
+	if err != nil {
+		return nil, err
+	}
+	return service.NewVMService(client), nil
+}
+
+// NewVMCommand creates the vm command group
 func NewVMCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "vm",
-		Aliases: []string{"vms", "virtualmachine", "virtualmachines"},
+		Aliases: []string{"vms"},
 		Short:   "Manage virtual machines",
-		Long:    "Commands for managing virtual machine lifecycle, configuration, and operations",
+		Long: `Create, inspect, power and migrate virtual machines. VMs are scoped to your
+organization: a VM outside it is reported as not found.`,
 	}
 
-	// Add subcommands
 	cmd.AddCommand(
 		newVMListCommand(),
 		newVMGetCommand(),
 		newVMCreateCommand(),
 		newVMDeleteCommand(),
-		newVMStartCommand(),
-		newVMStopCommand(),
-		newVMRestartCommand(),
 		newVMMigrateCommand(),
-		newVMResizeCommand(),
-		newVMConsoleCommand(),
+		newVMMetricsCommand(),
 	)
-
+	for _, action := range []struct{ name, short string }{
+		{"start", "Start a VM"},
+		{"stop", "Stop a VM"},
+		{"pause", "Pause a running VM"},
+		{"resume", "Resume a paused VM"},
+		{"restart", "Restart a VM"},
+	} {
+		cmd.AddCommand(newVMActionCommand(action.name, action.short))
+	}
 	return cmd
 }
 
-// newVMListCommand creates the VM list command
 func newVMListCommand() *cobra.Command {
-	var (
-		allNamespaces bool
-		selector      string
-		showNodes     bool
-	)
-
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:     "list",
 		Aliases: []string{"ls"},
-		Short:   "List virtual machines",
-		Long:    "List all virtual machines in the cluster or specific namespace",
+		Short:   "List VMs, newest first",
+		Args:    cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// Get configuration
-			cfg, err := config.NewManager("")
+			svc, err := newVMService()
 			if err != nil {
 				return err
 			}
-
-			cluster, err := cfg.GetCurrentCluster()
-			if err != nil {
-				return err
-			}
-
-			// Create API client
-			client, err := api.NewClient(cluster.Server,
-				api.WithInsecure(cluster.Insecure),
-			)
-			if err != nil {
-				return err
-			}
-
-			// Create VM service
-			vmService := service.NewVMService(client)
-
-			// Determine namespace
-			namespace := cluster.Namespace
-			if allNamespaces {
-				namespace = ""
-			}
-
-			// List VMs
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), vmReadTimeout)
 			defer cancel()
 
-			vms, err := vmService.List(ctx, namespace)
+			vms, err := svc.List(ctx)
 			if err != nil {
 				return err
 			}
-
-			// Filter by selector if provided
-			if selector != "" {
-				vms = filterVMsBySelector(vms, selector)
-			}
-
-			// Print results
-			format := output.GetFormat()
-			printer := output.NewPrinter(format)
-
-			if format == "table" || format == "wide" {
-				return printVMTable(vms, showNodes, format == "wide")
-			}
-
-			return printer.Print(vms)
+			return printPayload(cmd, vms, func(w io.Writer) error {
+				return printVMs(w, vms)
+			})
 		},
 	}
-
-	cmd.Flags().BoolVarP(&allNamespaces, "all-namespaces", "A", false, "list VMs across all namespaces")
-	cmd.Flags().StringVarP(&selector, "selector", "l", "", "filter by label selector")
-	cmd.Flags().BoolVar(&showNodes, "show-nodes", false, "show node information")
-
-	return cmd
 }
 
-// newVMGetCommand creates the VM get command
 func newVMGetCommand() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "get <name>",
-		Short: "Get details of a virtual machine",
-		Long:  "Display detailed information about a specific virtual machine",
+	return &cobra.Command{
+		Use:   "get VM_ID",
+		Short: "Show one VM",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name := args[0]
-
-			// Get configuration
-			cfg, err := config.NewManager("")
+			svc, err := newVMService()
 			if err != nil {
 				return err
 			}
-
-			cluster, err := cfg.GetCurrentCluster()
-			if err != nil {
-				return err
-			}
-
-			// Create API client
-			client, err := api.NewClient(cluster.Server,
-				api.WithInsecure(cluster.Insecure),
-			)
-			if err != nil {
-				return err
-			}
-
-			// Create VM service
-			vmService := service.NewVMService(client)
-
-			// Get VM
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), vmReadTimeout)
 			defer cancel()
 
-			vm, err := vmService.Get(ctx, cluster.Namespace, name)
+			vm, err := svc.Get(ctx, args[0])
 			if err != nil {
 				return err
 			}
-
-			// Print result
-			printer := output.NewPrinter(output.GetFormat())
-			return printer.Print(vm)
+			return printPayload(cmd, vm, func(w io.Writer) error {
+				printVM(w, vm)
+				return nil
+			})
 		},
 	}
-
-	return cmd
 }
 
-// newVMCreateCommand creates the VM create command
 func newVMCreateCommand() *cobra.Command {
-	var (
-		file     string
-		cpu      int
-		memory   string
-		disk     string
-		image    string
-		network  string
-		userData string
-		labels   []string
-		wait     bool
-	)
-
+	var req api.VMCreateRequest
 	cmd := &cobra.Command{
-		Use:   "create <name>",
-		Short: "Create a new virtual machine",
-		Long:  "Create a new virtual machine with specified configuration",
-		Args:  cobra.MaximumNArgs(1),
+		Use:   "create NAME",
+		Short: "Create a KVM guest (start it with 'vm start')",
+		Long: `Create a VM. The cluster scheduler picks the node unless --node is given.
+--image is the file name of an image in the target node's image directory
+(list them with ` + "`novacron images --node NODE`" + `); paths and URLs are refused.
+Creating, powering and deleting VMs needs the operator role or above.`,
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var vm *api.VirtualMachine
-
-			if file != "" {
-				// Load from file
-				data, err := os.ReadFile(file)
-				if err != nil {
-					return fmt.Errorf("failed to read file: %w", err)
-				}
-
-				// Parse YAML/JSON
-				vm, err = parseVMManifest(data)
-				if err != nil {
-					return err
-				}
-			} else {
-				// Create from flags
-				if len(args) == 0 {
-					return fmt.Errorf("VM name is required")
-				}
-
-				name := args[0]
-				vm = &api.VirtualMachine{
-					Name: name,
-					Spec: api.VMSpec{
-						Running: true,
-						Template: api.VMTemplate{
-							Spec: api.VMTemplateSpec{
-								Resources: api.Resources{
-									CPU:    cpu,
-									Memory: memory,
-									Disk:   disk,
-								},
-								Image: api.VMImage{
-									Source: image,
-								},
-								UserData: userData,
-							},
-						},
-					},
-				}
-
-				// Add network if specified
-				if network != "" {
-					vm.Spec.Template.Spec.Networks = []api.NetworkInterface{
-						{
-							Name: "default",
-							Type: network,
-							IPv4: &api.IPConfig{
-								Method: "dhcp",
-							},
-						},
-					}
-				}
-
-				// Parse labels
-				if len(labels) > 0 {
-					vm.Metadata.Labels = parseLabels(labels)
-				}
+			req.Name = args[0]
+			if err := validateVMCreate(req); err != nil {
+				return err
 			}
-
-			// Get configuration
-			cfg, err := config.NewManager("")
+			svc, err := newVMService()
 			if err != nil {
 				return err
 			}
-
-			cluster, err := cfg.GetCurrentCluster()
-			if err != nil {
-				return err
-			}
-
-			// Create API client
-			client, err := api.NewClient(cluster.Server,
-				api.WithInsecure(cluster.Insecure),
-			)
-			if err != nil {
-				return err
-			}
-
-			// Create VM service
-			vmService := service.NewVMService(client)
-
-			// Create VM
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			ctx, cancel := context.WithTimeout(context.Background(), vmCreateTimeout)
 			defer cancel()
 
-			created, err := vmService.Create(ctx, cluster.Namespace, vm)
+			vm, err := svc.Create(ctx, req)
 			if err != nil {
 				return err
 			}
-
-			fmt.Printf("VM %s created successfully\n", created.Name)
-
-			// Wait for VM to be ready if requested
-			if wait {
-				fmt.Println("Waiting for VM to be ready...")
-				if err := waitForVM(vmService, cluster.Namespace, created.Name, "Running", 5*time.Minute); err != nil {
-					return err
-				}
-				fmt.Println("VM is ready")
-			}
-
-			return nil
+			return printPayload(cmd, vm, func(w io.Writer) error {
+				printVM(w, vm)
+				return nil
+			})
 		},
 	}
-
-	cmd.Flags().StringVarP(&file, "file", "f", "", "create VM from YAML/JSON file")
-	cmd.Flags().IntVar(&cpu, "cpu", 2, "number of CPU cores")
-	cmd.Flags().StringVar(&memory, "memory", "4Gi", "amount of memory")
-	cmd.Flags().StringVar(&disk, "disk", "20Gi", "disk size")
-	cmd.Flags().StringVar(&image, "image", "", "VM image source")
-	cmd.Flags().StringVar(&network, "network", "bridge", "network type")
-	cmd.Flags().StringVar(&userData, "user-data", "", "cloud-init user data")
-	cmd.Flags().StringSliceVarP(&labels, "labels", "l", nil, "labels to apply (key=value)")
-	cmd.Flags().BoolVar(&wait, "wait", false, "wait for VM to be ready")
-
+	cmd.Flags().IntVar(&req.VCPUs, "vcpus", 1, "virtual CPUs")
+	cmd.Flags().IntVar(&req.MemoryMB, "memory-mb", 512, "memory in MiB")
+	cmd.Flags().IntVar(&req.DiskSizeGB, "disk-gb", 0, "disk size in GiB (0: the image's size)")
+	cmd.Flags().StringVar(&req.Image, "image", "", "file name of an image on the target node, as listed by 'novacron images' (empty: a blank disk)")
+	cmd.Flags().StringVar(&req.NodeID, "node", "", "place on this fabric node instead of letting the scheduler choose")
+	cmd.Flags().StringVar(&req.NetworkID, "network", "", "bridge the primary NIC onto this catalog network (places the VM locally)")
 	return cmd
 }
 
-// newVMDeleteCommand creates the VM delete command
-func newVMDeleteCommand() *cobra.Command {
-	var (
-		force bool
-		wait  bool
-	)
+// validateVMCreate rejects values the server would refuse, before a request.
+func validateVMCreate(req api.VMCreateRequest) error {
+	switch {
+	case req.Name == "":
+		return errors.New("a VM name is required")
+	case req.VCPUs < 1:
+		return errors.New("--vcpus must be at least 1")
+	case req.MemoryMB < 64:
+		return errors.New("--memory-mb must be at least 64")
+	case req.DiskSizeGB < 0:
+		return errors.New("--disk-gb cannot be negative")
+	}
+	return nil
+}
 
-	cmd := &cobra.Command{
-		Use:     "delete <name>",
-		Aliases: []string{"rm", "remove"},
-		Short:   "Delete a virtual machine",
-		Long:    "Delete a virtual machine and its associated resources",
+func newVMDeleteCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:     "delete VM_ID",
+		Aliases: []string{"rm"},
+		Short:   "Delete a VM and its disk",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name := args[0]
-
-			// Confirm deletion if not forced
-			if !force {
-				fmt.Printf("Are you sure you want to delete VM %s? (y/N): ", name)
-				var response string
-				fmt.Scanln(&response)
-				if strings.ToLower(response) != "y" {
-					fmt.Println("Deletion cancelled")
-					return nil
-				}
-			}
-
-			// Get configuration
-			cfg, err := config.NewManager("")
+			svc, err := newVMService()
 			if err != nil {
 				return err
 			}
-
-			cluster, err := cfg.GetCurrentCluster()
-			if err != nil {
-				return err
-			}
-
-			// Create API client
-			client, err := api.NewClient(cluster.Server,
-				api.WithInsecure(cluster.Insecure),
-			)
-			if err != nil {
-				return err
-			}
-
-			// Create VM service
-			vmService := service.NewVMService(client)
-
-			// Delete VM
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			ctx, cancel := context.WithTimeout(context.Background(), vmActionTimeout)
 			defer cancel()
 
-			if err := vmService.Delete(ctx, cluster.Namespace, name); err != nil {
+			if err := svc.Delete(ctx, args[0]); err != nil {
 				return err
 			}
-
-			fmt.Printf("VM %s deleted successfully\n", name)
-
-			// Wait for deletion if requested
-			if wait {
-				fmt.Println("Waiting for VM to be deleted...")
-				if err := waitForVMDeleted(vmService, cluster.Namespace, name, 2*time.Minute); err != nil {
-					return err
-				}
-				fmt.Println("VM deleted")
-			}
-
+			fmt.Fprintf(cmd.OutOrStdout(), "VM %s deleted\n", args[0])
 			return nil
 		},
 	}
+}
 
-	cmd.Flags().BoolVar(&force, "force", false, "force deletion without confirmation")
-	cmd.Flags().BoolVar(&wait, "wait", false, "wait for VM to be deleted")
+func newVMActionCommand(action, short string) *cobra.Command {
+	return &cobra.Command{
+		Use:   action + " VM_ID",
+		Short: short,
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := newVMService()
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), vmActionTimeout)
+			defer cancel()
 
+			out, err := svc.Action(ctx, args[0], action)
+			if err != nil {
+				return err
+			}
+			return printPayload(cmd, out, func(w io.Writer) error {
+				_, err := fmt.Fprintf(w, "VM %s is %s\n", out.ID, out.State)
+				return err
+			})
+		},
+	}
+}
+
+func newVMMigrateCommand() *cobra.Command {
+	var req api.VMMigrateRequest
+	cmd := &cobra.Command{
+		Use:   "migrate VM_ID --to NODE",
+		Short: "Move a VM to another fabric node",
+		Long: `Move a VM to another fabric node and wait for the move to finish. A running
+guest is migrated live; the server warns when the target's CPU architecture
+differs from the source's.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if req.TargetNode == "" {
+				return errors.New("--to is required")
+			}
+			svc, err := newVMService()
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), vmMigrateTimeout)
+			defer cancel()
+
+			out, err := svc.Migrate(ctx, args[0], req)
+			if err != nil {
+				return err
+			}
+			return printPayload(cmd, out, func(w io.Writer) error {
+				fmt.Fprintf(w, "VM %s migrated to %s\n", out.ID, out.NodeID)
+				for _, warning := range out.Warnings {
+					fmt.Fprintf(w, "warning: %s\n", warning)
+				}
+				return nil
+			})
+		},
+	}
+	cmd.Flags().StringVar(&req.TargetNode, "to", "", "target fabric node id")
+	cmd.Flags().StringVar(&req.MigrationType, "type", "", "migration type passed to the server (default live)")
 	return cmd
 }
 
-// Helper functions
+func newVMMetricsCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "metrics VM_ID",
+		Short: "Show a VM's latest recorded CPU and memory usage",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := newVMService()
+			if err != nil {
+				return err
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), vmReadTimeout)
+			defer cancel()
 
-func filterVMsBySelector(vms []api.VirtualMachine, selector string) []api.VirtualMachine {
-	// Parse selector
-	selectors := parseLabels([]string{selector})
-	
-	var filtered []api.VirtualMachine
+			m, err := svc.Metrics(ctx, args[0])
+			if err != nil {
+				return err
+			}
+			if m == nil {
+				fmt.Fprintf(cmd.OutOrStdout(), "No metrics recorded for VM %s yet\n", args[0])
+				return nil
+			}
+			return printPayload(cmd, m, func(w io.Writer) error {
+				field(w, "VM", m.ID)
+				field(w, "CPU", fmt.Sprintf("%.1f%%", m.CPUUsage))
+				field(w, "Memory", fmt.Sprintf("%.1f%%", m.MemoryUsage))
+				return nil
+			})
+		},
+	}
+}
+
+func printVMs(w io.Writer, vms []api.VM) error {
+	if len(vms) == 0 {
+		_, err := fmt.Fprintln(w, "No VMs found")
+		return err
+	}
+	tw := newTable(w)
+	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tVCPUS\tMEMORY\tDISK\tNODE\tCREATED")
 	for _, vm := range vms {
-		if matchLabels(vm.Metadata.Labels, selectors) {
-			filtered = append(filtered, vm)
-		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d MiB\t%d GiB\t%s\t%s\n",
+			vm.ID, vm.Name, vm.State, vm.VCPUs, vm.MemoryMB, vm.DiskGB, orDash(derefString(vm.NodeID)), orDash(vm.CreatedAt))
 	}
-	
-	return filtered
+	return tw.Flush()
 }
 
-func parseLabels(labels []string) map[string]string {
-	result := make(map[string]string)
-	for _, label := range labels {
-		parts := strings.SplitN(label, "=", 2)
-		if len(parts) == 2 {
-			result[parts[0]] = parts[1]
-		}
+func printVM(w io.Writer, vm *api.VM) {
+	field(w, "ID", vm.ID)
+	field(w, "Name", vm.Name)
+	field(w, "State", vm.State)
+	field(w, "vCPUs", fmt.Sprintf("%d", vm.VCPUs))
+	field(w, "Memory", fmt.Sprintf("%d MiB", vm.MemoryMB))
+	field(w, "Disk", fmt.Sprintf("%d GiB", vm.DiskGB))
+	field(w, "Node", orDash(derefString(vm.NodeID)))
+	field(w, "Organization", orDash(derefString(vm.OrganizationID)))
+	if vm.PlacedBy != "" {
+		field(w, "Placed by", vm.PlacedBy)
 	}
-	return result
-}
-
-func matchLabels(vmLabels, selectors map[string]string) bool {
-	for k, v := range selectors {
-		if vmLabels[k] != v {
-			return false
-		}
+	if vm.RestoredFrom != "" {
+		field(w, "Restored from", vm.RestoredFrom)
 	}
-	return true
-}
-
-func parseVMManifest(data []byte) (*api.VirtualMachine, error) {
-	// TODO: Implement YAML/JSON parsing
-	return nil, fmt.Errorf("manifest parsing not implemented")
-}
-
-func waitForVM(service *service.VMService, namespace, name, targetPhase string, timeout time.Duration) error {
-	// TODO: Implement wait logic
-	return nil
-}
-
-func waitForVMDeleted(service *service.VMService, namespace, name string, timeout time.Duration) error {
-	// TODO: Implement wait logic
-	return nil
-}
-
-func printVMTable(vms []api.VirtualMachine, showNodes, wide bool) error {
-	// TODO: Implement table printing
-	fmt.Println("NAME\tSTATUS\tAGE")
-	for _, vm := range vms {
-		age := time.Since(vm.CreatedAt).Round(time.Second)
-		fmt.Printf("%s\t%s\t%s\n", vm.Name, vm.Status.Phase, age)
+	if vm.CreatedAt != "" {
+		field(w, "Created", vm.CreatedAt)
 	}
-	return nil
 }

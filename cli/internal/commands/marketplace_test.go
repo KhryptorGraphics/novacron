@@ -107,22 +107,24 @@ func TestMarketplaceOffersOutput(t *testing.T) {
 		want      string
 	}{
 		{
-			name:    "no filters",
-			args:    []string{"offers"},
-			payload: offers,
-			want:    table,
+			name:      "no filters",
+			args:      []string{"offers"},
+			payload:   offers,
+			wantQuery: "limit=500&offset=0",
+			want:      table,
 		},
 		{
 			name:      "arch and sort travel as query parameters",
 			args:      []string{"offers", "--arch", "arm64", "--sort", "rating"},
 			payload:   offers,
-			wantQuery: "arch=arm64&sort=rating",
+			wantQuery: "arch=arm64&limit=500&offset=0&sort=rating",
 			want:      table,
 		},
 		{
-			name:    "no offers",
-			args:    []string{"offers"},
-			payload: `{"offers":[]}`,
+			name:      "no offers",
+			args:      []string{"offers"},
+			payload:   `{"offers":[]}`,
+			wantQuery: "limit=500&offset=0",
 			want:    "No offers found\n",
 		},
 	}
@@ -286,9 +288,9 @@ func TestMarketplaceOrdersOutput(t *testing.T) {
 		wantQuery string
 		want      string
 	}{
-		{name: "purchases", args: []string{"orders"}, payload: orders, want: table},
-		{name: "sales", args: []string{"orders", "--role", "operator"}, payload: orders, wantQuery: "role=operator", want: table},
-		{name: "no orders", args: []string{"orders"}, payload: `{"orders":[]}`, want: "No orders found\n"},
+		{name: "purchases", args: []string{"orders"}, payload: orders, wantQuery: "limit=500&offset=0", want: table},
+		{name: "sales", args: []string{"orders", "--role", "operator"}, payload: orders, wantQuery: "limit=500&offset=0&role=operator", want: table},
+		{name: "no orders", args: []string{"orders"}, payload: `{"orders":[]}`, wantQuery: "limit=500&offset=0", want: "No orders found\n"},
 	}
 
 	for _, tt := range tests {

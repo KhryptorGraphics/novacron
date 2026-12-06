@@ -7,7 +7,7 @@
  * and share FabricClient's transport (auth, timeouts, FabricAPIError).
  */
 
-import { APIClientBase, FabricClientConfig } from './fabric';
+import { APIClientBase, FabricClientConfig, LIST_PAGE_LIMIT } from './fabric';
 
 // Same settings as FabricClient: baseUrl, token or email/password, timeout.
 export type MarketplaceClientConfig = FabricClientConfig;
@@ -152,7 +152,8 @@ export interface MarketplaceEarnings {
 
 // Marketplace client: browse offers, buy and cancel orders, read earnings.
 export class MarketplaceClient extends APIClientBase {
-  // Active offers of active operators (or the caller's own with mine).
+  // Every active offer of active operators (or the caller's own with mine),
+  // reading every page.
   async listOffers(filter: MarketplaceOfferFilter = {}): Promise<MarketplaceOffer[]> {
     const params = new URLSearchParams();
     for (const [key, value] of Object.entries(filter)) {
@@ -163,11 +164,11 @@ export class MarketplaceClient extends APIClientBase {
     }
     const query = params.toString();
 
-    const data = await this.request<{ offers: MarketplaceOffer[] }>(
-      'GET',
-      `${MARKETPLACE_BASE}/offers${query ? `?${query}` : ''}`
+    return this.listAll<MarketplaceOffer>(
+      `${MARKETPLACE_BASE}/offers${query ? `?${query}` : ''}`,
+      'offers',
+      LIST_PAGE_LIMIT
     );
-    return data.offers;
   }
 
   // One offer with its newest reviews.
@@ -184,14 +185,10 @@ export class MarketplaceClient extends APIClientBase {
   }
 
   // The caller's purchases (buyer, the default) or the orders placed on the
-  // caller's offers (operator), each with its live VM state.
+  // caller's offers (operator), each with its live VM state; every page.
   async listOrders(role?: MarketplaceOrderRole): Promise<MarketplaceOrder[]> {
     const query = role ? `?role=${encodeURIComponent(role)}` : '';
-    const data = await this.request<{ orders: MarketplaceOrder[] }>(
-      'GET',
-      `${MARKETPLACE_BASE}/orders${query}`
-    );
-    return data.orders;
+    return this.listAll<MarketplaceOrder>(`${MARKETPLACE_BASE}/orders${query}`, 'orders', LIST_PAGE_LIMIT);
   }
 
   // Delete an active order's guest and end the order.

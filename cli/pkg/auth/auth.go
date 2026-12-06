@@ -1,191 +1,124 @@
+// Package auth stores the CLI's sessions: one access token and refresh token
+// per configured cluster, written by `novacron login` to
+// ~/.novacron/tokens.json (mode 0600).
 package auth
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io/ioutil"
-	"net/http"
 	"os"
 	"path/filepath"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/mitchellh/go-homedir"
 )
 
-// Authenticator applies authentication to requests
-type Authenticator interface {
-	Apply(req *http.Request) error
-	Refresh() error
-}
+// expirySkew refreshes a session slightly before the server would reject it.
+const expirySkew = 30 * time.Second
 
-// TokenAuth implements token-based authentication
-type TokenAuth struct {
+// Session is the stored login of one cluster.
+type Session struct {
 	Token        string    `json:"token"`
 	RefreshToken string    `json:"refreshToken,omitempty"`
 	ExpiresAt    time.Time `json:"expiresAt"`
+	Email        string    `json:"email,omitempty"`
 }
 
-// Apply applies token authentication to a request
-func (t *TokenAuth) Apply(req *http.Request) error {
-	if t.Token == "" {
-		return fmt.Errorf("no authentication token available")
-	}
-
-	if time.Now().After(t.ExpiresAt) {
-		if err := t.Refresh(); err != nil {
-			return fmt.Errorf("token expired and refresh failed: %w", err)
-		}
-	}
-
-	req.Header.Set("Authorization", "Bearer "+t.Token)
-	return nil
+// Expired reports whether the access token is past (or within a few seconds
+// of) its expiry. A zero ExpiresAt is treated as not expiring.
+func (s *Session) Expired(now time.Time) bool {
+	return !s.ExpiresAt.IsZero() && now.Add(expirySkew).After(s.ExpiresAt)
 }
 
-// Refresh refreshes the authentication token
-func (t *TokenAuth) Refresh() error {
-	// TODO: Implement token refresh logic
-	return fmt.Errorf("token refresh not implemented")
-}
+// ErrNoSession is returned by Load when the cluster has no stored session.
+var ErrNoSession = errors.New("no stored session")
 
-// APIKeyAuth implements API key authentication
-type APIKeyAuth struct {
-	APIKey string
-	Header string
-}
-
-// Apply applies API key authentication to a request
-func (a *APIKeyAuth) Apply(req *http.Request) error {
-	if a.APIKey == "" {
-		return fmt.Errorf("no API key available")
-	}
-
-	header := a.Header
-	if header == "" {
-		header = "X-API-Key"
-	}
-
-	req.Header.Set(header, a.APIKey)
-	return nil
-}
-
-// Refresh for API key auth (no-op)
-func (a *APIKeyAuth) Refresh() error {
-	return nil
-}
-
-// TokenStore manages authentication tokens
+// TokenStore manages stored sessions.
 type TokenStore struct {
 	path string
 }
 
-// NewTokenStore creates a new token store
+// NewTokenStore returns the store at ~/.novacron/tokens.json.
 func NewTokenStore() (*TokenStore, error) {
 	home, err := homedir.Dir()
 	if err != nil {
 		return nil, err
 	}
-
-	tokenPath := filepath.Join(home, ".novacron", "tokens.json")
-	return &TokenStore{path: tokenPath}, nil
+	return NewTokenStoreAt(filepath.Join(home, ".novacron", "tokens.json")), nil
 }
 
-// Save saves tokens to disk
-func (s *TokenStore) Save(cluster string, auth *TokenAuth) error {
-	// Ensure directory exists
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
+// NewTokenStoreAt returns a store backed by the given file.
+func NewTokenStoreAt(path string) *TokenStore {
+	return &TokenStore{path: path}
+}
 
-	// Load existing tokens
-	tokens, err := s.loadAll()
-	if err != nil {
-		tokens = make(map[string]*TokenAuth)
-	}
-
-	// Update token for cluster
-	tokens[cluster] = auth
-
-	// Save to file
-	data, err := json.MarshalIndent(tokens, "", "  ")
+// Save stores the session of a cluster, replacing any previous one.
+func (s *TokenStore) Save(cluster string, session *Session) error {
+	sessions, err := s.loadAll()
 	if err != nil {
 		return err
 	}
-
-	return ioutil.WriteFile(s.path, data, 0600)
+	sessions[cluster] = session
+	return s.saveAll(sessions)
 }
 
-// Load loads tokens for a cluster
-func (s *TokenStore) Load(cluster string) (*TokenAuth, error) {
-	tokens, err := s.loadAll()
+// Load returns the session of a cluster, or ErrNoSession.
+func (s *TokenStore) Load(cluster string) (*Session, error) {
+	sessions, err := s.loadAll()
 	if err != nil {
 		return nil, err
 	}
-
-	auth, ok := tokens[cluster]
-	if !ok {
-		return nil, fmt.Errorf("no tokens found for cluster %s", cluster)
+	session, ok := sessions[cluster]
+	if !ok || session == nil || session.Token == "" {
+		return nil, fmt.Errorf("%w for cluster %q", ErrNoSession, cluster)
 	}
-
-	return auth, nil
+	return session, nil
 }
 
-// Delete deletes tokens for a cluster
+// Delete removes the session of a cluster; a missing one is not an error.
 func (s *TokenStore) Delete(cluster string) error {
-	tokens, err := s.loadAll()
+	sessions, err := s.loadAll()
 	if err != nil {
 		return err
 	}
-
-	delete(tokens, cluster)
-
-	data, err := json.MarshalIndent(tokens, "", "  ")
-	if err != nil {
-		return err
+	if _, ok := sessions[cluster]; !ok {
+		return nil
 	}
-
-	return ioutil.WriteFile(s.path, data, 0600)
+	delete(sessions, cluster)
+	return s.saveAll(sessions)
 }
 
-// loadAll loads all tokens
-func (s *TokenStore) loadAll() (map[string]*TokenAuth, error) {
-	data, err := ioutil.ReadFile(s.path)
+func (s *TokenStore) loadAll() (map[string]*Session, error) {
+	data, err := os.ReadFile(s.path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return make(map[string]*TokenAuth), nil
+			return make(map[string]*Session), nil
 		}
 		return nil, err
 	}
 
-	var tokens map[string]*TokenAuth
-	if err := json.Unmarshal(data, &tokens); err != nil {
-		return nil, err
+	sessions := make(map[string]*Session)
+	if err := json.Unmarshal(data, &sessions); err != nil {
+		return nil, fmt.Errorf("%s is not valid JSON: %w", s.path, err)
 	}
-
-	return tokens, nil
+	return sessions, nil
 }
 
-// ParseToken parses a JWT token
-func ParseToken(tokenString string) (*jwt.Token, error) {
-	return jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-		// In production, you'd verify the signing key here
-		return []byte("secret"), nil
-	})
-}
-
-// GetTokenExpiry gets the expiry time from a JWT token
-func GetTokenExpiry(tokenString string) (time.Time, error) {
-	token, err := ParseToken(tokenString)
+func (s *TokenStore) saveAll(sessions map[string]*Session) error {
+	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(sessions, "", "  ")
 	if err != nil {
-		return time.Time{}, err
+		return err
 	}
 
-	if claims, ok := token.Claims.(jwt.MapClaims); ok {
-		if exp, ok := claims["exp"].(float64); ok {
-			return time.Unix(int64(exp), 0), nil
-		}
+	// Write a sibling file and rename it over the old one so a crash never
+	// leaves a truncated store behind.
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
 	}
-
-	return time.Time{}, fmt.Errorf("no expiry found in token")
+	return os.Rename(tmp, s.path)
 }

@@ -11,8 +11,6 @@ import (
 	"time"
 
 	"github.com/novacron/cli/pkg/api"
-	"github.com/novacron/cli/pkg/auth"
-	"github.com/novacron/cli/pkg/config"
 	"github.com/novacron/cli/pkg/output"
 	"github.com/novacron/cli/pkg/service"
 	"github.com/spf13/cobra"
@@ -39,51 +37,6 @@ func fabricServiceFromConfig() (*service.FabricService, error) {
 	}
 
 	return service.NewFabricService(client), nil
-}
-
-// clusterAPIClient resolves the current cluster from the CLI config and the
-// token stored for it, then builds an authenticated API client.
-func clusterAPIClient() (*api.Client, error) {
-	cfg, err := config.NewManager("")
-	if err != nil {
-		return nil, err
-	}
-
-	cluster, err := cfg.GetCurrentCluster()
-	if err != nil {
-		return nil, fmt.Errorf("%w: set currentCluster in ~/.novacron/config.yaml (see `novacron config`)", err)
-	}
-
-	token, err := storedClusterToken(cluster.Name)
-	if err != nil {
-		return nil, err
-	}
-
-	client, err := api.NewClient(cluster.Server, api.WithInsecure(cluster.Insecure))
-	if err != nil {
-		return nil, err
-	}
-	client.SetToken(token)
-
-	return client, nil
-}
-
-// storedClusterToken loads the token saved for the cluster. It is set on the
-// client directly rather than through auth.TokenAuth.Apply: the stored token is
-// sent as-is, because TokenAuth re-checks expiry locally and its refresh path is
-// not implemented.
-func storedClusterToken(clusterName string) (string, error) {
-	store, err := auth.NewTokenStore()
-	if err != nil {
-		return "", err
-	}
-
-	stored, err := store.Load(clusterName)
-	if err != nil || stored == nil || stored.Token == "" {
-		return "", fmt.Errorf("no stored token for cluster %q: run `novacron login` or add one to ~/.novacron/tokens.json", clusterName)
-	}
-
-	return stored.Token, nil
 }
 
 // NewFabricCommand creates the fabric command group
@@ -132,7 +85,7 @@ func newFabricNodesCommand() *cobra.Command {
 				return err
 			}
 
-			return printFabricPayload(cmd, nodes, func(w io.Writer) error {
+			return printPayload(cmd, nodes, func(w io.Writer) error {
 				return printFabricNodes(w, nodes)
 			})
 		},
@@ -160,7 +113,7 @@ func newFabricJobsCommand() *cobra.Command {
 				return err
 			}
 
-			return printFabricPayload(cmd, jobs, func(w io.Writer) error {
+			return printPayload(cmd, jobs, func(w io.Writer) error {
 				return printFabricJobs(w, jobs)
 			})
 		},
@@ -326,7 +279,7 @@ func newFabricTransfersCommand() *cobra.Command {
 				return err
 			}
 
-			return printFabricPayload(cmd, transfers, func(w io.Writer) error {
+			return printPayload(cmd, transfers, func(w io.Writer) error {
 				return printFabricTransfers(w, transfers)
 			})
 		},
@@ -386,7 +339,7 @@ open (awaiting payment), paid, or void.`,
 				return err
 			}
 
-			return printFabricPayload(cmd, invoices, func(w io.Writer) error {
+			return printPayload(cmd, invoices, func(w io.Writer) error {
 				return printFabricInvoices(w, invoices)
 			})
 		},
@@ -403,7 +356,7 @@ func printFabricInvoices(w io.Writer, invoices []api.FabricInvoice) error {
 		return err
 	}
 
-	tw := newFabricTable(w)
+	tw := newTable(w)
 	fmt.Fprintln(tw, "NUMBER\tPERIOD\tTOTAL\tSTATUS")
 	for _, invoice := range invoices {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n",
@@ -464,7 +417,7 @@ the operator's rate card; a zero rate means unpriced, not free.`,
 				return err
 			}
 
-			return printFabricPayload(cmd, summary, func(w io.Writer) error {
+			return printPayload(cmd, summary, func(w io.Writer) error {
 				return printFabricUsage(w, summary)
 			})
 		},
@@ -478,16 +431,16 @@ func printFabricUsage(w io.Writer, s *api.FabricUsageSummary) error {
 	if s == nil {
 		return nil
 	}
-	fabricField(w, "Window", s.From+" -> "+s.To)
+	field(w, "Window", s.From+" -> "+s.To)
 	if s.OrgID != "" {
-		fabricField(w, "Org", s.OrgID)
+		field(w, "Org", s.OrgID)
 	}
-	fabricField(w, "Egress", fmt.Sprintf("%.2f GiB (%.0f bytes)", s.Totals.EgressGB, s.Totals.EgressBytes))
-	fabricField(w, "Migrations", fmt.Sprintf("%.0f", s.Totals.Migrations))
-	fabricField(w, "Job time", fmt.Sprintf("%.1fs", s.Totals.JobSeconds))
-	fabricField(w, "vCPU time", fmt.Sprintf("%.2f hours", s.Totals.VCPUHours))
-	fabricField(w, "Est. cost", fmt.Sprintf("$%.4f", s.Totals.EstimatedCost))
-	fabricField(w, "Rates", fmt.Sprintf("egress $%.3f/GiB, vCPU $%.3f/h, job $%.4f/s, migration $%.2f",
+	field(w, "Egress", fmt.Sprintf("%.2f GiB (%.0f bytes)", s.Totals.EgressGB, s.Totals.EgressBytes))
+	field(w, "Migrations", fmt.Sprintf("%.0f", s.Totals.Migrations))
+	field(w, "Job time", fmt.Sprintf("%.1fs", s.Totals.JobSeconds))
+	field(w, "vCPU time", fmt.Sprintf("%.2f hours", s.Totals.VCPUHours))
+	field(w, "Est. cost", fmt.Sprintf("$%.4f", s.Totals.EstimatedCost))
+	field(w, "Rates", fmt.Sprintf("egress $%.3f/GiB, vCPU $%.3f/h, job $%.4f/s, migration $%.2f",
 		s.RateCard.PerGBEgress, s.RateCard.PerVCPUHour, s.RateCard.PerJobSecond, s.RateCard.PerMigration))
 	if s.Note != "" {
 		fmt.Fprintln(w)
@@ -541,9 +494,9 @@ func parseEnvVars(pairs []string) (map[string]string, error) {
 	return env, nil
 }
 
-// printFabricPayload prints a fabric payload as a table, or in the requested
+// printPayload prints a payload as a table, or in the requested
 // structured format (-o json|yaml).
-func printFabricPayload(cmd *cobra.Command, payload interface{}, table func(io.Writer) error) error {
+func printPayload(cmd *cobra.Command, payload interface{}, table func(io.Writer) error) error {
 	format := output.GetFormat()
 	if format == output.FormatJSON || format == output.FormatYAML {
 		return output.NewPrinter(format).WithWriter(cmd.OutOrStdout()).Print(payload)
@@ -559,7 +512,7 @@ func printFabricNodes(w io.Writer, nodes []api.FabricNode) error {
 		return err
 	}
 
-	tw := newFabricTable(w)
+	tw := newTable(w)
 	fmt.Fprintln(tw, "NODE\tADDR\tARCH\tCORES\tMEM FREE\tSTORAGE FREE\tREACHABLE\tLINK")
 	for _, node := range nodes {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
@@ -584,7 +537,7 @@ func printFabricJobs(w io.Writer, jobs []api.FabricJob) error {
 		return err
 	}
 
-	tw := newFabricTable(w)
+	tw := newTable(w)
 	fmt.Fprintln(tw, "JOB ID\tNAME\tSTATUS\tNODE\tVM\tCOMMAND\tCREATED")
 	for _, job := range jobs {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
@@ -604,18 +557,18 @@ func printFabricJobs(w io.Writer, jobs []api.FabricJob) error {
 // printFabricJobSubmission writes the accepted job and the placement decision
 // that chose its node.
 func printFabricJobSubmission(w io.Writer, submission *api.FabricJobSubmission) error {
-	fabricField(w, "Job ID", orDash(submission.JobID))
-	fabricField(w, "Status", orDash(submission.Status))
-	fabricField(w, "Node", orDash(submission.NodeID))
-	fabricField(w, "VM", orDash(submission.VMID))
+	field(w, "Job ID", orDash(submission.JobID))
+	field(w, "Status", orDash(submission.Status))
+	field(w, "Node", orDash(submission.NodeID))
+	field(w, "VM", orDash(submission.VMID))
 
 	if placement := submission.Placement; placement != nil {
-		fabricField(w, "Placement", orDash(placement.Decision))
+		field(w, "Placement", orDash(placement.Decision))
 		if placement.Reason != "" {
-			fabricField(w, "Reason", placement.Reason)
+			field(w, "Reason", placement.Reason)
 		}
 		if placement.CostEstimateS != nil {
-			fabricField(w, "Cost", strconv.FormatFloat(*placement.CostEstimateS, 'f', -1, 64)+"s")
+			field(w, "Cost", strconv.FormatFloat(*placement.CostEstimateS, 'f', -1, 64)+"s")
 		}
 	}
 
@@ -624,17 +577,17 @@ func printFabricJobSubmission(w io.Writer, submission *api.FabricJobSubmission) 
 
 // printFabricJobDetail writes one job's fields plus the tail of its streams.
 func printFabricJobDetail(w io.Writer, job *api.FabricJobDetail) error {
-	fabricField(w, "Job ID", orDash(job.JobID))
+	field(w, "Job ID", orDash(job.JobID))
 	if job.Name != "" {
-		fabricField(w, "Name", job.Name)
+		field(w, "Name", job.Name)
 	}
-	fabricField(w, "Command", orDash(job.Command))
-	fabricField(w, "Status", orDash(job.Status))
-	fabricField(w, "Node", orDash(job.NodeID))
-	fabricField(w, "VM", orDash(job.VMID))
-	fabricField(w, "Created", orDash(job.CreatedAt))
+	field(w, "Command", orDash(job.Command))
+	field(w, "Status", orDash(job.Status))
+	field(w, "Node", orDash(job.NodeID))
+	field(w, "VM", orDash(job.VMID))
+	field(w, "Created", orDash(job.CreatedAt))
 	if job.Error != "" {
-		fabricField(w, "Error", job.Error)
+		field(w, "Error", job.Error)
 	}
 
 	switch {
@@ -657,7 +610,7 @@ func printFabricTransfers(w io.Writer, transfers []api.FabricTransfer) error {
 		return err
 	}
 
-	tw := newFabricTable(w)
+	tw := newTable(w)
 	fmt.Fprintln(tw, "TRANSFER ID\tSTATUS\tMOVED\tTOTAL\tRATE\tETA\tCOMPRESSION")
 	for _, transfer := range transfers {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
@@ -677,12 +630,12 @@ func printFabricTransfers(w io.Writer, transfers []api.FabricTransfer) error {
 // printFabricTransfer writes one transfer's progress and the inputs its
 // scheduling decision was made from.
 func printFabricTransfer(w io.Writer, transfer *api.FabricTransfer) error {
-	fabricField(w, "Transfer ID", orDash(transfer.TransferID))
-	fabricField(w, "Status", orDash(transfer.Status))
-	fabricField(w, "Moved", fmt.Sprintf("%s / %s", formatBytes(transfer.BytesMoved), formatBytes(transfer.BytesTotal)))
-	fabricField(w, "Rate", formatRate(transfer.MeasuredBps))
-	fabricField(w, "Compression", orDash(transfer.Compression))
-	fabricField(w, "ETA", formatETA(transfer.ETASeconds))
+	field(w, "Transfer ID", orDash(transfer.TransferID))
+	field(w, "Status", orDash(transfer.Status))
+	field(w, "Moved", fmt.Sprintf("%s / %s", formatBytes(transfer.BytesMoved), formatBytes(transfer.BytesTotal)))
+	field(w, "Rate", formatRate(transfer.MeasuredBps))
+	field(w, "Compression", orDash(transfer.Compression))
+	field(w, "ETA", formatETA(transfer.ETASeconds))
 
 	if len(transfer.DecisionInputs) > 0 {
 		fmt.Fprintln(w, "Decision inputs:")
@@ -694,15 +647,16 @@ func printFabricTransfer(w io.Writer, transfer *api.FabricTransfer) error {
 	return nil
 }
 
-// newFabricTable creates a column writer for fabric tables. Fields are padded so
+// newTable creates a column writer for list tables. Fields are padded so
 // the columns line up without borders, matching the other list commands.
-func newFabricTable(w io.Writer) *tabwriter.Writer {
+func newTable(w io.Writer) *tabwriter.Writer {
 	return tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
 }
 
-// fabricField writes a labeled field with the labels aligned in one column.
-func fabricField(w io.Writer, label, value string) {
-	fmt.Fprintf(w, "%-13s%s\n", label+":", value)
+// field writes a labeled field with the labels aligned in one column; a
+// label longer than the column still gets one space before its value.
+func field(w io.Writer, label, value string) {
+	fmt.Fprintf(w, "%-*s%s\n", max(13, len(label)+2), label+":", value)
 }
 
 // writeFabricLogTail writes one captured stream. An empty stream is marked so

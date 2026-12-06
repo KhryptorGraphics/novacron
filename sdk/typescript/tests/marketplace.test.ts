@@ -141,7 +141,7 @@ const order: MarketplaceOrder = {
 };
 
 describe('MarketplaceClient offers', () => {
-  it('lists offers with the bearer token and no query when unfiltered', async () => {
+  it('lists offers with the bearer token and only the paging query when unfiltered', async () => {
     const server = await startMockServer(() => ({ body: { offers: [offer] } }));
 
     const offers = await client(server).listOffers();
@@ -150,9 +150,42 @@ describe('MarketplaceClient offers', () => {
     expect(server.requests).toHaveLength(1);
     const [req] = server.requests;
     expect(req.method).toBe('GET');
-    expect(req.path).toBe('/api/marketplace/offers');
+    expect(req.path).toBe('/api/marketplace/offers?limit=500&offset=0');
     expect(req.headers.authorization).toBe('Bearer tok-1');
     expect(req.body).toBeUndefined();
+  });
+
+  it('reads every page of offers and orders', async () => {
+    const second = { ...offer, id: 'off-2' };
+    // One item per page, whatever the limit.
+    const server = await startMockServer((req) => {
+      const url = new URL(req.path, 'http://x');
+      const offset = Number(url.searchParams.get('offset'));
+      const key = url.pathname.endsWith('/offers') ? 'offers' : 'orders';
+      const all = key === 'offers' ? [offer, second] : [order, { ...order, id: 'ord-2' }];
+      return {
+        body: { [key]: all.slice(offset, offset + 1), limit: 1, offset, has_more: offset + 1 < all.length },
+      };
+    });
+
+    const offers = await client(server).listOffers({ arch: 'arm64' });
+    const orders = await client(server).listOrders();
+
+    expect(offers.map((o) => o.id)).toEqual(['off-1', 'off-2']);
+    expect(orders.map((o) => o.id)).toEqual([order.id, 'ord-2']);
+    expect(server.requests.map((r) => r.path)).toEqual([
+      '/api/marketplace/offers?arch=arm64&limit=500&offset=0',
+      '/api/marketplace/offers?arch=arm64&limit=500&offset=1',
+      '/api/marketplace/orders?limit=500&offset=0',
+      '/api/marketplace/orders?limit=500&offset=1',
+    ]);
+  });
+
+  it('stops on an empty page even when has_more is set', async () => {
+    const server = await startMockServer(() => ({ body: { offers: [], has_more: true } }));
+
+    await expect(client(server).listOffers()).resolves.toEqual([]);
+    expect(server.requests).toHaveLength(1);
   });
 
   it('sends the set filters as query parameters', async () => {
@@ -169,7 +202,7 @@ describe('MarketplaceClient offers', () => {
 
     expect(offers).toEqual([]);
     expect(server.requests[0].path).toBe(
-      '/api/marketplace/offers?q=fast+arm&arch=arm64&min_vcpus=2&sort=rating&mine=1'
+      '/api/marketplace/offers?q=fast+arm&arch=arm64&min_vcpus=2&sort=rating&mine=1&limit=500&offset=0'
     );
   });
 
@@ -222,8 +255,8 @@ describe('MarketplaceClient orders', () => {
     await expect(marketplace.listOrders('operator')).resolves.toEqual([order]);
 
     expect(server.requests.map((req) => `${req.method} ${req.path}`)).toEqual([
-      'GET /api/marketplace/orders',
-      'GET /api/marketplace/orders?role=operator',
+      'GET /api/marketplace/orders?limit=500&offset=0',
+      'GET /api/marketplace/orders?role=operator&limit=500&offset=0',
     ]);
   });
 

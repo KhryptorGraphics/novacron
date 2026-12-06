@@ -1,103 +1,102 @@
+// Command basic logs in to a NovaCron api-server, lists the fabric's nodes and
+// the caller's VMs, creates a small VM, reads it back and deletes it.
+//
+//	NOVACRON_URL=http://127.0.0.1:8090 NOVACRON_USER=admin@example.com \
+//	NOVACRON_PASSWORD=... go run ./examples/basic -image cirros.qcow2
+//
+// The account needs the operator role or above to create and delete VMs.
 package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
-	"github.com/novacron/dwcp-sdk-go"
+	"github.com/novacron/dwcp-sdk-go/novacron"
 )
 
 func main() {
-	// Create client configuration
-	config := dwcp.DefaultConfig()
-	config.Address = "localhost"
-	config.Port = 9000
-	config.APIKey = "your-api-key"
-	config.TLSEnabled = true
+	name := flag.String("name", fmt.Sprintf("sdk-example-%d", time.Now().Unix()), "name of the VM to create")
+	image := flag.String("image", "", "file name of an image on the node, from ListImages (empty: a blank disk)")
+	keep := flag.Bool("keep", false, "keep the VM instead of deleting it")
+	flag.Parse()
 
-	// Create client
-	client, err := dwcp.NewClient(config)
+	if err := run(*name, *image, *keep); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(name, image string, keep bool) error {
+	server, user, password := os.Getenv("NOVACRON_URL"), os.Getenv("NOVACRON_USER"), os.Getenv("NOVACRON_PASSWORD")
+	if server == "" || user == "" || password == "" {
+		return errors.New("set NOVACRON_URL, NOVACRON_USER and NOVACRON_PASSWORD")
+	}
+
+	client, err := novacron.NewClient(server)
 	if err != nil {
-		log.Fatalf("Failed to create client: %v", err)
+		return err
 	}
-	defer client.Disconnect()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
 
-	// Connect to server
-	ctx := context.Background()
-	if err := client.Connect(ctx); err != nil {
-		log.Fatalf("Failed to connect: %v", err)
+	session, err := client.Login(ctx, user, password)
+	var twoFactor *novacron.TwoFactorRequiredError
+	if errors.As(err, &twoFactor) {
+		return errors.New("this account requires a two-factor code; use VerifyTwoFactor")
 	}
-
-	fmt.Println("Connected to DWCP server")
-
-	// Create VM
-	vmConfig := dwcp.VMConfig{
-		Name:   "example-vm",
-		Memory: 2 * 1024 * 1024 * 1024, // 2GB
-		CPUs:   2,
-		Disk:   20 * 1024 * 1024 * 1024, // 20GB
-		Image:  "ubuntu-22.04",
-		Network: dwcp.NetworkConfig{
-			Mode: "bridge",
-			Interfaces: []dwcp.NetIf{
-				{
-					Name: "eth0",
-					Type: "virtio",
-				},
-			},
-		},
-		Labels: map[string]string{
-			"env":  "production",
-			"team": "platform",
-		},
-	}
-
-	vmClient := client.VM()
-	vm, err := vmClient.Create(ctx, vmConfig)
 	if err != nil {
-		log.Fatalf("Failed to create VM: %v", err)
+		return fmt.Errorf("login: %w", err)
 	}
+	fmt.Printf("logged in as %s (role %s), token expires %s\n", session.User.Email, session.User.Role, session.ExpiresAt)
 
-	fmt.Printf("Created VM: %s (ID: %s)\n", vm.Name, vm.ID)
-
-	// Start VM
-	if err := vmClient.Start(ctx, vm.ID); err != nil {
-		log.Fatalf("Failed to start VM: %v", err)
-	}
-
-	fmt.Println("VM started successfully")
-
-	// Watch VM events
-	events, err := vmClient.Watch(ctx, vm.ID)
+	nodes, err := client.ListNodes(ctx)
 	if err != nil {
-		log.Fatalf("Failed to watch VM: %v", err)
+		return fmt.Errorf("list nodes: %w", err)
+	}
+	for _, n := range nodes {
+		fmt.Printf("node %s: %s, %d cores, %d/%d MiB allocated, %d GiB free, reachable=%t\n",
+			n.NodeID, n.Arch, n.Cores, n.MemAllocatedMB, n.MemTotalMB, n.StorageFreeGB, n.Reachable)
 	}
 
-	// Monitor events for 30 seconds
-	timeout := time.After(30 * time.Second)
-	for {
-		select {
-		case event := <-events:
-			fmt.Printf("Event: %s - %s (State: %s)\n",
-				event.Type, event.Message, event.VM.State)
-		case <-timeout:
-			fmt.Println("Monitoring complete")
-			goto cleanup
-		}
+	images, err := client.ListImages(ctx, "")
+	if err != nil {
+		return fmt.Errorf("list images: %w", err)
+	}
+	for _, img := range images {
+		fmt.Printf("image %s (%s, %d bytes)\n", img.Name, img.Format, img.SizeBytes)
 	}
 
-cleanup:
-	// Stop VM
-	if err := vmClient.Stop(ctx, vm.ID, false); err != nil {
-		log.Printf("Failed to stop VM: %v", err)
+	vms, err := client.ListVMs(ctx)
+	if err != nil {
+		return fmt.Errorf("list VMs: %w", err)
 	}
+	fmt.Printf("%d VMs visible\n", len(vms))
 
-	// Destroy VM
-	if err := vmClient.Destroy(ctx, vm.ID); err != nil {
-		log.Printf("Failed to destroy VM: %v", err)
+	vm, err := client.CreateVM(ctx, novacron.CreateVMRequest{Name: name, VCPUs: 1, MemoryMB: 256, DiskSizeGB: 1, Image: image})
+	if err != nil {
+		return fmt.Errorf("create VM: %w", err)
 	}
+	fmt.Printf("created VM %s (%s) on %s, state %s, placed by %s\n", vm.ID, vm.Name, vm.PlacedOn, vm.State, vm.PlacedBy)
 
-	fmt.Println("Cleanup complete")
+	got, err := client.GetVM(ctx, vm.ID)
+	if err != nil {
+		return fmt.Errorf("get VM: %w", err)
+	}
+	fmt.Printf("read back VM %s: state %s, %d vCPU, %d MiB\n", got.ID, got.State, got.VCPUs, got.MemoryMB)
+
+	if keep {
+		return nil
+	}
+	if err := client.DeleteVM(ctx, vm.ID); err != nil {
+		return fmt.Errorf("delete VM: %w", err)
+	}
+	if _, err := client.GetVM(ctx, vm.ID); !novacron.IsNotFound(err) {
+		return fmt.Errorf("VM %s still readable after delete (err %v)", vm.ID, err)
+	}
+	fmt.Printf("deleted VM %s\n", vm.ID)
+	return nil
 }

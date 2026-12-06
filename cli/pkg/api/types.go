@@ -1,226 +1,150 @@
 package api
 
-import (
-	"time"
-)
+// Wire types of the canonical api-server routes the CLI calls outside the
+// fabric and marketplace groups: authentication, VMs and VM backups. Field
+// names follow the server's JSON exactly (backend/cmd/api-server).
 
-// VirtualMachine represents a VM resource
-type VirtualMachine struct {
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	Namespace   string            `json:"namespace"`
-	Status      VMStatus          `json:"status"`
-	Spec        VMSpec            `json:"spec"`
-	Metadata    VMMetadata        `json:"metadata"`
-	CreatedAt   time.Time         `json:"createdAt"`
-	UpdatedAt   time.Time         `json:"updatedAt"`
+// LoginRequest is the body of POST /api/auth/login. The server accepts an
+// email or a username as the identifier.
+type LoginRequest struct {
+	Email    string `json:"email,omitempty"`
+	Username string `json:"username,omitempty"`
+	Password string `json:"password"`
 }
 
-// VMStatus represents the status of a VM
-type VMStatus struct {
-	Phase       string          `json:"phase"`
-	Conditions  []VMCondition   `json:"conditions"`
-	NodeName    string          `json:"nodeName"`
-	IPAddresses []string        `json:"ipAddresses"`
-	Resources   ResourceUsage   `json:"resources"`
-	Migration   *MigrationStatus `json:"migration,omitempty"`
+// TwoFactorLoginRequest completes a login that answered requires_2fa.
+type TwoFactorLoginRequest struct {
+	TempToken    string `json:"temp_token"`
+	Code         string `json:"code"`
+	IsBackupCode bool   `json:"is_backup_code,omitempty"`
 }
 
-// VMSpec represents the specification of a VM
-type VMSpec struct {
-	Running         bool             `json:"running"`
-	Template        VMTemplate       `json:"template"`
-	MigrationPolicy *MigrationPolicy `json:"migrationPolicy,omitempty"`
-	SnapshotPolicy  *SnapshotPolicy  `json:"snapshotPolicy,omitempty"`
+// AuthUser is the user object carried by the login, refresh and me answers.
+type AuthUser struct {
+	ID               string   `json:"id"`
+	Email            string   `json:"email"`
+	Role             string   `json:"role"`
+	Roles            []string `json:"roles"`
+	TenantID         string   `json:"tenant_id"`
+	Status           string   `json:"status"`
+	TwoFactorEnabled bool     `json:"two_factor_enabled"`
 }
 
-// VMTemplate represents the VM template
-type VMTemplate struct {
-	Spec VMTemplateSpec `json:"spec"`
+// AuthResponse is the answer of POST /api/auth/login, /api/auth/refresh and
+// /api/auth/2fa/verify-login. When the account has two-factor authentication
+// enabled, login answers Requires2FA with a TempToken instead of a session.
+type AuthResponse struct {
+	Token        string   `json:"token"`
+	RefreshToken string   `json:"refreshToken"`
+	ExpiresAt    string   `json:"expiresAt"`
+	User         AuthUser `json:"user"`
+	Requires2FA  bool     `json:"requires_2fa,omitempty"`
+	TempToken    string   `json:"temp_token,omitempty"`
 }
 
-// VMTemplateSpec represents the VM template specification
-type VMTemplateSpec struct {
-	Resources    Resources         `json:"resources"`
-	Image        VMImage          `json:"image"`
-	Networks     []NetworkInterface `json:"networks"`
-	Volumes      []Volume          `json:"volumes,omitempty"`
-	Devices      []Device          `json:"devices,omitempty"`
-	UserData     string           `json:"userData,omitempty"`
-	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+// AuthSession is the session object of GET /api/auth/me.
+type AuthSession struct {
+	ID        string `json:"id"`
+	ExpiresAt string `json:"expiresAt"`
 }
 
-// Resources represents compute resources
-type Resources struct {
-	CPU    int    `json:"cpu"`
-	Memory string `json:"memory"`
-	Disk   string `json:"disk"`
+// Me is the answer of GET /api/auth/me.
+type Me struct {
+	User    AuthUser     `json:"user"`
+	Session *AuthSession `json:"session,omitempty"`
 }
 
-// ResourceUsage represents resource usage statistics
-type ResourceUsage struct {
-	CPU    ResourceMetric `json:"cpu"`
-	Memory ResourceMetric `json:"memory"`
-	Disk   ResourceMetric `json:"disk"`
+// VM is one row of GET /api/v1/vms and the answer of GET /api/v1/vms/{id}.
+// node_id and organization_id are null for unplaced or unattributed VMs.
+type VM struct {
+	ID             string  `json:"id"`
+	Name           string  `json:"name"`
+	State          string  `json:"state"`
+	Status         string  `json:"status"`
+	VCPUs          int     `json:"vcpus"`
+	MemoryMB       int     `json:"memory_mb"`
+	DiskGB         int     `json:"disk_gb"`
+	NodeID         *string `json:"node_id"`
+	OrganizationID *string `json:"organization_id"`
+	CreatedAt      string  `json:"created_at,omitempty"`
+	UpdatedAt      string  `json:"updated_at,omitempty"`
+	// Set on the create answer: where placement put the VM and which policy
+	// chose the node.
+	PlacedOn string `json:"placed_on,omitempty"`
+	PlacedBy string `json:"placed_by,omitempty"`
+	// Set on the backup-restore answer.
+	RestoredFrom string `json:"restored_from,omitempty"`
 }
 
-// ResourceMetric represents a resource metric
-type ResourceMetric struct {
-	Used       string  `json:"used"`
-	Available  string  `json:"available"`
-	Percentage float64 `json:"percentage"`
+// VMCreateRequest is the body of POST /api/v1/vms. An empty NodeID lets the
+// cluster scheduler place the VM.
+type VMCreateRequest struct {
+	Name       string `json:"name"`
+	VCPUs      int    `json:"vcpus,omitempty"`
+	MemoryMB   int    `json:"memory_mb,omitempty"`
+	DiskSizeGB int    `json:"disk_size_gb,omitempty"`
+	Image      string `json:"image,omitempty"`
+	NodeID     string `json:"node_id,omitempty"`
+	NetworkID  string `json:"network_id,omitempty"`
 }
 
-// VMImage represents the VM image
-type VMImage struct {
-	Source     string `json:"source"`
-	PullPolicy string `json:"pullPolicy,omitempty"`
+// VMActionResult is the answer of the start, stop, pause, resume and restart
+// routes: the VM's state after the action.
+type VMActionResult struct {
+	ID    string `json:"id"`
+	State string `json:"state"`
 }
 
-// NetworkInterface represents a network interface
-type NetworkInterface struct {
-	Name string     `json:"name"`
-	Type string     `json:"type"`
-	IPv4 *IPConfig  `json:"ipv4,omitempty"`
-	IPv6 *IPConfig  `json:"ipv6,omitempty"`
+// VMMigrateRequest is the body of POST /api/v1/vms/{id}/migrate.
+type VMMigrateRequest struct {
+	TargetNode    string `json:"target_node"`
+	MigrationType string `json:"migration_type,omitempty"`
 }
 
-// IPConfig represents IP configuration
-type IPConfig struct {
-	Method  string   `json:"method"`
-	Address string   `json:"address,omitempty"`
-	Gateway string   `json:"gateway,omitempty"`
-	DNS     []string `json:"dns,omitempty"`
+// VMMigrateResult is the answer of a completed migration. Warnings carries the
+// server's cross-architecture notice when the target's CPU differs.
+type VMMigrateResult struct {
+	ID       string   `json:"id"`
+	State    string   `json:"state"`
+	NodeID   string   `json:"node_id"`
+	Warnings []string `json:"warnings,omitempty"`
 }
 
-// Volume represents a storage volume
-type Volume struct {
-	Name         string `json:"name"`
-	Size         string `json:"size"`
-	StorageClass string `json:"storageClass,omitempty"`
-	AccessMode   string `json:"accessMode,omitempty"`
+// VMMetrics is the answer of GET /api/v1/vms/{id}/metrics. The route answers
+// 204 when no sample has been recorded yet.
+type VMMetrics struct {
+	ID          string  `json:"id"`
+	CPUUsage    float64 `json:"cpu_usage"`
+	MemoryUsage float64 `json:"memory_usage"`
 }
 
-// Device represents a hardware device
-type Device struct {
-	Type   string `json:"type"`
-	Vendor string `json:"vendor,omitempty"`
-	Model  string `json:"model,omitempty"`
-	Count  int    `json:"count,omitempty"`
+// VMBackup is one full-disk backup of a KVM guest (GET /api/v1/backups).
+type VMBackup struct {
+	ID             string  `json:"id"`
+	VMID           string  `json:"vm_id"`
+	VMName         string  `json:"vm_name"`
+	OrganizationID *string `json:"organization_id"`
+	NodeID         string  `json:"node_id"`
+	SizeBytes      int64   `json:"size_bytes"`
+	SHA256         string  `json:"sha256"`
+	Status         string  `json:"status"`
+	Error          string  `json:"error"`
+	CreatedAt      string  `json:"created_at"`
+	CompletedAt    *string `json:"completed_at"`
+	// Path is only reported to admins.
+	Path string `json:"path,omitempty"`
 }
 
-// MigrationPolicy represents migration policy
-type MigrationPolicy struct {
-	AllowLiveMigration bool   `json:"allowLiveMigration"`
-	Compression        bool   `json:"compression"`
-	Encrypted          bool   `json:"encrypted"`
-	Bandwidth          string `json:"bandwidth,omitempty"`
+// VMBackupStarted is the 202 answer of POST /api/v1/vms/{id}/backups.
+type VMBackupStarted struct {
+	BackupID string `json:"backup_id"`
+	Status   string `json:"status"`
 }
 
-// SnapshotPolicy represents snapshot policy
-type SnapshotPolicy struct {
-	Schedule  string `json:"schedule"`
-	Retention int    `json:"retention"`
-}
-
-// VMMetadata represents VM metadata
-type VMMetadata struct {
-	Labels      map[string]string `json:"labels,omitempty"`
-	Annotations map[string]string `json:"annotations,omitempty"`
-}
-
-// VMCondition represents a VM condition
-type VMCondition struct {
-	Type               string    `json:"type"`
-	Status             string    `json:"status"`
-	LastTransitionTime time.Time `json:"lastTransitionTime"`
-	Reason             string    `json:"reason,omitempty"`
-	Message            string    `json:"message,omitempty"`
-}
-
-// MigrationStatus represents migration status
-type MigrationStatus struct {
-	State      string    `json:"state"`
-	TargetNode string    `json:"targetNode"`
-	Progress   int       `json:"progress"`
-	StartTime  time.Time `json:"startTime"`
-}
-
-// Node represents a cluster node
-type Node struct {
-	Name      string         `json:"name"`
-	Status    NodeStatus     `json:"status"`
-	Capacity  Resources      `json:"capacity"`
-	Available Resources      `json:"available"`
-	Labels    map[string]string `json:"labels"`
-	CreatedAt time.Time      `json:"createdAt"`
-}
-
-// NodeStatus represents node status
-type NodeStatus struct {
-	Phase      string         `json:"phase"`
-	Conditions []NodeCondition `json:"conditions"`
-	Addresses  []NodeAddress   `json:"addresses"`
-}
-
-// NodeCondition represents a node condition
-type NodeCondition struct {
-	Type    string    `json:"type"`
-	Status  string    `json:"status"`
-	Reason  string    `json:"reason,omitempty"`
-	Message string    `json:"message,omitempty"`
-	LastHeartbeatTime time.Time `json:"lastHeartbeatTime"`
-}
-
-// NodeAddress represents a node address
-type NodeAddress struct {
-	Type    string `json:"type"`
-	Address string `json:"address"`
-}
-
-// Snapshot represents a VM snapshot
-type Snapshot struct {
-	ID        string            `json:"id"`
-	Name      string            `json:"name"`
-	VMID      string            `json:"vmId"`
-	Size      string            `json:"size"`
-	Status    string            `json:"status"`
-	CreatedAt time.Time         `json:"createdAt"`
-	Labels    map[string]string `json:"labels,omitempty"`
-}
-
-// Cluster represents cluster information
-type Cluster struct {
-	Name       string         `json:"name"`
-	Version    string         `json:"version"`
-	Status     ClusterStatus  `json:"status"`
-	Nodes      int            `json:"nodes"`
-	VMs        int            `json:"vms"`
-	Capacity   Resources      `json:"capacity"`
-	Used       Resources      `json:"used"`
-}
-
-// ClusterStatus represents cluster status
-type ClusterStatus struct {
-	Phase   string `json:"phase"`
-	Message string `json:"message,omitempty"`
-}
-
-// Event represents a cluster event
-type Event struct {
-	ID        string    `json:"id"`
-	Type      string    `json:"type"`
-	Reason    string    `json:"reason"`
-	Message   string    `json:"message"`
-	Object    string    `json:"object"`
-	Timestamp time.Time `json:"timestamp"`
-}
-
-// Metric represents a performance metric
-type Metric struct {
-	Name      string    `json:"name"`
-	Value     float64   `json:"value"`
-	Unit      string    `json:"unit"`
-	Timestamp time.Time `json:"timestamp"`
-	Labels    map[string]string `json:"labels,omitempty"`
+// Image is one boot image in a node's image directory (GET /api/images). VM
+// and order requests name an image by Name.
+type Image struct {
+	Name      string `json:"name"`
+	SizeBytes int64  `json:"size_bytes"`
+	Format    string `json:"format"`
 }

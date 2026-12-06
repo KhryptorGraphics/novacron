@@ -72,7 +72,7 @@ func newMarketplaceOffersCommand() *cobra.Command {
 				return err
 			}
 
-			return printFabricPayload(cmd, offers, func(w io.Writer) error {
+			return printPayload(cmd, offers, func(w io.Writer) error {
 				return printMarketplaceOffers(w, offers)
 			})
 		},
@@ -112,7 +112,7 @@ returns. It is billed at the offer's prices at the time of the order.`,
 				return err
 			}
 
-			return printFabricPayload(cmd, order, func(w io.Writer) error {
+			return printPayload(cmd, order, func(w io.Writer) error {
 				return printMarketplaceOrder(w, order)
 			})
 		},
@@ -122,7 +122,7 @@ returns. It is billed at the offer's prices at the time of the order.`,
 	cmd.Flags().IntVar(&req.VCPUs, "vcpus", 0, "virtual CPUs (required)")
 	cmd.Flags().IntVar(&req.MemoryMB, "memory-mb", 0, "memory in MB (required)")
 	cmd.Flags().IntVar(&req.DiskSizeGB, "disk-gb", 0, "disk size in GB (required)")
-	cmd.Flags().StringVar(&req.Image, "image", "", "image to boot (default: the node's default image)")
+	cmd.Flags().StringVar(&req.Image, "image", "", "file name of an image on the offer's node, as listed by 'novacron images --node NODE' (default: the node's default image)")
 	for _, name := range []string{"offer", "name", "vcpus", "memory-mb", "disk-gb"} {
 		_ = cmd.MarkFlagRequired(name)
 	}
@@ -174,7 +174,7 @@ on your offers. Admins see every order. Each order shows its guest's live state;
 				return err
 			}
 
-			return printFabricPayload(cmd, orders, func(w io.Writer) error {
+			return printPayload(cmd, orders, func(w io.Writer) error {
 				return printMarketplaceOrders(w, orders)
 			})
 		},
@@ -235,7 +235,7 @@ payout, paid has been paid out.`,
 				return err
 			}
 
-			return printFabricPayload(cmd, earnings, func(w io.Writer) error {
+			return printPayload(cmd, earnings, func(w io.Writer) error {
 				return printMarketplaceEarnings(w, earnings)
 			})
 		},
@@ -249,7 +249,7 @@ func printMarketplaceOffers(w io.Writer, offers []api.MarketplaceOffer) error {
 		return err
 	}
 
-	tw := newFabricTable(w)
+	tw := newTable(w)
 	fmt.Fprintln(tw, "OFFER ID\tTITLE\tOPERATOR\tNODE\tARCH\tVCPU PRICE\tMAX SIZE\tMEM FREE\tREACHABLE\tRATING")
 	for _, offer := range offers {
 		arch, memFree, reachable := "-", "-", "-"
@@ -277,15 +277,15 @@ func printMarketplaceOffers(w io.Writer, offers []api.MarketplaceOffer) error {
 
 // printMarketplaceOrder writes one order's fields.
 func printMarketplaceOrder(w io.Writer, order *api.MarketplaceOrder) error {
-	fabricField(w, "Order ID", order.ID)
-	fabricField(w, "Status", orDash(order.Status))
-	fabricField(w, "Offer", orDash(order.OfferTitle))
-	fabricField(w, "Node", orDash(order.NodeID))
-	fabricField(w, "VM", orDash(order.VMID))
-	fabricField(w, "Size", formatOrderSize(order.VCPUs, order.MemoryMB, order.DiskGB))
-	fabricField(w, "Price", formatVCPUPrice(order.USDPerVCPUHour))
+	field(w, "Order ID", order.ID)
+	field(w, "Status", orDash(order.Status))
+	field(w, "Offer", orDash(order.OfferTitle))
+	field(w, "Node", orDash(order.NodeID))
+	field(w, "VM", orDash(order.VMID))
+	field(w, "Size", formatOrderSize(order.VCPUs, order.MemoryMB, order.DiskGB))
+	field(w, "Price", formatVCPUPrice(order.USDPerVCPUHour))
 	if order.Error != "" {
-		fabricField(w, "Error", order.Error)
+		field(w, "Error", order.Error)
 	}
 	return nil
 }
@@ -297,7 +297,7 @@ func printMarketplaceOrders(w io.Writer, orders []api.MarketplaceOrder) error {
 		return err
 	}
 
-	tw := newFabricTable(w)
+	tw := newTable(w)
 	fmt.Fprintln(tw, "ORDER ID\tNAME\tOFFER\tNODE\tSIZE\tSTATUS\tVM STATE\tSTARTED")
 	for _, order := range orders {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
@@ -318,15 +318,15 @@ func printMarketplaceOrders(w io.Writer, orders []api.MarketplaceOrder) error {
 // printMarketplaceEarnings writes the totals, then the per-offer and monthly
 // tables.
 func printMarketplaceEarnings(w io.Writer, e *api.MarketplaceEarnings) error {
-	fabricField(w, "Pending", formatCents(e.PendingCents))
-	fabricField(w, "Accrued", formatCents(e.AccruedCents))
-	fabricField(w, "Paid", formatCents(e.PaidCents))
+	field(w, "Pending", formatCents(e.PendingCents))
+	field(w, "Accrued", formatCents(e.AccruedCents))
+	field(w, "Paid", formatCents(e.PaidCents))
 
 	fmt.Fprintln(w)
 	if len(e.ByOffer) == 0 {
 		fmt.Fprintln(w, "No offer earnings yet")
 	} else {
-		tw := newFabricTable(w)
+		tw := newTable(w)
 		fmt.Fprintln(tw, "OFFER ID\tTITLE\tORDERS\tGROSS\tNET")
 		for _, offer := range e.ByOffer {
 			fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\n",
@@ -342,7 +342,7 @@ func printMarketplaceEarnings(w io.Writer, e *api.MarketplaceEarnings) error {
 		return nil
 	}
 	fmt.Fprintln(w)
-	tw := newFabricTable(w)
+	tw := newTable(w)
 	fmt.Fprintln(tw, "MONTH\tGROSS\tNET")
 	for _, month := range e.Monthly {
 		fmt.Fprintf(tw, "%s\t%s\t%s\n", month.Month, formatCents(month.GrossCents), formatCents(month.NetCents))

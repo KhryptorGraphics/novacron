@@ -5,65 +5,51 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
-
-	"github.com/gorilla/websocket"
-	"github.com/novacron/cli/pkg/auth"
 )
 
 // TrustedOperatorHeader is the opt-in marker the fabric job / work-unit
-// submit routes require. Those routes run the workload as a native process in
-// the api-server's account (there is no sandbox), so a client must state that
-// it intends that by sending this header. It is an intent marker, not an
-// authorization control — the server still checks the caller's admin role.
+// submit routes require. Those routes run the workload as a native process on
+// a fabric node (sandboxed only where the node enables bubblewrap), so a client
+// must state that it intends that by sending this header. It is an intent
+// marker, not an authorization control: the server still checks the caller's
+// admin role.
 const TrustedOperatorHeader = "X-NovaCron-Trusted-Operator"
 
 // Client is the main API client
 type Client struct {
 	baseURL    string
-	wsURL      string
 	httpClient *http.Client
-	auth       auth.Authenticator
 	token      string
 }
 
-// NewClient creates a new API client
+// NewClient creates a new API client for an http or https server URL.
 func NewClient(baseURL string, options ...Option) (*Client, error) {
-	// Parse base URL
 	u, err := url.Parse(baseURL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid base URL: %w", err)
+		return nil, fmt.Errorf("invalid server URL %q: %w", baseURL, err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("invalid server URL %q: want http://host:port or https://host:port", baseURL)
 	}
 
-	// Determine WebSocket URL
-	wsScheme := "ws"
-	if u.Scheme == "https" {
-		wsScheme = "wss"
-	}
-	wsURL := fmt.Sprintf("%s://%s", wsScheme, u.Host)
-
-	// Create HTTP client with defaults
-	httpClient := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: false,
+	client := &Client{
+		baseURL: strings.TrimRight(baseURL, "/"),
+		httpClient: &http.Client{
+			Timeout: 30 * time.Second,
+			Transport: &http.Transport{
+				Proxy:           http.ProxyFromEnvironment,
+				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 			},
 		},
 	}
 
-	client := &Client{
-		baseURL:    baseURL,
-		wsURL:      wsURL,
-		httpClient: httpClient,
-	}
-
-	// Apply options
 	for _, opt := range options {
 		opt(client)
 	}
@@ -81,18 +67,11 @@ func WithHTTPClient(httpClient *http.Client) Option {
 	}
 }
 
-// WithAuth sets the authenticator
-func WithAuth(auth auth.Authenticator) Option {
-	return func(c *Client) {
-		c.auth = auth
-	}
-}
-
-// WithInsecure disables TLS verification
+// WithInsecure disables TLS certificate verification
 func WithInsecure(insecure bool) Option {
 	return func(c *Client) {
 		if transport, ok := c.httpClient.Transport.(*http.Transport); ok {
-			transport.TLSClientConfig.InsecureSkipVerify = insecure
+			transport.TLSClientConfig.InsecureSkipVerify = insecure // #nosec G402 -- opt-in per cluster (--insecure)
 		}
 	}
 }
@@ -104,7 +83,12 @@ func WithTimeout(timeout time.Duration) Option {
 	}
 }
 
-// SetToken sets the authentication token
+// BaseURL returns the server URL the client talks to.
+func (c *Client) BaseURL() string {
+	return c.baseURL
+}
+
+// SetToken sets the bearer token sent with every request
 func (c *Client) SetToken(token string) {
 	c.token = token
 }
@@ -119,8 +103,8 @@ func (c *Client) Request(ctx context.Context, method, path string, body interfac
 // extension point for routes that require an opt-in marker (for example the
 // trusted-operator header on the fabric job / work-unit submit routes).
 func (c *Client) RequestWithHeaders(ctx context.Context, method, path string, body interface{}, headers map[string]string) (*http.Response, error) {
-	// Build URL
-	url := c.baseURL + path
+	// Build the request URL
+	reqURL := c.baseURL + path
 
 	// Encode body if present
 	var bodyReader io.Reader
@@ -133,7 +117,7 @@ func (c *Client) RequestWithHeaders(ctx context.Context, method, path string, bo
 	}
 
 	// Create request
-	req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
@@ -148,16 +132,12 @@ func (c *Client) RequestWithHeaders(ctx context.Context, method, path string, bo
 	// Add authentication
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
-	} else if c.auth != nil {
-		if err := c.auth.Apply(req); err != nil {
-			return nil, fmt.Errorf("failed to apply authentication: %w", err)
-		}
 	}
 
 	// Send request
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("request failed: %w", err)
+		return nil, fmt.Errorf("cannot reach %s: %w", c.baseURL, unwrapURLError(err))
 	}
 
 	// Check for errors
@@ -280,54 +260,14 @@ func (c *Client) Delete(ctx context.Context, path string) error {
 	return nil
 }
 
-// WebSocket creates a WebSocket connection
-func (c *Client) WebSocket(ctx context.Context, path string) (*WebSocketConn, error) {
-	// Build WebSocket URL
-	url := c.wsURL + path
-
-	// Create dialer
-	dialer := websocket.Dialer{
-		HandshakeTimeout: 10 * time.Second,
+// unwrapURLError drops net/url's "Get \"<url>\":" prefix; the caller already
+// names the server.
+func unwrapURLError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
 	}
-
-	// Set TLS config if needed
-	if transport, ok := c.httpClient.Transport.(*http.Transport); ok {
-		dialer.TLSClientConfig = transport.TLSClientConfig
-	}
-
-	// Prepare headers
-	headers := http.Header{}
-	if c.token != "" {
-		headers.Set("Authorization", "Bearer "+c.token)
-	}
-
-	// Connect
-	conn, _, err := dialer.DialContext(ctx, url, headers)
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to WebSocket: %w", err)
-	}
-
-	return &WebSocketConn{conn: conn}, nil
-}
-
-// WebSocketConn wraps a WebSocket connection
-type WebSocketConn struct {
-	conn *websocket.Conn
-}
-
-// Send sends a message over the WebSocket
-func (w *WebSocketConn) Send(msg interface{}) error {
-	return w.conn.WriteJSON(msg)
-}
-
-// Receive receives a message from the WebSocket
-func (w *WebSocketConn) Receive(msg interface{}) error {
-	return w.conn.ReadJSON(msg)
-}
-
-// Close closes the WebSocket connection
-func (w *WebSocketConn) Close() error {
-	return w.conn.Close()
+	return err
 }
 
 // ErrorResponse represents an API error

@@ -8,7 +8,7 @@
 import { EventEmitter } from 'events';
 import * as net from 'net';
 import * as tls from 'tls';
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'crypto';
 
 // Protocol constants
 export const PROTOCOL_VERSION = 3;
@@ -359,7 +359,7 @@ export class Client extends EventEmitter {
       version: PROTOCOL_VERSION,
       type: msgType,
       timestamp: Date.now(),
-      requestId: uuidv4(),
+      requestId: randomUUID(),
       payload: payloadBuffer,
     };
 
@@ -534,7 +534,7 @@ export class Client extends EventEmitter {
       throw new DWCPError('Max streams reached');
     }
 
-    const streamId = uuidv4();
+    const streamId = randomUUID();
     const stream = new Stream(streamId, this);
 
     this.streams.set(streamId, stream);

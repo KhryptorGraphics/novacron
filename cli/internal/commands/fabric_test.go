@@ -18,6 +18,7 @@ import (
 type recordedRequest struct {
 	Method string
 	Path   string
+	Query  string
 	Body   []byte
 }
 
@@ -32,7 +33,7 @@ func startFabricServer(t *testing.T, status int, body string) (*httptest.Server,
 		if err != nil {
 			t.Errorf("failed to read request body: %v", err)
 		}
-		recorded.Method, recorded.Path, recorded.Body = r.Method, r.URL.Path, payload
+		recorded.Method, recorded.Path, recorded.Query, recorded.Body = r.Method, r.URL.Path, r.URL.RawQuery, payload
 
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)

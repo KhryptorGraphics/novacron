@@ -20,6 +20,9 @@ import {
 // Default request timeout, mirroring the DWCP client's defaultConfig.
 export const DEFAULT_FABRIC_TIMEOUT = 60000;
 
+// Largest ?limit= the paged invoice and marketplace lists accept.
+export const LIST_PAGE_LIMIT = 500;
+
 // TRUSTED_OPERATOR_HEADER is the opt-in marker the fabric job / work-unit
 // submit routes require. Those routes run the workload as a native process in
 // the api-server's account (there is no sandbox), so a client must state that
@@ -308,6 +311,27 @@ export abstract class APIClientBase {
     return this.token;
   }
 
+  /**
+   * Read every page of a paged list ({[key]: [...], limit, offset, has_more})
+   * from offset 0, `limit` items at a time, until has_more is false or a page
+   * comes back empty.
+   */
+  protected async listAll<T>(path: string, key: string, limit: number): Promise<T[]> {
+    const separator = path.includes('?') ? '&' : '?';
+    const all: T[] = [];
+    for (;;) {
+      const page = await this.request<Record<string, unknown> | null>(
+        'GET',
+        `${path}${separator}limit=${limit}&offset=${all.length}`
+      );
+      const items = page && Array.isArray(page[key]) ? (page[key] as T[]) : [];
+      all.push(...items);
+      if (items.length === 0 || page?.has_more !== true) {
+        return all;
+      }
+    }
+  }
+
   protected async request<T>(
     method: string,
     path: string,
@@ -505,13 +529,10 @@ export class FabricClient extends APIClientBase {
 
   // Invoices generated from measured usage, newest first. Admins see every
   // org's invoices (or one org with orgId); everyone else sees only their own.
+  // Reads every page.
   async listInvoices(orgId?: string): Promise<Invoice[]> {
     const query = orgId ? `?org_id=${encodeURIComponent(orgId)}` : '';
-    const data = await this.request<{ invoices: Invoice[] }>(
-      'GET',
-      `/api/billing/invoices${query}`
-    );
-    return data.invoices;
+    return this.listAll<Invoice>(`/api/billing/invoices${query}`, 'invoices', LIST_PAGE_LIMIT);
   }
 
   // One invoice with its priced line items.

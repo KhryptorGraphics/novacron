@@ -1,45 +1,38 @@
-"""
-NovaCron Python SDK
+"""NovaCron Python SDK: async client of the api-server REST API."""
 
-A comprehensive SDK for interacting with NovaCron VM management platform.
-"""
+__version__ = "2.0.0"
 
-__version__ = "1.0.0"
-
-from .client import NovaCronClient
+from .client import NovaCronClient, POWER_ACTIONS
+from .exceptions import (
+    APIError,
+    AuthenticationError,
+    ConflictError,
+    NovaCronError,
+    PermissionDeniedError,
+    ResourceNotFoundError,
+    TransportError,
+    TwoFactorRequiredError,
+    ValidationError,
+)
 from .models import (
     VM,
-    VMConfig,
-    VMMetrics,
-    VMTemplate,
-    Migration,
-    Node,
+    Backup,
+    BackupStarted,
     CreateVMRequest,
-    UpdateVMRequest,
-    MigrationRequest,
-)
-from .exceptions import (
-    NovaCronException,
-    AuthenticationError,
-    ResourceNotFoundError,
-    ValidationError,
-    APIError,
+    Image,
+    Me,
+    MigrateResult,
+    PowerResult,
+    Session,
+    User,
+    VMMetrics,
 )
 
 __all__ = [
-    "NovaCronClient",
-    "VM",
-    "VMConfig", 
-    "VMMetrics",
-    "VMTemplate",
-    "Migration",
-    "Node",
-    "CreateVMRequest",
-    "UpdateVMRequest",
-    "MigrationRequest",
-    "NovaCronException",
-    "AuthenticationError",
-    "ResourceNotFoundError",
-    "ValidationError",
-    "APIError",
+    "NovaCronClient", "POWER_ACTIONS",
+    "APIError", "AuthenticationError", "ConflictError", "NovaCronError",
+    "PermissionDeniedError", "ResourceNotFoundError", "TransportError",
+    "TwoFactorRequiredError", "ValidationError",
+    "VM", "Backup", "BackupStarted", "CreateVMRequest", "Image", "Me",
+    "MigrateResult", "PowerResult", "Session", "User", "VMMetrics",
 ]

@@ -1,11 +1,12 @@
+// Package config manages the CLI's cluster list in ~/.novacron/config.yaml.
 package config
 
 import (
-	"encoding/json"
+	"errors"
 	"fmt"
-	"io/ioutil"
 	"os"
 	"path/filepath"
+	"sort"
 
 	"github.com/mitchellh/go-homedir"
 	"gopkg.in/yaml.v3"
@@ -15,28 +16,17 @@ import (
 type Config struct {
 	CurrentCluster string             `json:"currentCluster" yaml:"currentCluster"`
 	Clusters       map[string]Cluster `json:"clusters" yaml:"clusters"`
-	Preferences    Preferences        `json:"preferences" yaml:"preferences"`
 }
 
-// Cluster represents a cluster configuration
+// Cluster is one NovaCron api-server the CLI can talk to.
 type Cluster struct {
-	Name      string `json:"name" yaml:"name"`
-	Server    string `json:"server" yaml:"server"`
-	Insecure  bool   `json:"insecure" yaml:"insecure"`
-	Namespace string `json:"namespace" yaml:"namespace"`
-	AuthType  string `json:"authType" yaml:"authType"`
-	AuthData  string `json:"authData" yaml:"authData"`
+	Name     string `json:"name" yaml:"name"`
+	Server   string `json:"server" yaml:"server"`
+	Insecure bool   `json:"insecure" yaml:"insecure"`
 }
 
-// Preferences represents user preferences
-type Preferences struct {
-	Output    string `json:"output" yaml:"output"`
-	NoColor   bool   `json:"noColor" yaml:"noColor"`
-	Verbose   bool   `json:"verbose" yaml:"verbose"`
-	Editor    string `json:"editor" yaml:"editor"`
-	PageSize  int    `json:"pageSize" yaml:"pageSize"`
-	Timeout   int    `json:"timeout" yaml:"timeout"`
-}
+// ErrNoCurrentCluster is returned when no cluster is selected.
+var ErrNoCurrentCluster = errors.New("no current cluster set")
 
 // Manager manages CLI configuration
 type Manager struct {
@@ -44,190 +34,130 @@ type Manager struct {
 	config *Config
 }
 
-// NewManager creates a new configuration manager
+// DefaultPath returns ~/.novacron/config.yaml.
+func DefaultPath() (string, error) {
+	home, err := homedir.Dir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".novacron", "config.yaml"), nil
+}
+
+// NewManager loads the configuration at path (DefaultPath when empty). A
+// missing file yields an empty configuration; it is written on the first Save.
 func NewManager(path string) (*Manager, error) {
 	if path == "" {
-		home, err := homedir.Dir()
-		if err != nil {
+		var err error
+		if path, err = DefaultPath(); err != nil {
 			return nil, err
 		}
-		path = filepath.Join(home, ".novacron", "config.yaml")
 	}
 
 	m := &Manager{path: path}
-
-	// Load existing config or create default
 	if err := m.Load(); err != nil {
 		if !os.IsNotExist(err) {
 			return nil, err
 		}
-		// Create default config
-		m.config = DefaultConfig()
+		m.config = &Config{Clusters: make(map[string]Cluster)}
 	}
-
 	return m, nil
 }
 
-// DefaultConfig returns the default configuration
-func DefaultConfig() *Config {
-	return &Config{
-		CurrentCluster: "",
-		Clusters:       make(map[string]Cluster),
-		Preferences: Preferences{
-			Output:   "table",
-			NoColor:  false,
-			Verbose:  false,
-			Editor:   os.Getenv("EDITOR"),
-			PageSize: 20,
-			Timeout:  30,
-		},
-	}
+// Path returns the file the configuration is stored in.
+func (m *Manager) Path() string {
+	return m.path
 }
 
 // Load loads the configuration from disk
 func (m *Manager) Load() error {
-	data, err := ioutil.ReadFile(m.path)
+	data, err := os.ReadFile(m.path)
 	if err != nil {
 		return err
 	}
 
-	var config Config
-	if err := yaml.Unmarshal(data, &config); err != nil {
-		return err
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return fmt.Errorf("%s: %w", m.path, err)
 	}
-
-	m.config = &config
+	if cfg.Clusters == nil {
+		cfg.Clusters = make(map[string]Cluster)
+	}
+	m.config = &cfg
 	return nil
 }
 
-// Save saves the configuration to disk
+// Save writes the configuration to disk
 func (m *Manager) Save() error {
-	// Ensure directory exists
-	dir := filepath.Dir(m.path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(m.path), 0700); err != nil {
 		return err
 	}
-
-	// Marshal to YAML
 	data, err := yaml.Marshal(m.config)
 	if err != nil {
 		return err
 	}
-
-	// Write to file
-	return ioutil.WriteFile(m.path, data, 0644)
+	return os.WriteFile(m.path, data, 0600)
 }
 
 // Get returns the current configuration
 func (m *Manager) Get() *Config {
-	if m.config == nil {
-		m.config = DefaultConfig()
-	}
 	return m.config
+}
+
+// Cluster returns the named cluster.
+func (m *Manager) Cluster(name string) (*Cluster, error) {
+	cluster, ok := m.config.Clusters[name]
+	if !ok {
+		return nil, fmt.Errorf("cluster %q not found in %s", name, m.path)
+	}
+	return &cluster, nil
 }
 
 // GetCurrentCluster returns the current cluster configuration
 func (m *Manager) GetCurrentCluster() (*Cluster, error) {
-	config := m.Get()
-	if config.CurrentCluster == "" {
-		return nil, fmt.Errorf("no current cluster set")
+	if m.config.CurrentCluster == "" {
+		return nil, ErrNoCurrentCluster
 	}
-
-	cluster, ok := config.Clusters[config.CurrentCluster]
-	if !ok {
-		return nil, fmt.Errorf("cluster %s not found", config.CurrentCluster)
-	}
-
-	return &cluster, nil
+	return m.Cluster(m.config.CurrentCluster)
 }
 
-// SetCurrentCluster sets the current cluster
+// SetCurrentCluster selects the current cluster and saves.
 func (m *Manager) SetCurrentCluster(name string) error {
-	config := m.Get()
-	
-	if _, ok := config.Clusters[name]; !ok {
-		return fmt.Errorf("cluster %s not found", name)
+	if _, ok := m.config.Clusters[name]; !ok {
+		return fmt.Errorf("cluster %q not found in %s", name, m.path)
 	}
-
-	config.CurrentCluster = name
+	m.config.CurrentCluster = name
 	return m.Save()
 }
 
-// AddCluster adds a new cluster configuration
-func (m *Manager) AddCluster(cluster Cluster) error {
-	config := m.Get()
-	
-	if config.Clusters == nil {
-		config.Clusters = make(map[string]Cluster)
+// SetCluster adds or replaces a cluster and saves. The first cluster added
+// becomes the current one.
+func (m *Manager) SetCluster(cluster Cluster) error {
+	m.config.Clusters[cluster.Name] = cluster
+	if m.config.CurrentCluster == "" {
+		m.config.CurrentCluster = cluster.Name
 	}
-
-	config.Clusters[cluster.Name] = cluster
-	
-	// Set as current if it's the first cluster
-	if config.CurrentCluster == "" {
-		config.CurrentCluster = cluster.Name
-	}
-
 	return m.Save()
 }
 
-// RemoveCluster removes a cluster configuration
+// RemoveCluster removes a cluster and saves. Removing the current cluster
+// clears the selection.
 func (m *Manager) RemoveCluster(name string) error {
-	config := m.Get()
-	
-	delete(config.Clusters, name)
-	
-	// Clear current cluster if it was removed
-	if config.CurrentCluster == name {
-		config.CurrentCluster = ""
-		// Set to first available cluster if any
-		for k := range config.Clusters {
-			config.CurrentCluster = k
-			break
-		}
+	if _, ok := m.config.Clusters[name]; !ok {
+		return fmt.Errorf("cluster %q not found in %s", name, m.path)
 	}
-
-	return m.Save()
-}
-
-// UpdateCluster updates a cluster configuration
-func (m *Manager) UpdateCluster(cluster Cluster) error {
-	config := m.Get()
-	
-	if _, ok := config.Clusters[cluster.Name]; !ok {
-		return fmt.Errorf("cluster %s not found", cluster.Name)
+	delete(m.config.Clusters, name)
+	if m.config.CurrentCluster == name {
+		m.config.CurrentCluster = ""
 	}
-
-	config.Clusters[cluster.Name] = cluster
 	return m.Save()
 }
 
-// GetPreferences returns user preferences
-func (m *Manager) GetPreferences() Preferences {
-	config := m.Get()
-	return config.Preferences
-}
-
-// UpdatePreferences updates user preferences
-func (m *Manager) UpdatePreferences(prefs Preferences) error {
-	config := m.Get()
-	config.Preferences = prefs
-	return m.Save()
-}
-
-// Export exports configuration to JSON
-func (m *Manager) Export() ([]byte, error) {
-	config := m.Get()
-	return json.MarshalIndent(config, "", "  ")
-}
-
-// Import imports configuration from JSON
-func (m *Manager) Import(data []byte) error {
-	var config Config
-	if err := json.Unmarshal(data, &config); err != nil {
-		return err
+// ClusterNames returns the configured cluster names in sorted order.
+func (m *Manager) ClusterNames() []string {
+	names := make([]string, 0, len(m.config.Clusters))
+	for name := range m.config.Clusters {
+		names = append(names, name)
 	}
-
-	m.config = &config
-	return m.Save()
+	sort.Strings(names)
+	return names
 }

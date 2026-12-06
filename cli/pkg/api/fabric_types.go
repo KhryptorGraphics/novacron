@@ -135,12 +135,12 @@ type FabricUsageRates struct {
 
 // FabricUsageSummary is the billing summary endpoint's payload.
 type FabricUsageSummary struct {
-	OrgID    string             `json:"org_id,omitempty"`
-	From     string             `json:"from"`
-	To       string             `json:"to"`
-	Totals   FabricUsageTotals   `json:"totals"`
-	RateCard FabricUsageRates   `json:"rate_card"`
-	Note     string             `json:"note,omitempty"`
+	OrgID    string            `json:"org_id,omitempty"`
+	From     string            `json:"from"`
+	To       string            `json:"to"`
+	Totals   FabricUsageTotals `json:"totals"`
+	RateCard FabricUsageRates  `json:"rate_card"`
+	Note     string            `json:"note,omitempty"`
 }
 
 // FabricInvoice is one numbered, priced document for an organization and a

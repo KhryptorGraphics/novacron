@@ -525,10 +525,28 @@ describe('FabricClient invoices', () => {
 
     expect(server.requests[0]).toMatchObject({
       method: 'GET',
-      path: '/api/billing/invoices',
+      path: '/api/billing/invoices?limit=500&offset=0',
     });
     expect(fetched[0].number).toBe('INV-202610-ABCDEF01');
     expect(fetched[0].total_cents).toBe(1234);
+  });
+
+  it('reads every page of invoices', async () => {
+    // One invoice per page, whatever the limit.
+    const server = await startMockServer((req) => {
+      const offset = Number(new URL(req.path, 'http://x').searchParams.get('offset'));
+      const all = [invoice, { ...invoice, id: 'inv-2', number: 'INV-202609-00000002' }];
+      return { body: { invoices: all.slice(offset, offset + 1), limit: 1, offset, has_more: offset + 1 < all.length } };
+    });
+    const client = new FabricClient({ baseUrl: server.url, token: 'jwt-1' });
+
+    const fetched = await client.listInvoices();
+
+    expect(fetched.map((i) => i.number)).toEqual(['INV-202610-ABCDEF01', 'INV-202609-00000002']);
+    expect(server.requests.map((r) => r.path)).toEqual([
+      '/api/billing/invoices?limit=500&offset=0',
+      '/api/billing/invoices?limit=500&offset=1',
+    ]);
   });
 
   it('scopes the invoice list to a specific org when asked', async () => {
@@ -537,7 +555,7 @@ describe('FabricClient invoices', () => {
 
     await client.listInvoices('org-9');
 
-    expect(server.requests[0].path).toBe('/api/billing/invoices?org_id=org-9');
+    expect(server.requests[0].path).toBe('/api/billing/invoices?org_id=org-9&limit=500&offset=0');
   });
 
   it('gets one invoice with its priced line items', async () => {

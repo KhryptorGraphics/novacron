@@ -1,347 +1,234 @@
+"""Typed views of the api-server's JSON answers.
+
+Each ``from_dict`` ignores keys it does not know, so a newer server that adds
+fields does not break an older SDK.
 """
-NovaCron SDK Data Models
-"""
 
-from dataclasses import dataclass, asdict
-from datetime import datetime
-from typing import Dict, List, Optional, Any
-from enum import Enum
+from dataclasses import asdict, dataclass, field
+from typing import Any, Dict, List, Optional
 
 
-class VMState(str, Enum):
-    """VM state enumeration"""
-    UNKNOWN = "unknown"
-    CREATED = "created"
-    CREATING = "creating"
-    PROVISIONING = "provisioning"
-    RUNNING = "running"
-    STOPPED = "stopped"
-    PAUSED = "paused"
-    PAUSING = "pausing"
-    RESUMING = "resuming"
-    RESTARTING = "restarting"
-    DELETING = "deleting"
-    MIGRATING = "migrating"
-    FAILED = "failed"
-
-
-class MigrationType(str, Enum):
-    """Migration type enumeration"""
-    COLD = "cold"
-    WARM = "warm"
-    LIVE = "live"
-
-
-class MigrationStatus(str, Enum):
-    """Migration status enumeration"""
-    PENDING = "pending"
-    RUNNING = "running"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
+def _drop_none(values: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in values.items() if v is not None}
 
 
 @dataclass
-class VMConfig:
-    """VM configuration"""
-    cpu_shares: int = 1024
-    memory_mb: int = 512
-    disk_size_gb: int = 10
-    command: Optional[str] = None
-    args: Optional[List[str]] = None
-    env: Optional[Dict[str, str]] = None
-    network_id: Optional[str] = None
-    work_dir: Optional[str] = None
-    rootfs: Optional[str] = None
-    mounts: Optional[List[Dict]] = None
-    tags: Optional[Dict[str, str]] = None
-
-    def dict(self) -> Dict[str, Any]:
-        """Convert to dictionary"""
-        return asdict(self)
+class User:
+    id: str
+    email: str
+    role: str = ""
+    roles: List[str] = field(default_factory=list)
+    tenant_id: str = ""
+    status: str = ""
+    two_factor_enabled: bool = False
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> 'VMConfig':
-        """Create from dictionary"""
+    def from_dict(cls, data: Dict[str, Any]) -> "User":
         return cls(
-            cpu_shares=data.get('cpu_shares', 1024),
-            memory_mb=data.get('memory_mb', 512),
-            disk_size_gb=data.get('disk_size_gb', 10),
-            command=data.get('command'),
-            args=data.get('args'),
-            env=data.get('env'),
-            network_id=data.get('network_id'),
-            work_dir=data.get('work_dir'),
-            rootfs=data.get('rootfs'),
-            mounts=data.get('mounts'),
-            tags=data.get('tags'),
+            id=str(data.get("id", "")),
+            email=data.get("email", ""),
+            role=data.get("role", ""),
+            roles=list(data.get("roles") or []),
+            tenant_id=data.get("tenant_id", ""),
+            status=data.get("status", ""),
+            two_factor_enabled=bool(data.get("two_factor_enabled", False)),
+        )
+
+
+@dataclass
+class Session:
+    """One login: the access token, its refresh token and expiry (RFC 3339)."""
+
+    token: str
+    refresh_token: str
+    expires_at: str
+    user: User
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Session":
+        return cls(
+            token=data.get("token", ""),
+            refresh_token=data.get("refreshToken", ""),
+            expires_at=data.get("expiresAt", ""),
+            user=User.from_dict(data.get("user") or {}),
+        )
+
+
+@dataclass
+class Me:
+    """GET /api/auth/me: the caller and the server-side session."""
+
+    user: User
+    session_id: Optional[str] = None
+    session_expires_at: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "Me":
+        session = data.get("session") or {}
+        return cls(
+            user=User.from_dict(data.get("user") or {}),
+            session_id=session.get("id"),
+            session_expires_at=session.get("expiresAt"),
         )
 
 
 @dataclass
 class VM:
-    """Virtual Machine representation"""
+    """A virtual machine. ``node_id`` / ``organization_id`` are None when
+    unplaced / unattributed; ``state`` is reconciled with the hypervisor."""
+
     id: str
     name: str
-    state: VMState
+    state: str
+    vcpus: int = 0
+    memory_mb: int = 0
+    disk_gb: int = 0
     node_id: Optional[str] = None
-    owner_id: Optional[int] = None
-    tenant_id: str = "default"
-    config: Optional[VMConfig] = None
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
-
-    def dict(self) -> Dict[str, Any]:
-        """Convert to dictionary"""
-        result = asdict(self)
-        if self.config:
-            result['config'] = self.config.dict()
-        return result
+    organization_id: Optional[str] = None
+    created_at: Optional[str] = None
+    updated_at: Optional[str] = None
+    # Set on the create answer: the chosen node and the policy that chose it.
+    placed_on: Optional[str] = None
+    placed_by: Optional[str] = None
+    # Set on the backup-restore answer.
+    restored_from: Optional[str] = None
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> 'VM':
-        """Create from dictionary"""
-        config = None
-        if data.get('config'):
-            config = VMConfig.from_dict(data['config'])
-
-        created_at = None
-        if data.get('created_at'):
-            created_at = datetime.fromisoformat(data['created_at'].replace('Z', '+00:00'))
-
-        updated_at = None
-        if data.get('updated_at'):
-            updated_at = datetime.fromisoformat(data['updated_at'].replace('Z', '+00:00'))
-
+    def from_dict(cls, data: Dict[str, Any]) -> "VM":
         return cls(
-            id=data['id'],
-            name=data['name'],
-            state=VMState(data['state']),
-            node_id=data.get('node_id'),
-            owner_id=data.get('owner_id'),
-            tenant_id=data.get('tenant_id', 'default'),
-            config=config,
-            created_at=created_at,
-            updated_at=updated_at,
+            id=data["id"],
+            name=data.get("name", ""),
+            state=data.get("state") or data.get("status") or "unknown",
+            vcpus=int(data.get("vcpus") or 0),
+            memory_mb=int(data.get("memory_mb") or 0),
+            disk_gb=int(data.get("disk_gb") or 0),
+            node_id=data.get("node_id"),
+            organization_id=data.get("organization_id"),
+            created_at=data.get("created_at"),
+            updated_at=data.get("updated_at"),
+            placed_on=data.get("placed_on"),
+            placed_by=data.get("placed_by"),
+            restored_from=data.get("restored_from"),
         )
+
+
+@dataclass
+class CreateVMRequest:
+    """A new KVM guest. Empty ``node_id`` lets the cluster scheduler place it;
+    ``image`` is a file name from ``list_images`` (empty boots a blank disk).
+    Needs the operator role or above."""
+
+    name: str
+    vcpus: Optional[int] = None
+    memory_mb: Optional[int] = None
+    disk_size_gb: Optional[int] = None
+    image: Optional[str] = None
+    node_id: Optional[str] = None
+    network_id: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return _drop_none(asdict(self))
+
+
+@dataclass
+class PowerResult:
+    """The answer of a power action."""
+
+    id: str
+    state: str
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "PowerResult":
+        return cls(id=data.get("id", ""), state=data.get("state", ""))
+
+
+@dataclass
+class MigrateResult:
+    """A completed migration. ``warnings`` carries the server's notice when
+    the target's CPU architecture differs."""
+
+    id: str
+    state: str
+    node_id: str
+    warnings: List[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "MigrateResult":
+        return cls(id=data.get("id", ""), state=data.get("state", ""),
+                   node_id=data.get("node_id", ""), warnings=list(data.get("warnings") or []))
 
 
 @dataclass
 class VMMetrics:
-    """VM performance metrics"""
-    vm_id: str
-    cpu_usage: float = 0.0
-    memory_usage: float = 0.0
-    disk_usage: float = 0.0
-    network_sent: int = 0
-    network_recv: int = 0
-    iops: int = 0
-    timestamp: Optional[datetime] = None
+    """A VM's latest recorded sample, in percent."""
 
-    def dict(self) -> Dict[str, Any]:
-        """Convert to dictionary"""
-        return asdict(self)
+    id: str
+    cpu_usage: float
+    memory_usage: float
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> 'VMMetrics':
-        """Create from dictionary"""
-        timestamp = None
-        if data.get('timestamp') or data.get('last_updated'):
-            timestamp_str = data.get('timestamp') or data.get('last_updated')
-            timestamp = datetime.fromisoformat(timestamp_str.replace('Z', '+00:00'))
-
-        return cls(
-            vm_id=data['vm_id'],
-            cpu_usage=data.get('cpu_usage', 0.0),
-            memory_usage=data.get('memory_usage', 0.0),
-            disk_usage=data.get('disk_usage', 0.0),
-            network_sent=data.get('network_sent', 0),
-            network_recv=data.get('network_recv', 0),
-            iops=data.get('iops', 0),
-            timestamp=timestamp,
-        )
+    def from_dict(cls, data: Dict[str, Any]) -> "VMMetrics":
+        return cls(id=data.get("id", ""), cpu_usage=float(data.get("cpu_usage") or 0.0),
+                   memory_usage=float(data.get("memory_usage") or 0.0))
 
 
 @dataclass
-class VMTemplate:
-    """VM template for creating VMs"""
-    id: Optional[str] = None
-    name: str = ""
-    description: Optional[str] = None
-    config: Optional[VMConfig] = None
-    default_node_selector: Optional[Dict[str, str]] = None
-    parameters: Optional[List[Dict]] = None
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
+class Image:
+    """A boot image in a node's image directory."""
 
-    def dict(self) -> Dict[str, Any]:
-        """Convert to dictionary"""
-        result = asdict(self)
-        if self.config:
-            result['config'] = self.config.dict()
-        return result
+    name: str
+    size_bytes: int
+    format: str
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> 'VMTemplate':
-        """Create from dictionary"""
-        config = None
-        if data.get('config'):
-            config = VMConfig.from_dict(data['config'])
-
-        created_at = None
-        if data.get('created_at'):
-            created_at = datetime.fromisoformat(data['created_at'].replace('Z', '+00:00'))
-
-        updated_at = None
-        if data.get('updated_at'):
-            updated_at = datetime.fromisoformat(data['updated_at'].replace('Z', '+00:00'))
-
-        return cls(
-            id=data.get('id'),
-            name=data['name'],
-            description=data.get('description'),
-            config=config,
-            default_node_selector=data.get('default_node_selector'),
-            parameters=data.get('parameters'),
-            created_at=created_at,
-            updated_at=updated_at,
-        )
+    def from_dict(cls, data: Dict[str, Any]) -> "Image":
+        return cls(name=data.get("name", ""), size_bytes=int(data.get("size_bytes") or 0),
+                   format=data.get("format", ""))
 
 
 @dataclass
-class Migration:
-    """VM migration information"""
+class Backup:
+    """A full-disk copy of a KVM guest taken with the guest paused.
+    ``status`` is running, completed or failed; ``path`` is admin-only."""
+
     id: str
     vm_id: str
-    source_node_id: str
-    target_node_id: str
-    type: MigrationType
-    status: MigrationStatus
-    progress: float = 0.0
-    bytes_total: int = 0
-    bytes_transferred: int = 0
-    started_at: Optional[datetime] = None
-    completed_at: Optional[datetime] = None
-    error_message: Optional[str] = None
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
-
-    def dict(self) -> Dict[str, Any]:
-        """Convert to dictionary"""
-        return asdict(self)
+    vm_name: str
+    node_id: str
+    status: str
+    size_bytes: int = 0
+    sha256: str = ""
+    error: str = ""
+    organization_id: Optional[str] = None
+    created_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    path: Optional[str] = None
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> 'Migration':
-        """Create from dictionary"""
-        def parse_datetime(date_str):
-            if date_str:
-                return datetime.fromisoformat(date_str.replace('Z', '+00:00'))
-            return None
-
+    def from_dict(cls, data: Dict[str, Any]) -> "Backup":
         return cls(
-            id=data['id'],
-            vm_id=data['vm_id'],
-            source_node_id=data['source_node_id'],
-            target_node_id=data['target_node_id'],
-            type=MigrationType(data['type']),
-            status=MigrationStatus(data['status']),
-            progress=data.get('progress', 0.0),
-            bytes_total=data.get('bytes_total', 0),
-            bytes_transferred=data.get('bytes_transferred', 0),
-            started_at=parse_datetime(data.get('started_at')),
-            completed_at=parse_datetime(data.get('completed_at')),
-            error_message=data.get('error_message'),
-            created_at=parse_datetime(data.get('created_at')),
-            updated_at=parse_datetime(data.get('updated_at')),
+            id=data["id"],
+            vm_id=data.get("vm_id", ""),
+            vm_name=data.get("vm_name", ""),
+            node_id=data.get("node_id", ""),
+            status=data.get("status", ""),
+            size_bytes=int(data.get("size_bytes") or 0),
+            sha256=data.get("sha256", ""),
+            error=data.get("error", ""),
+            organization_id=data.get("organization_id"),
+            created_at=data.get("created_at"),
+            completed_at=data.get("completed_at"),
+            path=data.get("path"),
         )
 
 
 @dataclass
-class Node:
-    """Cluster node information"""
-    id: str
-    name: str
-    address: str
-    status: str = "unknown"
-    capabilities: Optional[Dict[str, Any]] = None
-    resources: Optional[Dict[str, Any]] = None
-    labels: Optional[Dict[str, str]] = None
-    last_seen: Optional[datetime] = None
-    created_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
+class BackupStarted:
+    """The answer of ``create_backup``; the copy continues on the server."""
 
-    def dict(self) -> Dict[str, Any]:
-        """Convert to dictionary"""
-        return asdict(self)
+    backup_id: str
+    status: str
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> 'Node':
-        """Create from dictionary"""
-        def parse_datetime(date_str):
-            if date_str:
-                return datetime.fromisoformat(date_str.replace('Z', '+00:00'))
-            return None
-
-        return cls(
-            id=data['id'],
-            name=data['name'],
-            address=data['address'],
-            status=data.get('status', 'unknown'),
-            capabilities=data.get('capabilities'),
-            resources=data.get('resources'),
-            labels=data.get('labels'),
-            last_seen=parse_datetime(data.get('last_seen')),
-            created_at=parse_datetime(data.get('created_at')),
-            updated_at=parse_datetime(data.get('updated_at')),
-        )
-
-
-# Request Models
-
-@dataclass
-class CreateVMRequest:
-    """Request to create a VM"""
-    name: str
-    command: Optional[str] = None
-    args: Optional[List[str]] = None
-    cpu_shares: int = 1024
-    memory_mb: int = 512
-    disk_size_gb: int = 10
-    tags: Optional[Dict[str, str]] = None
-    tenant_id: str = "default"
-
-    def dict(self) -> Dict[str, Any]:
-        """Convert to dictionary"""
-        return asdict(self)
-
-
-@dataclass
-class UpdateVMRequest:
-    """Request to update a VM"""
-    name: Optional[str] = None
-    cpu_shares: Optional[int] = None
-    memory_mb: Optional[int] = None
-    disk_size_gb: Optional[int] = None
-    tags: Optional[Dict[str, str]] = None
-
-    def dict(self) -> Dict[str, Any]:
-        """Convert to dictionary, excluding None values"""
-        result = {}
-        for key, value in asdict(self).items():
-            if value is not None:
-                result[key] = value
-        return result
-
-
-@dataclass
-class MigrationRequest:
-    """Request to migrate a VM"""
-    target_node_id: str
-    type: MigrationType = MigrationType.LIVE
-    force: bool = False
-    bandwidth_limit: Optional[int] = None
-    compression: bool = True
-
-    def dict(self) -> Dict[str, Any]:
-        """Convert to dictionary"""
-        return asdict(self)
+    def from_dict(cls, data: Dict[str, Any]) -> "BackupStarted":
+        return cls(backup_id=data.get("backup_id", ""), status=data.get("status", ""))

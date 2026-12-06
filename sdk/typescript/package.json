@@ -9,7 +9,8 @@
     "test": "jest",
     "lint": "eslint src/**/*.ts",
     "format": "prettier --write src/**/*.ts",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build",
+    "prepack": "npm run build"
   },
   "keywords": [
     "dwcp",
@@ -19,20 +20,18 @@
     "cloud"
   ],
   "author": "NovaCron Platform Team",
-  "license": "Apache-2.0",
+  "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/novacron/dwcp-sdk-typescript"
   },
   "dependencies": {
-    "ws": "^8.14.0",
-    "uuid": "^9.0.0"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/jest": "^29.5.12",
     "@types/node": "^20.8.0",
     "@types/ws": "^8.5.5",
-    "@types/uuid": "^9.0.5",
     "@typescript-eslint/eslint-plugin": "^6.7.0",
     "@typescript-eslint/parser": "^6.7.0",
     "eslint": "^8.50.0",
@@ -43,5 +42,8 @@
   },
   "engines": {
     "node": ">=16.0.0"
-  }
+  },
+  "files": [
+    "dist"
+  ]
 }
