@@ -230,7 +230,7 @@ func TestRegisterSecureAPIRoutesListsVMsOnCanonicalRoute(t *testing.T) {
 	registerSecureAPIRoutes(apiV1, db, nil, t.TempDir())
 
 	now := time.Now().UTC()
-	mock.ExpectQuery(`SELECT id, name, state, node_id, organization_id, cpu_cores, memory_mb, disk_gb, created_at, updated_at FROM vms ORDER BY created_at DESC`).
+	mock.ExpectQuery(regexp.QuoteMeta(sqlListVMsAll)).WithArgs(vmListDefaultLimit+1, 0).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "state", "node_id", "organization_id", "cpu_cores", "memory_mb", "disk_gb", "created_at", "updated_at"}).
 			AddRow("vm-1", "alpha", "running", "node-a", nil, 2, 512, 10, now, now))
 
@@ -244,10 +244,16 @@ func TestRegisterSecureAPIRoutesListsVMsOnCanonicalRoute(t *testing.T) {
 		t.Fatalf("expected 200, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	var payload []map[string]interface{}
-	if err := json.NewDecoder(rec.Body).Decode(&payload); err != nil {
+	var body struct {
+		VMs     []map[string]interface{} `json:"vms"`
+		Limit   int                      `json:"limit"`
+		Offset  int                      `json:"offset"`
+		HasMore bool                     `json:"has_more"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
 		t.Fatalf("failed to decode response: %v", err)
 	}
+	payload := body.VMs
 
 	if len(payload) != 1 {
 		t.Fatalf("expected 1 VM, got %d", len(payload))
@@ -257,6 +263,9 @@ func TestRegisterSecureAPIRoutesListsVMsOnCanonicalRoute(t *testing.T) {
 	}
 	if payload[0]["status"] != "running" {
 		t.Fatalf("expected status running, got %#v", payload[0]["status"])
+	}
+	if body.Limit != vmListDefaultLimit || body.Offset != 0 || body.HasMore {
+		t.Fatalf("paging fields: got limit=%d offset=%d has_more=%v", body.Limit, body.Offset, body.HasMore)
 	}
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -360,9 +369,9 @@ func TestRegisterSecureAPIRoutesSupportsStateTransitionsAndMetrics(t *testing.T)
 		t.Fatalf("expected 200 for start, got %d (%s)", startRec.Code, startRec.Body.String())
 	}
 
-	mock.ExpectQuery(`SELECT COALESCE\(cpu_usage, 0\), COALESCE\(memory_usage, 0\)`).
+	mock.ExpectQuery(`SELECT COALESCE\(cpu_usage, 0\), COALESCE\(memory_percent, 0\)`).
 		WithArgs("vm-42").
-		WillReturnRows(sqlmock.NewRows([]string{"cpu_usage", "memory_usage"}).AddRow(32.5, 61.25))
+		WillReturnRows(sqlmock.NewRows([]string{"cpu_usage", "memory_percent"}).AddRow(32.5, 61.25))
 
 	metricsReq := httptest.NewRequest(http.MethodGet, "/api/v1/vms/vm-42/metrics", nil)
 	metricsReq.Header.Set("Authorization", signedBearerToken(t, authManager, "7", "default", "admin"))
@@ -924,11 +933,18 @@ func TestBuildCanonicalServerSupportsLiveStartup(t *testing.T) {
 func newRateLimitedLoginTestRouter(t *testing.T) (*mux.Router, func(remoteAddr string) *httptest.ResponseRecorder) {
 	t.Helper()
 
-	db, _, err := sqlmock.New()
+	db, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatalf("failed to create sqlmock: %v", err)
 	}
 	t.Cleanup(func() { db.Close() })
+	// Every attempt that reaches the handler looks up an unknown email (no
+	// rows -> 401). A failing lookup would be 503 (database unavailable), not
+	// a credentials error, so the mock must answer rather than error.
+	for range 64 {
+		mock.ExpectQuery(`SELECT username FROM users WHERE email = \$1`).
+			WillReturnRows(sqlmock.NewRows([]string{"username"}))
+	}
 
 	authManager := auth.NewSimpleAuthManager("test-secret", db)
 	router := mux.NewRouter()

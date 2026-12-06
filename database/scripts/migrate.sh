@@ -1,368 +1,251 @@
 #!/bin/bash
+# NovaCron database migrations (golang-migrate over database/migrations).
+# Usage: migrate.sh <command> [options]; see `migrate.sh help`.
 
-# NovaCron Database Migration Script
-# Usage: ./migrate.sh [command] [options]
+set -euo pipefail
 
-set -e
-
-# Color codes for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+NC='\033[0m'
 
-# Default values
-DB_URL="${DB_URL:-${DATABASE_URL}}"
-MIGRATIONS_DIR="${MIGRATIONS_DIR:-./migrations}"
-MIGRATE_CMD="migrate"
+DB_URL="${DB_URL:-${DATABASE_URL:-}}"
+MIGRATIONS_DIR="${MIGRATIONS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../migrations" && pwd)}"
+MIGRATE_CMD="${MIGRATE_CMD:-migrate}"
+# golang-migrate is pinned to the version the migrate image uses.
+MIGRATE_VERSION="v4.20.1"
 
-# Function to print colored output
-print_info() {
-    echo -e "${GREEN}[INFO]${NC} $1"
-}
+print_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
+print_warning() { echo -e "${YELLOW}[WARNING]${NC} $1"; }
+print_error() { echo -e "${RED}[ERROR]${NC} $1" >&2; }
 
-print_warning() {
-    echo -e "${YELLOW}[WARNING]${NC} $1"
-}
-
-print_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
-}
-
-# Function to check if migrate tool is installed
 check_migrate_tool() {
-    if ! command -v migrate &> /dev/null; then
-        print_error "migrate tool is not installed"
-        print_info "Installing golang-migrate..."
-        go install -tags 'postgres' github.com/golang-migrate/migrate/v4/cmd/migrate@latest
+    if ! command -v "$MIGRATE_CMD" >/dev/null 2>&1; then
+        print_warning "$MIGRATE_CMD not found; installing golang-migrate $MIGRATE_VERSION with go install"
+        go install -tags 'postgres' "github.com/golang-migrate/migrate/v4/cmd/migrate@$MIGRATE_VERSION"
+        MIGRATE_CMD="$(go env GOPATH)/bin/migrate"
     fi
 }
 
-# Function to validate database URL
 validate_db_url() {
     if [ -z "$DB_URL" ]; then
-        print_error "Database URL not set. Please set DB_URL or DATABASE_URL environment variable"
-        print_info "Example: export DB_URL='postgres://user:password@localhost:5432/novacron?sslmode=disable'"
+        print_error "Database URL not set. Set DB_URL or DATABASE_URL, e.g."
+        print_error "  export DB_URL='postgres://user:password@localhost:5432/novacron?sslmode=disable'"
         exit 1
     fi
 }
 
-# Function to show usage
+run_migrate() {
+    "$MIGRATE_CMD" -database "$DB_URL" -path "$MIGRATIONS_DIR" "$@"
+}
+
+# confirm PROMPT: true when ASSUME_YES=1 or the user types "yes". Without a
+# terminal and without ASSUME_YES the answer is no.
+confirm() {
+    if [ "${ASSUME_YES:-}" = "1" ]; then
+        return 0
+    fi
+    if [ ! -t 0 ]; then
+        print_error "$1 needs confirmation: run it from a terminal or set ASSUME_YES=1"
+        return 1
+    fi
+    local answer
+    read -r -p "$1 (yes/no): " answer
+    [ "$answer" = "yes" ]
+}
+
 show_usage() {
-    cat << EOF
+    cat <<EOF
 NovaCron Database Migration Tool
 
-Usage: $0 [command] [options]
+Usage: $0 <command> [options]
 
 Commands:
-    up              Run all pending migrations
-    down            Rollback the last migration
-    down-all        Rollback all migrations
-    create NAME     Create a new migration with the given name
-    version         Show current migration version
-    force VERSION   Force database to specific version
-    drop            Drop everything in the database
-    status          Show migration status
-    validate        Validate migration files
+    up              Apply all pending migrations (or -n N of them)
+    down            Revert the last migration (or -n N)
+    down-all        Revert every migration (asks for confirmation)
+    create NAME     Create the next numbered pair NNNNNN_NAME.{up,down}.sql
+    version         Show the current version
+    force VERSION   Mark the database as VERSION without running anything (after a failed migration)
+    drop            Delete everything in the public schema, including schema_migrations (asks for confirmation)
+    status          Show the current version and the migration files
+    validate        Check that every migration has an up and a down file with a numbered name
 
 Options:
-    -n, --steps N   Number of migrations to run (for up/down commands)
-    -d, --db URL    Database URL (overrides environment variable)
-    -h, --help      Show this help message
+    -n, --steps N   Number of migrations for up/down
+    -d, --db URL    Database URL (overrides DB_URL)
+    -y, --yes       Do not ask for confirmation (same as ASSUME_YES=1)
+    -h, --help      Show this help
 
-Environment Variables:
-    DB_URL          PostgreSQL connection string
-    DATABASE_URL    Alternative to DB_URL
-
-Examples:
-    $0 up                     # Run all pending migrations
-    $0 up -n 1                # Run next migration
-    $0 down                   # Rollback last migration
-    $0 down -n 2              # Rollback last 2 migrations
-    $0 create add_users       # Create new migration files
-    $0 version                # Show current version
-    $0 status                 # Show migration status
-
+Environment:
+    DB_URL / DATABASE_URL   PostgreSQL connection string
+    MIGRATIONS_DIR          Migration directory (default: database/migrations)
+    ASSUME_YES=1            Answer yes to confirmations (down-all, drop)
 EOF
 }
 
-# Function to run migrations up
-migrate_up() {
-    local steps="${1:-}"
-    print_info "Running migrations up..."
-    
-    if [ -n "$steps" ]; then
-        $MIGRATE_CMD -database "$DB_URL" -path "$MIGRATIONS_DIR" up "$steps"
-    else
-        $MIGRATE_CMD -database "$DB_URL" -path "$MIGRATIONS_DIR" up
-    fi
-    
-    if [ $? -eq 0 ]; then
-        print_info "Migrations completed successfully"
-        show_version
-    else
-        print_error "Migration failed"
-        exit 1
-    fi
+show_version() {
+    print_info "Current migration version:"
+    run_migrate version 2>&1 || true
 }
 
-# Function to run migrations down
+migrate_up() {
+    print_info "Applying migrations..."
+    if [ -n "$1" ]; then run_migrate up "$1"; else run_migrate up; fi
+    show_version
+}
+
 migrate_down() {
     local steps="${1:-1}"
-    print_info "Rolling back $steps migration(s)..."
-    
-    $MIGRATE_CMD -database "$DB_URL" -path "$MIGRATIONS_DIR" down "$steps"
-    
-    if [ $? -eq 0 ]; then
-        print_info "Rollback completed successfully"
-        show_version
-    else
-        print_error "Rollback failed"
-        exit 1
-    fi
+    print_info "Reverting $steps migration(s)..."
+    run_migrate down "$steps"
+    show_version
 }
 
-# Function to create a new migration
+# up_files prints the names of the up files in version order (no GNU find:
+# the migrate image's busybox lacks -printf).
+up_files() {
+    local f
+    for f in "$MIGRATIONS_DIR"/*.up.sql; do
+        if [ -f "$f" ]; then basename "$f"; fi
+    done | sort
+}
+
 create_migration() {
     local name="$1"
     if [ -z "$name" ]; then
         print_error "Migration name is required"
         exit 1
     fi
-    
-    # Create timestamp
-    timestamp=$(date +%Y%m%d%H%M%S)
-    
-    # Create migration files
-    up_file="$MIGRATIONS_DIR/${timestamp}_${name}.up.sql"
-    down_file="$MIGRATIONS_DIR/${timestamp}_${name}.down.sql"
-    
-    # Create up migration
-    cat > "$up_file" << EOF
--- Migration: $name
--- Created: $(date -Iseconds)
--- Direction: UP
-
--- Add your UP migration SQL here
-
-EOF
-    
-    # Create down migration
-    cat > "$down_file" << EOF
--- Migration: $name
--- Created: $(date -Iseconds)
--- Direction: DOWN
-
--- Add your DOWN migration SQL here
-
-EOF
-    
-    print_info "Created migration files:"
-    echo "  - $up_file"
-    echo "  - $down_file"
+    if ! [[ "$name" =~ ^[a-z0-9_]+$ ]]; then
+        print_error "Migration name must be lower-case letters, digits and underscores: $name"
+        exit 1
+    fi
+    local last next
+    last=$(up_files | sed 's/_.*//' | sort -n | tail -1)
+    next=$(printf '%06d' $((10#${last:-0} + 1)))
+    local up="$MIGRATIONS_DIR/${next}_${name}.up.sql" down="$MIGRATIONS_DIR/${next}_${name}.down.sql"
+    local created
+    created=$(date +%F)
+    printf -- '-- Migration: %s\n-- Created: %s\n-- Direction: UP\n-- Description: \n\n' "$name" "$created" >"$up"
+    printf -- '-- Migration: %s\n-- Created: %s\n-- Direction: DOWN\n-- Description: reverts exactly what the up file adds.\n\n' "$name" "$created" >"$down"
+    print_info "Created:"
+    echo "  $up"
+    echo "  $down"
 }
 
-# Function to show current version
-show_version() {
-    print_info "Current migration version:"
-    $MIGRATE_CMD -database "$DB_URL" -path "$MIGRATIONS_DIR" version 2>/dev/null || echo "No version set"
-}
-
-# Function to force version
 force_version() {
-    local version="$1"
-    if [ -z "$version" ]; then
+    if [ -z "$1" ]; then
         print_error "Version number is required"
         exit 1
     fi
-    
-    print_warning "Forcing database to version $version..."
-    $MIGRATE_CMD -database "$DB_URL" -path "$MIGRATIONS_DIR" force "$version"
-    
-    if [ $? -eq 0 ]; then
-        print_info "Database forced to version $version"
-    else
-        print_error "Failed to force version"
-        exit 1
-    fi
+    print_warning "Forcing database to version $1..."
+    run_migrate force "$1"
 }
 
-# Function to drop database
+# drop_database removes every object in the public schema: golang-migrate's
+# own drop deletes tables only and leaves the enum types and functions the
+# migrations create, so a later `up` would fail on them.
 drop_database() {
-    print_warning "This will drop all tables and data in the database!"
-    read -p "Are you sure? (yes/no): " confirm
-    
-    if [ "$confirm" = "yes" ]; then
-        print_info "Dropping database..."
-        $MIGRATE_CMD -database "$DB_URL" -path "$MIGRATIONS_DIR" drop -f
-        print_info "Database dropped"
-    else
-        print_info "Operation cancelled"
-    fi
+    confirm "This deletes every table, type, function and extension in the public schema. Continue?" || {
+        print_info "Drop cancelled"
+        exit 1
+    }
+    psql "$DB_URL" -X -q -v ON_ERROR_STOP=1 <<'EOF'
+DROP SCHEMA public CASCADE;
+CREATE SCHEMA public AUTHORIZATION pg_database_owner;
+GRANT USAGE ON SCHEMA public TO PUBLIC;
+COMMENT ON SCHEMA public IS 'standard public schema';
+EOF
+    print_info "Public schema dropped and recreated"
 }
 
-# Function to show migration status
 show_status() {
-    print_info "Migration Status:"
-    echo "-------------------"
-    
-    # Show current version
-    current_version=$($MIGRATE_CMD -database "$DB_URL" -path "$MIGRATIONS_DIR" version 2>&1 | grep -oE '[0-9]+' | head -1 || echo "0")
-    echo "Current Version: $current_version"
-    
-    # Count migration files
-    total_migrations=$(ls -1 "$MIGRATIONS_DIR"/*.up.sql 2>/dev/null | wc -l)
-    echo "Total Migrations: $total_migrations"
-    
-    # List pending migrations
-    echo ""
-    print_info "Migration Files:"
-    for file in "$MIGRATIONS_DIR"/*.up.sql; do
-        if [ -f "$file" ]; then
-            basename "$file" | sed 's/.up.sql$//'
-        fi
-    done | sort -n
+    show_version
+    local total
+    total=$(find "$MIGRATIONS_DIR" -maxdepth 1 -name '*.up.sql' | wc -l)
+    echo "Migration files: $total"
+    up_files | sed 's/\.up\.sql$//'
 }
 
-# Function to validate migration files
 validate_migrations() {
-    print_info "Validating migration files..."
-    
-    local errors=0
-    
-    # Check for matching up/down files
-    for up_file in "$MIGRATIONS_DIR"/*.up.sql; do
-        if [ -f "$up_file" ]; then
-            down_file="${up_file%.up.sql}.down.sql"
-            if [ ! -f "$down_file" ]; then
-                print_error "Missing down migration for: $(basename "$up_file")"
-                errors=$((errors + 1))
-            fi
+    print_info "Validating migration files in $MIGRATIONS_DIR..."
+    local errors=0 f other
+    for f in "$MIGRATIONS_DIR"/*.sql; do
+        [ -f "$f" ] || continue
+        if ! [[ "$(basename "$f")" =~ ^[0-9]{6}_[a-z0-9_]+\.(up|down)\.sql$ ]]; then
+            print_error "Name is not NNNNNN_name.(up|down).sql: $(basename "$f")"
+            errors=$((errors + 1))
+        fi
+        case "$f" in
+        *.up.sql) other="${f%.up.sql}.down.sql" ;;
+        *.down.sql) other="${f%.down.sql}.up.sql" ;;
+        *) continue ;;
+        esac
+        if [ ! -f "$other" ]; then
+            print_error "Missing pair for $(basename "$f"): $(basename "$other")"
+            errors=$((errors + 1))
         fi
     done
-    
-    # Check for orphaned down files
-    for down_file in "$MIGRATIONS_DIR"/*.down.sql; do
-        if [ -f "$down_file" ]; then
-            up_file="${down_file%.down.sql}.up.sql"
-            if [ ! -f "$up_file" ]; then
-                print_error "Orphaned down migration: $(basename "$down_file")"
-                errors=$((errors + 1))
-            fi
-        fi
-    done
-    
-    # Check file naming convention
-    for file in "$MIGRATIONS_DIR"/*.sql; do
-        if [ -f "$file" ]; then
-            filename=$(basename "$file")
-            if ! echo "$filename" | grep -qE '^[0-9]{6,}_.*\.(up|down)\.sql$'; then
-                print_warning "File doesn't follow naming convention: $filename"
-            fi
-        fi
-    done
-    
-    if [ $errors -eq 0 ]; then
-        print_info "All migration files are valid"
-    else
-        print_error "Found $errors validation error(s)"
+    local dups
+    dups=$(up_files | sed 's/_.*//' | uniq -d)
+    if [ -n "$dups" ]; then
+        print_error "Duplicate version numbers: $dups"
+        errors=$((errors + 1))
+    fi
+    if [ "$errors" -ne 0 ]; then
+        print_error "Found $errors problem(s)"
         exit 1
     fi
+    print_info "All migration files are valid"
 }
 
-# Main script logic
 main() {
-    # Parse command
-    command="${1:-}"
+    local command="${1:-help}"
     shift || true
-    
-    # Parse options
-    steps=""
-    while [[ $# -gt 0 ]]; do
-        case $1 in
-            -n|--steps)
-                steps="$2"
-                shift 2
-                ;;
-            -d|--db)
-                DB_URL="$2"
-                shift 2
-                ;;
-            -h|--help)
+    local steps="" arg=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+        -n | --steps) steps="$2"; shift 2 ;;
+        -d | --db) DB_URL="$2"; shift 2 ;;
+        -y | --yes) ASSUME_YES=1; shift ;;
+        -h | --help) show_usage; exit 0 ;;
+        *)
+            if [ -z "$arg" ] && { [ "$command" = "create" ] || [ "$command" = "force" ]; }; then
+                arg="$1"
+                shift
+            else
+                print_error "Unknown option: $1"
                 show_usage
-                exit 0
-                ;;
-            *)
-                if [ "$command" = "create" ] || [ "$command" = "force" ]; then
-                    # These commands take an argument
-                    arg="$1"
-                    shift
-                else
-                    print_error "Unknown option: $1"
-                    show_usage
-                    exit 1
-                fi
-                ;;
+                exit 1
+            fi
+            ;;
         esac
     done
-    
-    # Execute command
+
     case "$command" in
-        up)
-            check_migrate_tool
-            validate_db_url
-            migrate_up "$steps"
-            ;;
-        down)
-            check_migrate_tool
-            validate_db_url
-            migrate_down "$steps"
-            ;;
-        down-all)
-            check_migrate_tool
-            validate_db_url
-            print_warning "This will rollback ALL migrations!"
-            read -p "Are you sure? (yes/no): " confirm
-            if [ "$confirm" = "yes" ]; then
-                $MIGRATE_CMD -database "$DB_URL" -path "$MIGRATIONS_DIR" down -all
-                print_info "All migrations rolled back"
-            fi
-            ;;
-        create)
-            create_migration "$arg"
-            ;;
-        version)
-            check_migrate_tool
-            validate_db_url
-            show_version
-            ;;
-        force)
-            check_migrate_tool
-            validate_db_url
-            force_version "$arg"
-            ;;
-        drop)
-            check_migrate_tool
-            validate_db_url
-            drop_database
-            ;;
-        status)
-            validate_db_url
-            show_status
-            ;;
-        validate)
-            validate_migrations
-            ;;
-        ""|help)
-            show_usage
-            ;;
-        *)
-            print_error "Unknown command: $command"
-            show_usage
-            exit 1
-            ;;
+    up) check_migrate_tool; validate_db_url; migrate_up "$steps" ;;
+    down) check_migrate_tool; validate_db_url; migrate_down "$steps" ;;
+    down-all)
+        check_migrate_tool
+        validate_db_url
+        confirm "This reverts ALL migrations. Continue?" || { print_info "Cancelled"; exit 1; }
+        run_migrate down -all
+        print_info "All migrations reverted"
+        ;;
+    create) create_migration "$arg" ;;
+    version) check_migrate_tool; validate_db_url; show_version ;;
+    force) check_migrate_tool; validate_db_url; force_version "$arg" ;;
+    drop) validate_db_url; drop_database ;;
+    status) check_migrate_tool; validate_db_url; show_status ;;
+    validate) validate_migrations ;;
+    help) show_usage ;;
+    *)
+        print_error "Unknown command: $command"
+        show_usage
+        exit 1
+        ;;
     esac
 }
 
-# Run main function
 main "$@"

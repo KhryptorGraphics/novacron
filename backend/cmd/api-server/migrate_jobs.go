@@ -84,6 +84,7 @@ func newMigrateJobStore(capacity int, db *sql.DB) *migrateJobStore {
 // prefix is visible from both. Its db handle is wired in
 // registerVMMigrateAsyncRoutes once the server's *sql.DB is available.
 var migrateJobs = newMigrateJobStore(migrateJobStoreCap, nil)
+
 // create records a new running job for vmID and returns its id. When a database
 // is configured the job is also persisted (INSERT) so its status survives a
 // restart. orgID is the normalized organization that owns the source VM; it is
@@ -135,7 +136,9 @@ func (s *migrateJobStore) finish(id string, err error) {
 	errMsg := ""
 	if err != nil {
 		status = migrateStatusFailed
-		errMsg = err.Error()
+		// Operators read this; the migration error can name peer addresses.
+		errMsg = sanitizePeerText(err.Error())
+		logger.Warn("async migration failed", "job", id, "error", logSafe(err.Error()))
 	}
 
 	s.mu.Lock()
@@ -268,6 +271,12 @@ func newMigrateAsyncHandlerWithPreflight(jobs *migrateJobStore, db *sql.DB, run 
 	return func(w http.ResponseWriter, r *http.Request) {
 		vmID := mux.Vars(r)["id"]
 
+		// Moving a guest is an operator action.
+		if !hasAnyRole(r.Context(), "operator", "admin", "super-admin") {
+			writeJSONError(w, http.StatusForbidden, "insufficient permissions")
+			return
+		}
+
 		// Authorize the VM against the caller's organization scope before any
 		// side effects. Hidden-existence semantics: out-of-scope returns 404.
 		orgID, isAdmin, visible := requireOrgScope(r.Context(), db, vmID)
@@ -294,12 +303,13 @@ func newMigrateAsyncHandlerWithPreflight(jobs *migrateJobStore, db *sql.DB, run 
 			writeJSONError(w, http.StatusBadRequest, "target_node is required")
 			return
 		}
+		if req.URI != "" {
+			errMigrateURINotAccepted.write(w)
+			return
+		}
 		options := map[string]string{}
 		if req.MigrationType != "" {
 			options["migration_type"] = req.MigrationType
-		}
-		if req.URI != "" {
-			options["uri"] = req.URI
 		}
 		if req.TargetAddr != "" {
 			options["target_addr"] = req.TargetAddr
@@ -392,6 +402,10 @@ func registerVMMigrateAsyncRoutes(router *mux.Router, db *sql.DB, vmManager *cor
 		if err := vmManager.MigrateVM(ctx, vmID, targetNode, options); err != nil {
 			return err
 		}
+		// Keep the source row unless the destination registered the VM.
+		if err := confirmMigratedDest(ctx, vmManager.MigrationPeers(), targetNode, options["target_addr"], vmID); err != nil {
+			return err
+		}
 		// Remove only the source row previously authorized for this caller.
 		// Admins are deliberately unscoped; tenant cleanup repeats the scope in
 		// the mutation so a changed/mismatched row cannot be deleted cross-org.
@@ -404,11 +418,11 @@ func registerVMMigrateAsyncRoutes(router *mux.Router, db *sql.DB, vmManager *cor
 		)
 		switch {
 		case isAdmin:
-			result, err = db.ExecContext(ctx, `DELETE FROM vms WHERE id = $1`, vmID)
+			result, err = db.ExecContext(ctx, sqlRetireSourceVMAdmin, vmID)
 		case orgID != "":
-			result, err = db.ExecContext(ctx, `DELETE FROM vms WHERE id = $1 AND organization_id = $2`, vmID, orgID)
+			result, err = db.ExecContext(ctx, sqlRetireSourceVMInOrg, vmID, orgID)
 		default:
-			result, err = db.ExecContext(ctx, `DELETE FROM vms WHERE id = $1 AND organization_id IS NULL`, vmID)
+			result, err = db.ExecContext(ctx, sqlRetireSourceVMNoOrg, vmID)
 		}
 		if err != nil {
 			return fmt.Errorf("migration succeeded but source VM row cleanup failed: %w", err)
@@ -422,3 +436,10 @@ func registerVMMigrateAsyncRoutes(router *mux.Router, db *sql.DB, vmManager *cor
 	router.HandleFunc("/vms/{id}/migrate/async", newMigrateAsyncHandlerWithPreflight(migrateJobs, db, run, newMigrationPreflight(vmManager))).Methods(http.MethodPost)
 	router.HandleFunc("/migrate/jobs/{job_id}", newMigrateJobStatusHandler(migrateJobs)).Methods(http.MethodGet)
 }
+
+// Source-row retirement after an async migration, scoped like the request.
+const (
+	sqlRetireSourceVMAdmin = `DELETE FROM vms WHERE id = $1`
+	sqlRetireSourceVMInOrg = `DELETE FROM vms WHERE id = $1 AND organization_id = $2`
+	sqlRetireSourceVMNoOrg = `DELETE FROM vms WHERE id = $1 AND organization_id IS NULL`
+)

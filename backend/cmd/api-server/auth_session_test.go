@@ -6,7 +6,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -42,7 +45,7 @@ func testUser() *auth.User {
 func expectSessionInsert(mock sqlmock.Sqlmock, userID, sessionID string) {
 	now := time.Now().UTC()
 	mock.ExpectQuery(regexp.QuoteMeta(sqlCreateSession)).
-		WithArgs(userID, sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
+		WithArgs(userID, sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), maxSessionsPerUser).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at", "expires_at", "last_accessed_at"}).
 			AddRow(sessionID, now, now.Add(refreshTokenTTL), now))
 }
@@ -655,6 +658,40 @@ func TestRequireMigratedSchemaGatesOnMigrationVersion(t *testing.T) {
 	})
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet sql expectations: %v", err)
+	}
+}
+
+// requiredSchemaVersion must track the newest migration: a server that accepts
+// an older schema fails at runtime on the columns it reads (000025 added
+// user_two_factor.last_step, which login reads).
+func TestRequiredSchemaVersionIsLatestMigration(t *testing.T) {
+	entries, err := os.ReadDir(migrationsDir(t))
+	if err != nil {
+		t.Fatalf("read migrations dir: %v", err)
+	}
+	latest := 0
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".up.sql") {
+			continue
+		}
+		prefix, _, ok := strings.Cut(name, "_")
+		if !ok {
+			t.Fatalf("migration %s has no NNNNNN_ version prefix", name)
+		}
+		v, err := strconv.Atoi(prefix)
+		if err != nil {
+			t.Fatalf("migration %s: version prefix %q is not a number", name, prefix)
+		}
+		if v > latest {
+			latest = v
+		}
+	}
+	if latest == 0 {
+		t.Fatal("no *.up.sql migrations found")
+	}
+	if requiredSchemaVersion != latest {
+		t.Fatalf("requiredSchemaVersion is %d but the newest migration in database/migrations is %d; update the constant in main.go", requiredSchemaVersion, latest)
 	}
 }
 

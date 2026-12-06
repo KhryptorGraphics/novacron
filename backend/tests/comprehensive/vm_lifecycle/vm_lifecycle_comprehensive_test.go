@@ -402,6 +402,17 @@ func testVMStartupPerformance(t *testing.T) {
 	numVMs := 10
 	startupTimes := make([]time.Duration, numVMs)
 
+	// VM.Start runs the command in new UTS/PID/mount/net/IPC namespaces, which
+	// an unprivileged process cannot create (fork/exec EPERM).
+	probe, err := vm.NewVM(vm.VMConfig{ID: "perf-probe", Name: "probe", Command: "true", WorkDir: tempDir})
+	if err != nil {
+		t.Fatalf("Failed to create probe VM: %v", err)
+	}
+	if err := probe.Start(); err != nil {
+		t.Skipf("skipping: cannot start process VM in this environment (needs namespace privileges): %v", err)
+	}
+	probe.Stop()
+
 	// Test concurrent VM startups
 	var wg sync.WaitGroup
 	for i := 0; i < numVMs; i++ {
@@ -427,12 +438,12 @@ func testVMStartupPerformance(t *testing.T) {
 
 			start := time.Now()
 			err = testVM.Start()
-			startupTimes[index] = time.Since(start)
-
 			if err != nil {
 				t.Errorf("Failed to start VM %d: %v", index, err)
 				return
 			}
+			// Only successful starts are timed, so success_rate is real.
+			startupTimes[index] = time.Since(start)
 
 			// Cleanup
 			testVM.Stop()

@@ -25,7 +25,10 @@ const (
 	testAdminID   = "3d0f4b2a-1111-4c2e-9a3b-000000000001"
 )
 
-var networkCols = []string{"id", "name", "bridge", "cidr", "gateway", "vlan_id", "mtu", "created_by", "created_at", "updated_at", "vm_count"}
+var networkCols = []string{"id", "name", "bridge", "cidr", "gateway", "vlan_id", "mtu", "organization_id", "shared", "created_by", "created_at", "updated_at", "vm_count"}
+
+// sqlUsableNetwork is resolveCatalogNetworkForOrg's lookup.
+const sqlUsableNetwork = `SELECT EXISTS \(SELECT 1 FROM networks WHERE id = \$1 AND \(shared OR organization_id = NULLIF\(\$2, ''\)::uuid\)\)`
 
 // newNetworksRouter mounts the network routes behind a stand-in for
 // requireAuth that takes role/org/user from request headers.
@@ -74,7 +77,7 @@ func TestNetworksCreateProvisionsInsideTransaction(t *testing.T) {
 	now := time.Now().UTC()
 	mock.ExpectBegin()
 	mock.ExpectQuery(regexp.QuoteMeta("INSERT INTO networks")).
-		WithArgs(sqlmock.AnyArg(), "prod", sqlmock.AnyArg(), "10.20.0.0/24", "10.20.0.1", 100, 9000, testAdminID).
+		WithArgs(sqlmock.AnyArg(), "prod", sqlmock.AnyArg(), "10.20.0.0/24", "10.20.0.1", 100, 9000, defaultOrganizationID, false, testAdminID).
 		WillReturnRows(sqlmock.NewRows([]string{"created_by", "created_at", "updated_at"}).AddRow(testAdminID, now, now))
 	mock.ExpectCommit()
 
@@ -110,7 +113,7 @@ func TestNetworksCreateRollsBackWhenProvisionFails(t *testing.T) {
 	mock.ExpectRollback()
 
 	rec, out := doNetworks(t, router, "admin", http.MethodPost, "/api/networks", `{"name":"prod","cidr":"10.20.0.0/24"}`)
-	if rec.Code != http.StatusInternalServerError || !strings.Contains(out["error"].(string), "operation not permitted") {
+	if rec.Code != http.StatusInternalServerError || out["error"] != "network provisioning failed on this host" || strings.Contains(rec.Body.String(), "operation not permitted") {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body)
 	}
 	// The failed Ensure is compensated by a Remove so no half-built bridge
@@ -199,7 +202,7 @@ func TestNetworksListAndGetScopeVMCount(t *testing.T) {
 	router, mock, _ := newNetworksRouter(t)
 	now := time.Now().UTC()
 	row := func() *sqlmock.Rows {
-		return sqlmock.NewRows(networkCols).AddRow(testNetworkID, "prod", testBridge, "10.20.0.0/24", "10.20.0.1", nil, 1500, nil, now, now, 2)
+		return sqlmock.NewRows(networkCols).AddRow(testNetworkID, "prod", testBridge, "10.20.0.0/24", "10.20.0.1", nil, 1500, defaultOrganizationID, true, nil, now, now, 2)
 	}
 	// Admin: every VM on the network is counted, no org parameter.
 	mock.ExpectQuery(`SELECT .* FROM networks n ORDER BY`).WithoutArgs().WillReturnRows(row())
@@ -211,9 +214,10 @@ func TestNetworksListAndGetScopeVMCount(t *testing.T) {
 	if list[0]["vlan_id"] != nil || list[0]["gateway"] != "10.20.0.1" || list[0]["vm_count"] != float64(2) || list[0]["bridge"] != testBridge {
 		t.Fatalf("admin list entry %v", list[0])
 	}
-	// Scoped user: the count is restricted to their org (2nd query arg).
-	mock.ExpectQuery(`SELECT .* v\.organization_id = \$2\) FROM networks n WHERE n\.id = \$1`).
-		WithArgs(testNetworkID, "7a1f9c40-2222-4d3e-8b4c-000000000002").WillReturnRows(row())
+	// Scoped user: the count is restricted to their org (2nd query arg) and
+	// the row to their org's or shared networks (3rd).
+	mock.ExpectQuery(`SELECT .* v\.organization_id = \$2\) FROM networks n WHERE n\.id = \$1 AND \(n\.shared OR n\.organization_id = \$3\)`).
+		WithArgs(testNetworkID, "7a1f9c40-2222-4d3e-8b4c-000000000002", "7a1f9c40-2222-4d3e-8b4c-000000000002").WillReturnRows(row())
 	rec, out := doNetworks(t, router, "user", http.MethodGet, "/api/networks/"+testNetworkID, "")
 	if rec.Code != http.StatusOK || out["id"] != testNetworkID {
 		t.Fatalf("user get: %d %s", rec.Code, rec.Body)
@@ -236,7 +240,7 @@ func TestNetworksDeleteRefusesWhileVMsAttached(t *testing.T) {
 	now := time.Now().UTC()
 	mock.ExpectBegin()
 	mock.ExpectQuery(`SELECT .* FROM networks n WHERE n\.id = \$1 FOR UPDATE`).WithArgs(testNetworkID).
-		WillReturnRows(sqlmock.NewRows(networkCols).AddRow(testNetworkID, "prod", testBridge, "10.20.0.0/24", nil, nil, 1500, nil, now, now, 0))
+		WillReturnRows(sqlmock.NewRows(networkCols).AddRow(testNetworkID, "prod", testBridge, "10.20.0.0/24", nil, nil, 1500, defaultOrganizationID, false, nil, now, now, 0))
 	mock.ExpectQuery(`SELECT id::text FROM vms WHERE network_id = \$1`).WithArgs(testNetworkID).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("vm-1").AddRow("vm-2"))
 	mock.ExpectRollback()
@@ -265,7 +269,7 @@ func TestNetworksDeleteRemovesBridgeThenCommits(t *testing.T) {
 	}
 	mock.ExpectBegin()
 	mock.ExpectQuery(`SELECT .* FROM networks n WHERE n\.id = \$1 FOR UPDATE`).WithArgs(testNetworkID).
-		WillReturnRows(sqlmock.NewRows(networkCols).AddRow(testNetworkID, "prod", testBridge, "10.20.0.0/24", "10.20.0.1", nil, 1500, nil, now, now, 0))
+		WillReturnRows(sqlmock.NewRows(networkCols).AddRow(testNetworkID, "prod", testBridge, "10.20.0.0/24", "10.20.0.1", nil, 1500, defaultOrganizationID, false, nil, now, now, 0))
 	mock.ExpectQuery(`SELECT id::text FROM vms WHERE network_id = \$1`).WithArgs(testNetworkID).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	mock.ExpectExec(`DELETE FROM networks WHERE id = \$1`).WithArgs(testNetworkID).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
@@ -286,7 +290,7 @@ func TestNetworksDeleteRemovesBridgeThenCommits(t *testing.T) {
 	fake.FailRemove(provision.ErrBridgeInUse)
 	mock.ExpectBegin()
 	mock.ExpectQuery(`SELECT .* FROM networks n WHERE n\.id = \$1 FOR UPDATE`).WithArgs(testNetworkID).
-		WillReturnRows(sqlmock.NewRows(networkCols).AddRow(testNetworkID, "prod", testBridge, "10.20.0.0/24", "10.20.0.1", nil, 1500, nil, now, now, 0))
+		WillReturnRows(sqlmock.NewRows(networkCols).AddRow(testNetworkID, "prod", testBridge, "10.20.0.0/24", "10.20.0.1", nil, 1500, defaultOrganizationID, false, nil, now, now, 0))
 	mock.ExpectQuery(`SELECT id::text FROM vms WHERE network_id = \$1`).WithArgs(testNetworkID).WillReturnRows(sqlmock.NewRows([]string{"id"}))
 	mock.ExpectExec(`DELETE FROM networks WHERE id = \$1`).WithArgs(testNetworkID).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectRollback()
@@ -321,8 +325,8 @@ func TestReconcileNetworksReprovisionsEveryRow(t *testing.T) {
 	now := time.Now().UTC()
 	const other = "9b8a7c6d-5e4f-4a3b-8c2d-1e0f00bb5678"
 	mock.ExpectQuery(`SELECT .* FROM networks n ORDER BY n\.created_at`).WillReturnRows(sqlmock.NewRows(networkCols).
-		AddRow(testNetworkID, "prod", testBridge, "10.20.0.0/24", "10.20.0.1", 100, 9000, nil, now, now, 0).
-		AddRow(other, "lab", "ncbr-9b8a7c6d5e", "fd00:10::/64", nil, nil, 1500, nil, now, now, 0))
+		AddRow(testNetworkID, "prod", testBridge, "10.20.0.0/24", "10.20.0.1", 100, 9000, defaultOrganizationID, false, nil, now, now, 0).
+		AddRow(other, "lab", "ncbr-9b8a7c6d5e", "fd00:10::/64", nil, nil, 1500, defaultOrganizationID, true, nil, now, now, 0))
 	fake := &provision.Fake{}
 	reconcileNetworks(db, fake)
 	if calls := fake.Calls(); len(calls) != 2 || calls[0] != "ensure "+testBridge || calls[1] != "ensure ncbr-9b8a7c6d5e" {
@@ -344,10 +348,15 @@ func TestVMCreateWithNetworkIDIsLocalAndPersisted(t *testing.T) {
 	defer db.Close()
 	router := mux.NewRouter()
 	api := router.PathPrefix("/api").Subrouter()
+	api.Use(func(next http.Handler) http.Handler { // VM creates need the operator role
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), "role", "operator")))
+		})
+	})
 	registerSecureAPIRoutes(api, db, nil, t.TempDir())
 
 	// Unknown network: rejected before any VM work.
-	mock.ExpectQuery("SELECT EXISTS \\(SELECT 1 FROM networks WHERE id = \\$1\\)").WithArgs(testNetworkID).
+	mock.ExpectQuery(sqlUsableNetwork).WithArgs(testNetworkID, "").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, mustJSONRequest(t, http.MethodPost, "/api/vms", map[string]interface{}{"name": "net-vm", "network_id": testNetworkID}))
@@ -361,7 +370,7 @@ func TestVMCreateWithNetworkIDIsLocalAndPersisted(t *testing.T) {
 	}
 
 	// Known network but a peer requested: the bridge is local-only.
-	mock.ExpectQuery("SELECT EXISTS \\(SELECT 1 FROM networks WHERE id = \\$1\\)").WithArgs(testNetworkID).
+	mock.ExpectQuery(sqlUsableNetwork).WithArgs(testNetworkID, "").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, mustJSONRequest(t, http.MethodPost, "/api/vms", map[string]interface{}{"name": "net-vm", "network_id": testNetworkID, "node_id": "peer-b"}))
@@ -371,9 +380,9 @@ func TestVMCreateWithNetworkIDIsLocalAndPersisted(t *testing.T) {
 
 	// Known network, auto placement: created locally with network_id in the
 	// row (13th INSERT arg) even though no manager is wired.
-	mock.ExpectQuery("SELECT EXISTS \\(SELECT 1 FROM networks WHERE id = \\$1\\)").WithArgs(testNetworkID).
+	mock.ExpectQuery(sqlUsableNetwork).WithArgs(testNetworkID, "").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
-	mock.ExpectQuery("SELECT EXISTS \\(SELECT 1 FROM networks WHERE id = \\$1\\)").WithArgs(testNetworkID).
+	mock.ExpectQuery(sqlUsableNetwork).WithArgs(testNetworkID, "").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 	mock.ExpectExec("INSERT INTO vms").
 		WithArgs(sqlmock.AnyArg(), "net-vm", "stopped", 1, 512, 1, sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), testNetworkID).

@@ -579,15 +579,33 @@ func TestLogFilters(t *testing.T) {
 	t.Log("All log filter tests passed")
 }
 
-// dialAlerts connects to the alerts endpoint through a passthrough-auth
-// router, optionally with a raw query string (e.g. "severity=critical").
+// identityGuard stands in for the server's auth middleware: it copies the
+// X-Test-Role / X-Test-Org / X-Test-User request headers onto the context
+// keys the handlers read.
+func identityGuard(_ string, next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := context.WithValue(r.Context(), "role", r.Header.Get("X-Test-Role"))
+		ctx = context.WithValue(ctx, "organization_id", r.Header.Get("X-Test-Org"))
+		ctx = context.WithValue(ctx, "user_id", r.Header.Get("X-Test-User"))
+		next(w, r.WithContext(ctx))
+	})
+}
+
+// dialAlerts connects an admin to the alerts endpoint through identityGuard,
+// optionally with a raw query string (e.g. "severity=critical").
 func dialAlerts(t *testing.T, serverURL, query string) *websocket.Conn {
+	t.Helper()
+	return dialAlertsAs(t, serverURL, query, "admin", "", "admin-user")
+}
+
+func dialAlertsAs(t *testing.T, serverURL, query, role, org, user string) *websocket.Conn {
 	t.Helper()
 	wsURL := "ws" + strings.TrimPrefix(serverURL, "http") + "/ws/alerts"
 	if query != "" {
 		wsURL += "?" + query
 	}
-	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	header := http.Header{"X-Test-Role": {role}, "X-Test-Org": {org}, "X-Test-User": {user}}
+	conn, resp, err := websocket.DefaultDialer.Dial(wsURL, header)
 	if err != nil {
 		t.Fatalf("failed to dial alerts websocket: %v", err)
 	}
@@ -606,7 +624,7 @@ func TestWebSocketAlertsFanOutMultiClient(t *testing.T) {
 	defer handler.Shutdown()
 
 	router := mux.NewRouter()
-	handler.RegisterWebSocketRoutes(router, passthroughRoleGuard)
+	handler.RegisterWebSocketRoutes(router, identityGuard)
 	server := httptest.NewServer(router)
 	defer server.Close()
 
@@ -650,7 +668,7 @@ func TestWebSocketAlertsFanOutHonorsSeverityFilter(t *testing.T) {
 	defer handler.Shutdown()
 
 	router := mux.NewRouter()
-	handler.RegisterWebSocketRoutes(router, passthroughRoleGuard)
+	handler.RegisterWebSocketRoutes(router, identityGuard)
 	server := httptest.NewServer(router)
 	defer server.Close()
 
@@ -699,7 +717,7 @@ func TestWebSocketAlertsSlowClientDisconnectedWithoutBlockingOthers(t *testing.T
 	defer handler.Shutdown()
 
 	router := mux.NewRouter()
-	handler.RegisterWebSocketRoutes(router, passthroughRoleGuard)
+	handler.RegisterWebSocketRoutes(router, identityGuard)
 	server := httptest.NewServer(router)
 	defer server.Close()
 
@@ -731,6 +749,7 @@ func TestWebSocketAlertsSlowClientDisconnectedWithoutBlockingOthers(t *testing.T
 		ID:         "stalled-1",
 		Connection: stalledServerConn,
 		ClientType: "alerts",
+		Roles:      []string{"admin"},
 		send:       make(chan []byte, 4), // small cap: fills fast, deterministically
 		ctx:        stalledCtx,
 		cancel:     stalledCancel,

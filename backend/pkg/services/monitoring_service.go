@@ -1,670 +1,682 @@
 package services
 
 import (
+	"bufio"
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"math"
-	"math/rand"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
-	"github.com/khryptorgraphics/novacron/backend/core/hypervisor"
-	"github.com/khryptorgraphics/novacron/backend/core/monitoring"
-	"github.com/khryptorgraphics/novacron/backend/core/storage"
+	"github.com/google/uuid"
+	"github.com/lib/pq"
+
 	"github.com/khryptorgraphics/novacron/backend/core/vm"
-	"github.com/khryptorgraphics/novacron/backend/pkg/database"
 )
 
-// MonitoringService provides real monitoring functionality
+// MonitoringService samples this host and the VMs it runs and stores the
+// samples in node_metrics and vm_metrics. The tables are defined by migrations
+// 000001 and 000023; the column comments of 000023 are the definition of each
+// value's unit, and the statements below are the only writers.
+//
+// Every sample comes from the kernel (/proc and statfs); a value that cannot
+// be read is stored as NULL, never estimated. Rows older than the retention
+// (NOVACRON_METRICS_RETENTION) are deleted once an hour in bounded batches
+// through the timestamp indexes of 000023.
 type MonitoringService struct {
-	db                  *database.DB
-	repos               *database.Repositories
-	kvmManager          *hypervisor.KVMManager
-	vmManager           *vm.VMManager
-	alertManager        *monitoring.AlertManager
-	metricRegistry      *monitoring.MetricRegistry
-	metricsCollector    *monitoring.DistributedMetricCollector
-	systemMetricsCache  map[string]*database.SystemMetric
-	vmMetricsCache      map[string]*database.VMMetric
-	cacheMutex          sync.RWMutex
-	lastSystemUpdate    time.Time
-	lastVMUpdate        time.Time
-	running             bool
-	stopChan            chan struct{}
-	mu                  sync.Mutex
+	db          *sql.DB
+	nodeID      string
+	storagePath string
+	procRoot    string
+	interval    time.Duration
+	retention   time.Duration
+	pruneBatch  int
+	listVMs     func(ctx context.Context) []vmProcess
+
+	mu      sync.Mutex
+	running bool
+	stop    chan struct{}
+	done    chan struct{}
+
+	// Previous counters, owned by the collection goroutine.
+	prevHostCPU *cpuTimes
+	prevVMCPU   map[string]vmCPUSample
+	lastPrune   time.Time
 }
 
-// SystemMetricsResponse represents the response for system metrics
-type SystemMetricsResponse struct {
-	CurrentCpuUsage        float64   `json:"currentCpuUsage"`
-	CurrentMemoryUsage     float64   `json:"currentMemoryUsage"`
-	CurrentDiskUsage       float64   `json:"currentDiskUsage"`
-	CurrentNetworkUsage    float64   `json:"currentNetworkUsage"`
-	CpuChangePercentage    float64   `json:"cpuChangePercentage"`
-	MemoryChangePercentage float64   `json:"memoryChangePercentage"`
-	DiskChangePercentage   float64   `json:"diskChangePercentage"`
-	NetworkChangePercentage float64  `json:"networkChangePercentage"`
-	CpuTimeseriesData      []float64 `json:"cpuTimeseriesData"`
-	MemoryTimeseriesData   []float64 `json:"memoryTimeseriesData"`
-	DiskTimeseriesData     []float64 `json:"diskTimeseriesData"`
-	NetworkTimeseriesData  []float64 `json:"networkTimeseriesData"`
-	TimeLabels             []string  `json:"timeLabels"`
-	CpuAnalysis            string    `json:"cpuAnalysis"`
-	MemoryAnalysis         string    `json:"memoryAnalysis"`
-	MemoryInUse            float64   `json:"memoryInUse"`
-	MemoryAvailable        float64   `json:"memoryAvailable"`
-	MemoryReserved         float64   `json:"memoryReserved"`
-	MemoryCached           float64   `json:"memoryCached"`
+const (
+	defaultMetricsInterval  = 30 * time.Second
+	defaultMetricsRetention = 7 * 24 * time.Hour
+	minMetricsRetention     = time.Hour
+	metricsPruneEvery       = time.Hour
+	metricsPruneBatch       = 10000
+	// USER_HZ: the unit of the tick counters in /proc/<pid>/stat. The kernel
+	// reports them in 1/100 s on every architecture.
+	userHZ = 100
+)
+
+// Statements: the single source of the metric SQL. Their real-Postgres test
+// (monitoring_service_db_test.go) runs each one against the migrated schema.
+const (
+	insertNodeMetricSQL = `INSERT INTO node_metrics
+		(node_id, cpu_usage, memory_usage, memory_percent, disk_usage, disk_percent,
+		 network_rx_bytes, network_tx_bytes, load_average, timestamp)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::numeric[], $10)`
+
+	// The vms row is the guard: a VM the manager knows but this database
+	// does not (an incoming migration not yet registered) records nothing
+	// instead of failing the vm_id foreign key.
+	insertVMMetricSQL = `INSERT INTO vm_metrics
+		(vm_id, cpu_usage, memory_usage, memory_percent, disk_read_bytes, disk_write_bytes, timestamp)
+		SELECT id, $2::numeric, $3::bigint, $4::numeric, $5::bigint, $6::bigint, $7::timestamptz
+		FROM vms WHERE id = $1::uuid`
+
+	pruneVMMetricsSQL = `DELETE FROM vm_metrics WHERE id IN
+		(SELECT id FROM vm_metrics WHERE timestamp < $1 LIMIT $2)`
+	pruneNodeMetricsSQL = `DELETE FROM node_metrics WHERE id IN
+		(SELECT id FROM node_metrics WHERE timestamp < $1 LIMIT $2)`
+)
+
+// vmProcess is one running VM and the host process that executes it (qemu for
+// a KVM guest, the native command for a process VM).
+type vmProcess struct {
+	ID       string
+	PID      int
+	VCPUs    int
+	MemoryMB int
 }
 
-// VMMetricsResponse represents VM metrics for the frontend
-type VMMetricsResponse struct {
-	VmId        string  `json:"vmId"`
-	Name        string  `json:"name"`
-	CpuUsage    float64 `json:"cpuUsage"`
-	MemoryUsage float64 `json:"memoryUsage"`
-	DiskUsage   float64 `json:"diskUsage"`
-	NetworkRx   int64   `json:"networkRx"`
-	NetworkTx   int64   `json:"networkTx"`
-	Iops        int     `json:"iops"`
-	Status      string  `json:"status"`
+// hostSample is one row of node_metrics; nil fields are stored as NULL.
+type hostSample struct {
+	CPUPct      *float64
+	MemUsed     *int64
+	MemPct      *float64
+	DiskUsed    *int64
+	DiskPct     *float64
+	NetRx       *int64
+	NetTx       *int64
+	LoadAverage []float64
 }
 
-// AlertResponse represents an alert for the frontend
-type AlertResponse struct {
-	Id          string            `json:"id"`
-	Name        string            `json:"name"`
-	Description string            `json:"description"`
-	Severity    string            `json:"severity"`
-	Status      string            `json:"status"`
-	StartTime   string            `json:"startTime"`
-	EndTime     *string           `json:"endTime,omitempty"`
-	Labels      map[string]string `json:"labels"`
-	Value       float64           `json:"value"`
-	Resource    string            `json:"resource"`
+// vmSample is one row of vm_metrics; nil fields are stored as NULL.
+type vmSample struct {
+	VMID      string
+	CPUPct    *float64
+	MemUsed   *int64
+	MemPct    *float64
+	DiskRead  *int64
+	DiskWrite *int64
 }
 
-// NewMonitoringService creates a new monitoring service
-func NewMonitoringService(db *database.DB, kvmManager *hypervisor.KVMManager, vmManager *vm.VMManager) *MonitoringService {
-	repos := database.NewRepositories(db)
+type cpuTimes struct{ total, idle uint64 }
 
-	collectorConfig := monitoring.DefaultDistributedMetricCollectorConfig()
-	collectorConfig.NodeID = "default-node-01"
-	collectorConfig.ClusterID = "local"
-	metricsCollector := monitoring.NewDistributedMetricCollector(collectorConfig, storage.NewInMemoryStorage())
-	alertManager := monitoring.NewAlertManager(metricsCollector)
-	
-	service := &MonitoringService{
-		db:                 db,
-		repos:              repos,
-		kvmManager:         kvmManager,
-		vmManager:          vmManager,
-		alertManager:       alertManager,
-		metricRegistry:     monitoring.NewMetricRegistry(),
-		metricsCollector:   metricsCollector,
-		systemMetricsCache: make(map[string]*database.SystemMetric),
-		vmMetricsCache:     make(map[string]*database.VMMetric),
-		stopChan:           make(chan struct{}),
+type vmCPUSample struct {
+	pid     int
+	start   uint64 // process start time in ticks: a restarted VM gets a new baseline
+	ticks   uint64
+	sampled time.Time
+}
+
+// NewMonitoringService returns a collector for this node. nodeID is the
+// cluster node id (NOVACRON_NODE_ID) stored in node_metrics.node_id;
+// storagePath is the VM storage directory whose filesystem is reported as the
+// host's disk. vmManager may be nil, in which case only the host is sampled.
+func NewMonitoringService(db *sql.DB, vmManager *vm.VMManager, nodeID, storagePath string) *MonitoringService {
+	s := &MonitoringService{
+		db:          db,
+		nodeID:      nodeID,
+		storagePath: storagePath,
+		procRoot:    "/proc",
+		interval:    defaultMetricsInterval,
+		retention:   metricsRetention(),
+		pruneBatch:  metricsPruneBatch,
+		prevVMCPU:   make(map[string]vmCPUSample),
 	}
-
-	// Initialize default alerts
-	service.setupDefaultAlerts()
-
-	return service
+	s.listVMs = func(ctx context.Context) []vmProcess { return runningVMProcesses(ctx, vmManager) }
+	return s
 }
 
-// Start starts the monitoring service
+// metricsRetention reads NOVACRON_METRICS_RETENTION as a Go duration. Unset or
+// unparsable gives 7 days; values under one hour give one hour.
+func metricsRetention() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("NOVACRON_METRICS_RETENTION"))
+	if raw == "" {
+		return defaultMetricsRetention
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		log.Printf("monitoring: NOVACRON_METRICS_RETENTION=%q is not a duration; using %s", raw, defaultMetricsRetention)
+		return defaultMetricsRetention
+	}
+	if d < minMetricsRetention {
+		return minMetricsRetention
+	}
+	return d
+}
+
+// Start samples immediately and then every interval until Stop.
 func (s *MonitoringService) Start() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	if s.running {
-		return fmt.Errorf("monitoring service already running")
+		return errors.New("monitoring service already running")
 	}
-
+	if s.db == nil {
+		return errors.New("monitoring service needs a database")
+	}
 	s.running = true
-	s.stopChan = make(chan struct{})
-
-	// Start metrics collection
-	go s.metricsCollectionLoop()
-
-	// Start alert manager
-	if err := s.alertManager.Start(); err != nil {
-		return fmt.Errorf("failed to start alert manager: %w", err)
-	}
-
-	log.Println("Monitoring service started")
+	s.stop = make(chan struct{})
+	s.done = make(chan struct{})
+	go s.loop(s.stop, s.done)
+	log.Printf("Monitoring service started (node %s, every %s, retention %s)", s.nodeID, s.interval, s.retention)
 	return nil
 }
 
-// Stop stops the monitoring service
+// Stop ends the collection loop and waits for an in-flight sample to finish.
 func (s *MonitoringService) Stop() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	if !s.running {
+		s.mu.Unlock()
 		return nil
 	}
-
 	s.running = false
-	close(s.stopChan)
-
-	// Stop alert manager
-	s.alertManager.Stop()
-
-	log.Println("Monitoring service stopped")
+	close(s.stop)
+	done := s.done
+	s.mu.Unlock()
+	<-done
 	return nil
 }
 
-// GetSystemMetrics retrieves system metrics with time series data
-func (s *MonitoringService) GetSystemMetrics(ctx context.Context, timeRange int) (*SystemMetricsResponse, error) {
-	if timeRange <= 0 {
-		timeRange = 3600 // Default to 1 hour
-	}
-
-	// Get historical metrics from database
-	end := time.Now()
-	start := end.Add(-time.Duration(timeRange) * time.Second)
-	
-	metrics, err := s.repos.Metrics.GetSystemMetrics(ctx, "default-node-01", start, end)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get system metrics: %w", err)
-	}
-
-	// If no metrics in DB, generate realistic sample data
-	if len(metrics) == 0 {
-		return s.generateSampleSystemMetrics(timeRange), nil
-	}
-
-	return s.processSystemMetrics(metrics), nil
-}
-
-// GetVMMetrics retrieves VM metrics
-func (s *MonitoringService) GetVMMetrics(ctx context.Context) ([]*VMMetricsResponse, error) {
-	var vmMetrics []*VMMetricsResponse
-
-	// Try to get real VM data first
-	if s.vmManager != nil {
-		vms := s.vmManager.ListVMs()
-		for _, vm := range vms {
-			// Get latest metrics from cache or database
-			metric, err := s.getLatestVMMetric(ctx, vm.ID())
-			if err != nil {
-				log.Printf("Error getting metrics for VM %s: %v", vm.ID(), err)
-				continue
-			}
-
-			status := s.mapVMStateToStatus(vm.State())
-			
-			vmMetrics = append(vmMetrics, &VMMetricsResponse{
-				VmId:        vm.ID(),
-				Name:        vm.Name(),
-				CpuUsage:    metric.CPUUsage,
-				MemoryUsage: metric.MemoryUsage,
-				DiskUsage:   metric.DiskUsage,
-				NetworkRx:   metric.NetworkRecv,
-				NetworkTx:   metric.NetworkSent,
-				Iops:        metric.IOPS,
-				Status:      status,
-			})
-		}
-	}
-
-	// If no real VMs, return sample data
-	if len(vmMetrics) == 0 {
-		vmMetrics = s.generateSampleVMMetrics()
-	}
-
-	return vmMetrics, nil
-}
-
-// GetAlerts retrieves active alerts
-func (s *MonitoringService) GetAlerts(ctx context.Context) ([]*AlertResponse, error) {
-	// Get alerts from database
-	alerts, err := s.repos.Alerts.GetActive(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get alerts: %w", err)
-	}
-
-	var alertResponses []*AlertResponse
-	for _, alert := range alerts {
-		alertResponse := &AlertResponse{
-			Id:          alert.ID,
-			Name:        alert.Name,
-			Description: alert.Description,
-			Severity:    alert.Severity,
-			Status:      alert.Status,
-			StartTime:   alert.StartTime.Format(time.RFC3339),
-			Labels:      s.convertJSONBToMap(alert.Labels),
-			Value:       alert.CurrentValue,
-			Resource:    alert.Resource,
-		}
-
-		if alert.EndTime != nil {
-			endTimeStr := alert.EndTime.Format(time.RFC3339)
-			alertResponse.EndTime = &endTimeStr
-		}
-
-		alertResponses = append(alertResponses, alertResponse)
-	}
-
-	// If no real alerts, generate sample alerts for demo
-	if len(alertResponses) == 0 {
-		alertResponses = s.generateSampleAlerts()
-	}
-
-	return alertResponses, nil
-}
-
-// AcknowledgeAlert acknowledges an alert
-func (s *MonitoringService) AcknowledgeAlert(ctx context.Context, alertID, acknowledgedBy string) error {
-	if err := s.repos.Alerts.Acknowledge(ctx, alertID, acknowledgedBy); err != nil {
-		return fmt.Errorf("failed to acknowledge alert: %w", err)
-	}
-
-	return nil
-}
-
-// metricsCollectionLoop runs the metrics collection loop
-func (s *MonitoringService) metricsCollectionLoop() {
-	ticker := time.NewTicker(30 * time.Second) // Collect every 30 seconds
+func (s *MonitoringService) loop(stop, done chan struct{}) {
+	defer close(done)
+	ticker := time.NewTicker(s.interval)
 	defer ticker.Stop()
-
 	for {
+		s.collectAndStore(time.Now())
 		select {
 		case <-ticker.C:
-			s.collectAndStoreMetrics()
-		case <-s.stopChan:
+		case <-stop:
 			return
 		}
 	}
 }
 
-// collectAndStoreMetrics collects and stores metrics
-func (s *MonitoringService) collectAndStoreMetrics() {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+// collectAndStore takes one host sample and one sample per running VM, stores
+// them, and prunes expired rows when the last prune is an hour old.
+func (s *MonitoringService) collectAndStore(now time.Time) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	// Collect system metrics
-	systemMetric := s.collectSystemMetrics()
-	if err := s.repos.Metrics.CreateSystemMetric(ctx, systemMetric); err != nil {
-		log.Printf("Failed to store system metrics: %v", err)
+	if err := s.storeHostSample(ctx, s.sampleHost(), now); err != nil {
+		log.Printf("Failed to store host metrics: %v", err)
 	}
-
-	// Update cache
-	s.cacheMutex.Lock()
-	s.systemMetricsCache["default-node-01"] = systemMetric
-	s.lastSystemUpdate = time.Now()
-	s.cacheMutex.Unlock()
-
-	// Collect VM metrics if VM manager is available
-	if s.vmManager != nil {
-		vms := s.vmManager.ListVMs()
-		for _, vm := range vms {
-			vmMetric := s.collectVMMetrics(vm)
-			if err := s.repos.Metrics.CreateVMMetric(ctx, vmMetric); err != nil {
-				log.Printf("Failed to store VM metrics for %s: %v", vm.ID(), err)
-			}
-
-			// Update cache
-			s.cacheMutex.Lock()
-			s.vmMetricsCache[vm.ID()] = vmMetric
-			s.lastVMUpdate = time.Now()
-			s.cacheMutex.Unlock()
+	for _, sample := range s.sampleVMs(ctx, now) {
+		if err := s.storeVMSample(ctx, sample, now); err != nil {
+			log.Printf("Failed to store VM metrics for %s: %v", sample.VMID, err)
 		}
 	}
-
-	// Check for alert conditions
-	s.checkAlertConditions(ctx)
-}
-
-// collectSystemMetrics collects real or simulated system metrics
-func (s *MonitoringService) collectSystemMetrics() *database.SystemMetric {
-	// Try to get real metrics from KVM manager first
-	if s.kvmManager != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		
-		if resourceInfo, err := s.kvmManager.GetHypervisorMetrics(ctx); err == nil {
-			return &database.SystemMetric{
-				NodeID:          "default-node-01",
-				CPUUsage:        0,
-				MemoryUsage:     0,
-				MemoryTotal:     resourceInfo.MemoryTotal,
-				MemoryAvailable: resourceInfo.MemoryTotal,
-				DiskUsage:       0,
-				DiskTotal:       0,
-				DiskAvailable:   0,
-				NetworkSent:     0,
-				NetworkRecv:     0,
-				LoadAverage1:    0,
-				LoadAverage5:    0,
-				LoadAverage15:   0,
-				Timestamp:       time.Now(),
+	if now.Sub(s.lastPrune) >= metricsPruneEvery {
+		if n, err := s.prune(ctx, now.Add(-s.retention)); err != nil {
+			log.Printf("monitoring: prune of metrics older than %s failed: %v", s.retention, err)
+		} else {
+			s.lastPrune = now
+			if n > 0 {
+				log.Printf("monitoring: pruned %d metric rows older than %s", n, s.retention)
 			}
 		}
 	}
-
-	// Fall back to simulated metrics
-	now := time.Now()
-	baseTime := float64(now.Unix())
-	
-	return &database.SystemMetric{
-		NodeID:          "default-node-01",
-		CPUUsage:        30 + 20*math.Sin(baseTime/3600) + 10*math.Sin(baseTime/300) + 5*rand.Float64(),
-		MemoryUsage:     60 + 15*math.Sin(baseTime/7200) + 8*rand.Float64(),
-		MemoryTotal:     32 * 1024 * 1024 * 1024, // 32GB
-		MemoryAvailable: 12 * 1024 * 1024 * 1024, // 12GB available
-		DiskUsage:       45 + 10*math.Sin(baseTime/1800) + 5*rand.Float64(),
-		DiskTotal:       1000 * 1024 * 1024 * 1024, // 1TB
-		DiskAvailable:   550 * 1024 * 1024 * 1024,  // 550GB available
-		NetworkSent:     int64(25 + 30*math.Sin(baseTime/900) + 15*rand.Float64()),
-		NetworkRecv:     int64(20 + 25*math.Sin(baseTime/900) + 10*rand.Float64()),
-		LoadAverage1:    1.5 + 0.5*rand.Float64(),
-		LoadAverage5:    1.8 + 0.3*rand.Float64(),
-		LoadAverage15:   2.1 + 0.2*rand.Float64(),
-		Timestamp:       now,
-	}
 }
 
-// collectVMMetrics collects metrics for a specific VM
-func (s *MonitoringService) collectVMMetrics(vm *vm.VM) *database.VMMetric {
-	// Get real stats if available
-	stats := vm.GetStats()
-	
-	if stats.LastUpdated.IsZero() || time.Since(stats.LastUpdated) > 5*time.Minute {
-		// Generate realistic metrics if no recent data
-		return &database.VMMetric{
-			VMID:        vm.ID(),
-			CPUUsage:    20 + 60*rand.Float64(),
-			MemoryUsage: 30 + 50*rand.Float64(),
-			DiskUsage:   25 + 40*rand.Float64(),
-			NetworkSent: int64(100000 + 500000*rand.Float64()),
-			NetworkRecv: int64(80000 + 400000*rand.Float64()),
-			IOPS:        int(50 + 200*rand.Float64()),
-			Timestamp:   time.Now(),
+func (s *MonitoringService) storeHostSample(ctx context.Context, h hostSample, now time.Time) error {
+	var load interface{}
+	if h.LoadAverage != nil {
+		load = pq.Array(h.LoadAverage)
+	}
+	_, err := s.db.ExecContext(ctx, insertNodeMetricSQL,
+		s.nodeID, h.CPUPct, h.MemUsed, h.MemPct, h.DiskUsed, h.DiskPct, h.NetRx, h.NetTx, load, now.UTC())
+	return err
+}
+
+func (s *MonitoringService) storeVMSample(ctx context.Context, v vmSample, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, insertVMMetricSQL,
+		v.VMID, v.CPUPct, v.MemUsed, v.MemPct, v.DiskRead, v.DiskWrite, now.UTC())
+	return err
+}
+
+// prune deletes metric rows older than cutoff in batches, so one sweep after a
+// long outage never holds a lock on the whole table. It returns the rows
+// removed.
+func (s *MonitoringService) prune(ctx context.Context, cutoff time.Time) (int64, error) {
+	var total int64
+	for _, stmt := range []string{pruneVMMetricsSQL, pruneNodeMetricsSQL} {
+		for {
+			res, err := s.db.ExecContext(ctx, stmt, cutoff.UTC(), s.pruneBatch)
+			if err != nil {
+				return total, err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return total, err
+			}
+			total += n
+			if n < int64(s.pruneBatch) {
+				break
+			}
 		}
 	}
+	return total, nil
+}
 
-	return &database.VMMetric{
-		VMID:        vm.ID(),
-		CPUUsage:    stats.CPUUsage,
-		MemoryUsage: float64(stats.MemoryUsage) / (1024 * 1024) * 100, // Convert to percentage
-		DiskUsage:   25 + 40*rand.Float64(), // Disk usage not in VM stats yet
-		NetworkSent: stats.NetworkSent,
-		NetworkRecv: stats.NetworkRecv,
-		IOPS:        int(50 + 200*rand.Float64()), // IOPS not in VM stats yet
-		Timestamp:   time.Now(),
+// sampleHost reads this host's counters. CPU is busy time since the previous
+// sample, so the first sample after start stores NULL.
+func (s *MonitoringService) sampleHost() hostSample {
+	var h hostSample
+	if cur, err := readCPUTimes(filepath.Join(s.procRoot, "stat")); err == nil {
+		if prev := s.prevHostCPU; prev != nil && cur.total > prev.total {
+			dt := float64(cur.total - prev.total)
+			di := float64(cur.idle - prev.idle)
+			h.CPUPct = pct(100 * (dt - di) / dt)
+		}
+		s.prevHostCPU = &cur
+	}
+	if total, avail, err := readMemInfo(filepath.Join(s.procRoot, "meminfo")); err == nil && total > 0 {
+		used := total - avail
+		h.MemUsed = &used
+		h.MemPct = pct(100 * float64(used) / float64(total))
+	}
+	if used, size, err := filesystemUsage(s.storagePath); err == nil && size > 0 {
+		h.DiskUsed = &used
+		h.DiskPct = pct(100 * float64(used) / float64(size))
+	}
+	if rx, tx, err := readNetDev(filepath.Join(s.procRoot, "net", "dev")); err == nil {
+		h.NetRx, h.NetTx = &rx, &tx
+	}
+	if load, err := readLoadAvg(filepath.Join(s.procRoot, "loadavg")); err == nil {
+		h.LoadAverage = load
+	}
+	return h
+}
+
+// sampleVMs reads the process tree of every running VM: resident memory, CPU
+// time since the previous sample, and storage I/O. VMs whose id is not a UUID
+// have no vms row to attach a sample to and are skipped.
+func (s *MonitoringService) sampleVMs(ctx context.Context, now time.Time) []vmSample {
+	procs := s.listVMs(ctx)
+	seen := make(map[string]bool, len(procs))
+	if len(procs) == 0 {
+		s.prevVMCPU = make(map[string]vmCPUSample)
+		return nil
+	}
+	table, err := readProcTable(s.procRoot)
+	if err != nil {
+		log.Printf("monitoring: read process table: %v", err)
+		return nil
+	}
+	pageSize := int64(os.Getpagesize())
+	out := make([]vmSample, 0, len(procs))
+	for _, p := range procs {
+		if _, err := uuid.Parse(p.ID); err != nil || p.PID <= 0 {
+			continue
+		}
+		root, ok := table.stats[p.PID]
+		if !ok {
+			continue
+		}
+		seen[p.ID] = true
+		tree := table.descendants(p.PID)
+		var ticks uint64
+		var rssPages int64
+		for _, pid := range tree {
+			st := table.stats[pid]
+			ticks += st.ticks
+			rssPages += st.rssPages
+		}
+		sample := vmSample{VMID: p.ID}
+		rss := rssPages * pageSize
+		sample.MemUsed = &rss
+		if p.MemoryMB > 0 {
+			sample.MemPct = pctCap(100*float64(rss)/float64(int64(p.MemoryMB)<<20), 999.99)
+		}
+		if prev, ok := s.prevVMCPU[p.ID]; ok && prev.pid == p.PID && prev.start == root.start && ticks >= prev.ticks {
+			if elapsed := now.Sub(prev.sampled).Seconds(); elapsed > 0 {
+				vcpus := p.VCPUs
+				if vcpus <= 0 {
+					vcpus = 1
+				}
+				busy := float64(ticks-prev.ticks) / userHZ
+				sample.CPUPct = pct(100 * busy / (elapsed * float64(vcpus)))
+			}
+		}
+		s.prevVMCPU[p.ID] = vmCPUSample{pid: p.PID, start: root.start, ticks: ticks, sampled: now}
+		if read, write, ok := table.treeIO(s.procRoot, tree); ok {
+			sample.DiskRead, sample.DiskWrite = &read, &write
+		}
+		out = append(out, sample)
+	}
+	for id := range s.prevVMCPU {
+		if !seen[id] {
+			delete(s.prevVMCPU, id)
+		}
+	}
+	return out
+}
+
+// runningVMProcesses lists the manager's running VMs with the pid their
+// driver reports.
+func runningVMProcesses(ctx context.Context, m *vm.VMManager) []vmProcess {
+	if m == nil {
+		return nil
+	}
+	var out []vmProcess
+	for id, v := range m.ListVMs() {
+		if v.State() != vm.StateRunning {
+			continue
+		}
+		cfg := v.Config()
+		driver, err := m.GetDriverForConfig(cfg)
+		if err != nil {
+			continue
+		}
+		info, err := driver.GetInfo(ctx, id)
+		if err != nil || info == nil || info.PID <= 0 {
+			continue
+		}
+		out = append(out, vmProcess{ID: id, PID: info.PID, VCPUs: cfg.VCPUs, MemoryMB: cfg.MemoryMB})
+	}
+	return out
+}
+
+// pct rounds to the two decimals of the DECIMAL(5,2) columns and clamps to
+// [0, 100].
+func pct(v float64) *float64 { return pctCap(v, 100) }
+
+func pctCap(v, max float64) *float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return nil
+	}
+	v = math.Round(math.Min(math.Max(v, 0), max)*100) / 100
+	return &v
+}
+
+// readCPUTimes parses the aggregate "cpu" line of /proc/stat. guest and
+// guest_nice are already counted in user and nice, so only the first eight
+// fields make up the total; idle includes iowait.
+func readCPUTimes(path string) (cpuTimes, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return cpuTimes{}, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 5 || fields[0] != "cpu" {
+			continue
+		}
+		var t cpuTimes
+		for i, raw := range fields[1:] {
+			if i >= 8 {
+				break
+			}
+			v, err := strconv.ParseUint(raw, 10, 64)
+			if err != nil {
+				return cpuTimes{}, fmt.Errorf("%s: bad cpu field %q", path, raw)
+			}
+			t.total += v
+			if i == 3 || i == 4 {
+				t.idle += v
+			}
+		}
+		return t, nil
+	}
+	if err := sc.Err(); err != nil {
+		return cpuTimes{}, err
+	}
+	return cpuTimes{}, fmt.Errorf("%s: no cpu line", path)
+}
+
+// readMemInfo returns MemTotal and MemAvailable in bytes.
+func readMemInfo(path string) (total, avail int64, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer f.Close()
+	var haveTotal, haveAvail bool
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 {
+			continue
+		}
+		v, perr := strconv.ParseInt(fields[1], 10, 64)
+		if perr != nil {
+			continue
+		}
+		switch fields[0] {
+		case "MemTotal:":
+			total, haveTotal = v<<10, true
+		case "MemAvailable:":
+			avail, haveAvail = v<<10, true
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return 0, 0, err
+	}
+	if !haveTotal || !haveAvail {
+		return 0, 0, fmt.Errorf("%s: MemTotal or MemAvailable missing", path)
+	}
+	return total, avail, nil
+}
+
+// filesystemUsage reports bytes used and the usable size (used + available to
+// unprivileged users, as df computes Use%) of the filesystem holding path. A
+// storage directory that does not exist yet is measured at its nearest
+// existing ancestor, the filesystem it will be created on.
+func filesystemUsage(path string) (used, size int64, err error) {
+	if path == "" {
+		return 0, 0, errors.New("no storage path")
+	}
+	p := filepath.Clean(path)
+	for {
+		var st syscall.Statfs_t
+		err = syscall.Statfs(p, &st)
+		if err == nil {
+			bs := int64(st.Bsize)
+			used = int64(st.Blocks-st.Bfree) * bs
+			return used, used + int64(st.Bavail)*bs, nil
+		}
+		parent := filepath.Dir(p)
+		if !errors.Is(err, syscall.ENOENT) || parent == p {
+			return 0, 0, err
+		}
+		p = parent
 	}
 }
 
-// Additional helper methods...
-
-func (s *MonitoringService) getLatestVMMetric(ctx context.Context, vmID string) (*database.VMMetric, error) {
-	// Check cache first
-	s.cacheMutex.RLock()
-	if metric, exists := s.vmMetricsCache[vmID]; exists && time.Since(s.lastVMUpdate) < 2*time.Minute {
-		s.cacheMutex.RUnlock()
-		return metric, nil
+// readNetDev sums received and sent bytes over every interface except
+// loopback.
+func readNetDev(path string) (rx, tx int64, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, err
 	}
-	s.cacheMutex.RUnlock()
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		name, rest, ok := strings.Cut(sc.Text(), ":")
+		if !ok || strings.TrimSpace(name) == "lo" {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) < 9 {
+			continue
+		}
+		r, err1 := strconv.ParseInt(fields[0], 10, 64)
+		t, err2 := strconv.ParseInt(fields[8], 10, 64)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		rx += r
+		tx += t
+	}
+	return rx, tx, sc.Err()
+}
 
-	// Get from database
-	end := time.Now()
-	start := end.Add(-5 * time.Minute)
-	metrics, err := s.repos.Metrics.GetVMMetrics(ctx, vmID, start, end)
+// readLoadAvg returns the 1, 5 and 15 minute load averages, clamped to the
+// DECIMAL(5,2) range of node_metrics.load_average.
+func readLoadAvg(path string) ([]float64, error) {
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-
-	if len(metrics) > 0 {
-		return metrics[0], nil // Return latest
+	fields := strings.Fields(string(raw))
+	if len(fields) < 3 {
+		return nil, fmt.Errorf("%s: want 3 load averages", path)
 	}
-
-	// Return default if no metrics found
-	return &database.VMMetric{
-		VMID:        vmID,
-		CPUUsage:    20 + 30*rand.Float64(),
-		MemoryUsage: 30 + 40*rand.Float64(),
-		DiskUsage:   25 + 35*rand.Float64(),
-		NetworkSent: int64(100000 * rand.Float64()),
-		NetworkRecv: int64(80000 * rand.Float64()),
-		IOPS:        int(50 + 150*rand.Float64()),
-		Timestamp:   time.Now(),
-	}, nil
+	out := make([]float64, 3)
+	for i := range out {
+		v, err := strconv.ParseFloat(fields[i], 64)
+		if err != nil {
+			return nil, fmt.Errorf("%s: bad load average %q", path, fields[i])
+		}
+		out[i] = *pctCap(v, 999.99)
+	}
+	return out, nil
 }
 
-func (s *MonitoringService) mapVMStateToStatus(state vm.State) string {
-	switch state {
-	case vm.StateRunning:
-		return "running"
-	case vm.StateStopped:
-		return "stopped"
-	case vm.StateFailed:
-		return "error"
-	case vm.StatePaused:
-		return "paused"
-	default:
-		return "unknown"
-	}
+// procStat is what the collector needs from /proc/<pid>/stat.
+type procStat struct {
+	ppid     int
+	ticks    uint64 // utime + stime
+	start    uint64
+	rssPages int64
 }
 
-// Sample data generation methods for development/demo
-
-func (s *MonitoringService) generateSampleSystemMetrics(timeRange int) *SystemMetricsResponse {
-	dataPoints := min(timeRange/60, 100) // Max 100 data points
-	cpuData := make([]float64, dataPoints)
-	memoryData := make([]float64, dataPoints)
-	diskData := make([]float64, dataPoints)
-	networkData := make([]float64, dataPoints)
-	timeLabels := make([]string, dataPoints)
-
-	now := time.Now()
-	for i := 0; i < dataPoints; i++ {
-		timestamp := now.Add(-time.Duration(dataPoints-i) * time.Minute)
-		timeLabels[i] = timestamp.Format("15:04")
-		
-		baseTime := float64(timestamp.Unix())
-		cpuData[i] = 30 + 20*math.Sin(baseTime/3600) + 10*math.Sin(baseTime/300) + 5*rand.Float64()
-		memoryData[i] = 60 + 15*math.Sin(baseTime/7200) + 8*rand.Float64()
-		diskData[i] = 45 + 10*math.Sin(baseTime/1800) + 5*rand.Float64()
-		networkData[i] = 25 + 30*math.Sin(baseTime/900) + 15*rand.Float64()
-	}
-
-	return &SystemMetricsResponse{
-		CurrentCpuUsage:        cpuData[len(cpuData)-1],
-		CurrentMemoryUsage:     memoryData[len(memoryData)-1],
-		CurrentDiskUsage:       diskData[len(diskData)-1],
-		CurrentNetworkUsage:    networkData[len(networkData)-1],
-		CpuChangePercentage:    s.calculateChange(cpuData),
-		MemoryChangePercentage: s.calculateChange(memoryData),
-		DiskChangePercentage:   s.calculateChange(diskData),
-		NetworkChangePercentage: s.calculateChange(networkData),
-		CpuTimeseriesData:      cpuData,
-		MemoryTimeseriesData:   memoryData,
-		DiskTimeseriesData:     diskData,
-		NetworkTimeseriesData:  networkData,
-		TimeLabels:             timeLabels,
-		CpuAnalysis:           "CPU usage shows normal workday patterns with peaks during business hours.",
-		MemoryAnalysis:        "Memory allocation is healthy with sufficient available memory for operations.",
-		MemoryInUse:           65.0,
-		MemoryAvailable:       20.0,
-		MemoryReserved:        10.0,
-		MemoryCached:          5.0,
-	}
+type procTable struct {
+	stats    map[int]procStat
+	children map[int][]int
 }
 
-func (s *MonitoringService) generateSampleVMMetrics() []*VMMetricsResponse {
-	return []*VMMetricsResponse{
-		{
-			VmId:        "vm-001",
-			Name:        "web-server-01",
-			CpuUsage:    78.5,
-			MemoryUsage: 65.2,
-			DiskUsage:   45.8,
-			NetworkRx:   1048576,
-			NetworkTx:   2097152,
-			Iops:        150,
-			Status:      "running",
-		},
-		{
-			VmId:        "vm-002",
-			Name:        "database-01",
-			CpuUsage:    92.1,
-			MemoryUsage: 88.7,
-			DiskUsage:   72.3,
-			NetworkRx:   524288,
-			NetworkTx:   1048576,
-			Iops:        320,
-			Status:      "running",
-		},
+// readProcTable reads every process's stat line once per sample. Processes
+// that exit while the directory is read are skipped.
+func readProcTable(root string) (*procTable, error) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, err
 	}
+	t := &procTable{stats: make(map[int]procStat, len(entries)), children: make(map[int][]int)}
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(root, e.Name(), "stat"))
+		if err != nil {
+			continue
+		}
+		st, err := parseProcStat(string(raw))
+		if err != nil {
+			continue
+		}
+		t.stats[pid] = st
+		t.children[st.ppid] = append(t.children[st.ppid], pid)
+	}
+	return t, nil
 }
 
-func (s *MonitoringService) generateSampleAlerts() []*AlertResponse {
-	return []*AlertResponse{
-		{
-			Id:          "alert-001",
-			Name:        "High CPU Usage",
-			Description: "VM database-01 CPU usage exceeds 90%",
-			Severity:    "warning",
-			Status:      "firing",
-			StartTime:   time.Now().Add(-2*time.Hour).Format(time.RFC3339),
-			Labels:      map[string]string{"vm": "database-01", "metric": "cpu"},
-			Value:       92.1,
-			Resource:    "VM database-01",
-		},
+// parseProcStat parses a /proc/<pid>/stat line. The command name is in
+// parentheses and may itself contain spaces and parentheses, so fields are
+// counted from the last ')'.
+func parseProcStat(line string) (procStat, error) {
+	end := strings.LastIndexByte(line, ')')
+	if end < 0 {
+		return procStat{}, errors.New("stat: no command name")
 	}
+	f := strings.Fields(line[end+1:])
+	// f[0] is field 3 (state); utime and stime are fields 14 and 15,
+	// starttime 22, rss 24.
+	if len(f) < 22 {
+		return procStat{}, errors.New("stat: too few fields")
+	}
+	ppid, err1 := strconv.Atoi(f[1])
+	utime, err2 := strconv.ParseUint(f[11], 10, 64)
+	stime, err3 := strconv.ParseUint(f[12], 10, 64)
+	start, err4 := strconv.ParseUint(f[19], 10, 64)
+	rss, err5 := strconv.ParseInt(f[21], 10, 64)
+	if err := errors.Join(err1, err2, err3, err4, err5); err != nil {
+		return procStat{}, fmt.Errorf("stat: %w", err)
+	}
+	if rss < 0 {
+		rss = 0
+	}
+	return procStat{ppid: ppid, ticks: utime + stime, start: start, rssPages: rss}, nil
 }
 
-// Helper methods
-func (s *MonitoringService) processSystemMetrics(metrics []*database.SystemMetric) *SystemMetricsResponse {
-	if len(metrics) == 0 {
-		return s.generateSampleSystemMetrics(3600)
+// descendants returns pid and every process below it.
+func (t *procTable) descendants(pid int) []int {
+	out := []int{pid}
+	for i := 0; i < len(out); i++ {
+		out = append(out, t.children[out[i]]...)
 	}
-
-	// Process real metrics into response format
-	latest := metrics[0]
-	
-	// Create time series data from metrics
-	cpuData := make([]float64, len(metrics))
-	memoryData := make([]float64, len(metrics))
-	diskData := make([]float64, len(metrics))
-	networkData := make([]float64, len(metrics))
-	timeLabels := make([]string, len(metrics))
-
-	for i, m := range metrics {
-		cpuData[i] = m.CPUUsage
-		memoryData[i] = m.MemoryUsage
-		diskData[i] = m.DiskUsage
-		networkData[i] = float64(m.NetworkSent + m.NetworkRecv) / 1024 / 1024 // Convert to MB/s
-		timeLabels[i] = m.Timestamp.Format("15:04")
-	}
-
-	return &SystemMetricsResponse{
-		CurrentCpuUsage:        latest.CPUUsage,
-		CurrentMemoryUsage:     latest.MemoryUsage,
-		CurrentDiskUsage:       latest.DiskUsage,
-		CurrentNetworkUsage:    float64(latest.NetworkSent+latest.NetworkRecv) / 1024 / 1024,
-		CpuChangePercentage:    s.calculateChange(cpuData),
-		MemoryChangePercentage: s.calculateChange(memoryData),
-		DiskChangePercentage:   s.calculateChange(diskData),
-		NetworkChangePercentage: s.calculateChange(networkData),
-		CpuTimeseriesData:      cpuData,
-		MemoryTimeseriesData:   memoryData,
-		DiskTimeseriesData:     diskData,
-		NetworkTimeseriesData:  networkData,
-		TimeLabels:             timeLabels,
-		CpuAnalysis:           s.analyzeCPUUsage(cpuData),
-		MemoryAnalysis:        s.analyzeMemoryUsage(memoryData),
-		MemoryInUse:           float64(latest.MemoryTotal-latest.MemoryAvailable) / float64(latest.MemoryTotal) * 100,
-		MemoryAvailable:       float64(latest.MemoryAvailable) / float64(latest.MemoryTotal) * 100,
-		MemoryReserved:        10.0, // Static for now
-		MemoryCached:          5.0,  // Static for now
-	}
+	return out
 }
 
-func (s *MonitoringService) calculateChange(data []float64) float64 {
-	if len(data) < 2 {
-		return 0
+// treeIO sums read_bytes and write_bytes of /proc/<pid>/io over the tree. ok
+// is false when the root's file is unreadable (another user's process); a
+// child that exited meanwhile is skipped.
+func (t *procTable) treeIO(root string, tree []int) (read, write int64, ok bool) {
+	for i, pid := range tree {
+		r, w, err := readProcIO(filepath.Join(root, strconv.Itoa(pid), "io"))
+		if err != nil {
+			if i == 0 {
+				return 0, 0, false
+			}
+			continue
+		}
+		read += r
+		write += w
 	}
-	
-	current := data[len(data)-1]
-	previous := data[len(data)-2]
-	
-	if previous == 0 {
-		return 0
-	}
-	
-	return ((current - previous) / previous) * 100
+	return read, write, true
 }
 
-func (s *MonitoringService) analyzeCPUUsage(data []float64) string {
-	if len(data) == 0 {
-		return "No CPU data available"
+func readProcIO(path string) (read, write int64, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, 0, err
 	}
-
-	avg := 0.0
-	for _, v := range data {
-		avg += v
-	}
-	avg /= float64(len(data))
-
-	if avg > 80 {
-		return "High CPU usage detected. Consider scaling or optimizing workloads."
-	} else if avg > 60 {
-		return "Moderate CPU usage. System is handling workload well."
-	} else {
-		return "Low CPU usage. System has sufficient compute capacity."
-	}
-}
-
-func (s *MonitoringService) analyzeMemoryUsage(data []float64) string {
-	if len(data) == 0 {
-		return "No memory data available"
-	}
-
-	avg := 0.0
-	for _, v := range data {
-		avg += v
-	}
-	avg /= float64(len(data))
-
-	if avg > 85 {
-		return "High memory usage detected. Consider adding memory or optimizing applications."
-	} else if avg > 70 {
-		return "Moderate memory usage. Monitor for potential issues."
-	} else {
-		return "Memory allocation is healthy with sufficient available memory."
-	}
-}
-
-func (s *MonitoringService) convertJSONBToMap(jsonb database.JSONB) map[string]string {
-	result := make(map[string]string)
-	for k, v := range jsonb {
-		if str, ok := v.(string); ok {
-			result[k] = str
-		} else {
-			result[k] = fmt.Sprintf("%v", v)
+	defer f.Close()
+	var haveR, haveW bool
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		key, val, ok := strings.Cut(sc.Text(), ":")
+		if !ok {
+			continue
+		}
+		v, perr := strconv.ParseInt(strings.TrimSpace(val), 10, 64)
+		if perr != nil {
+			continue
+		}
+		switch key {
+		case "read_bytes":
+			read, haveR = v, true
+		case "write_bytes":
+			write, haveW = v, true
 		}
 	}
-	return result
-}
-
-func (s *MonitoringService) setupDefaultAlerts() {
-	// Set up some default alerts for demonstration
-	// In a real system, these would be configured through the API
-}
-
-func (s *MonitoringService) checkAlertConditions(ctx context.Context) {
-	// Check current metrics against alert thresholds
-	// This is a simplified version - real implementation would be more sophisticated
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
+	if err := sc.Err(); err != nil {
+		return 0, 0, err
 	}
-	return b
+	if !haveR || !haveW {
+		return 0, 0, fmt.Errorf("%s: read_bytes or write_bytes missing", path)
+	}
+	return read, write, nil
 }

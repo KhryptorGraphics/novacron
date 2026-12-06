@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"strings"
@@ -208,29 +210,61 @@ func previousMonthUTC(now time.Time) (start, end time.Time) {
 
 // invoiceFromDB is the wire shape of a stored invoice.
 type invoiceFromDB struct {
-	ID               string          `json:"id"`
-	Number           string          `json:"number"`
-	OrganizationID   string          `json:"organization_id"`
-	PeriodStart      time.Time       `json:"period_start"`
-	PeriodEnd        time.Time       `json:"period_end"`
-	Currency         string          `json:"currency"`
-	TotalCents       int64           `json:"total_cents"`
-	Status           string          `json:"status"`
-	PaymentProvider  string          `json:"payment_provider,omitempty"`
-	PaymentReference string          `json:"payment_reference,omitempty"`
-	PaymentURL       string          `json:"payment_url,omitempty"`
-	IssuedAt         time.Time       `json:"issued_at"`
-	PaidAt           *time.Time      `json:"paid_at,omitempty"`
-	Lines            []invoiceLine   `json:"lines,omitempty"`
+	ID               string        `json:"id"`
+	Number           string        `json:"number"`
+	OrganizationID   string        `json:"organization_id"`
+	PeriodStart      time.Time     `json:"period_start"`
+	PeriodEnd        time.Time     `json:"period_end"`
+	Currency         string        `json:"currency"`
+	TotalCents       int64         `json:"total_cents"`
+	Status           string        `json:"status"`
+	PaymentProvider  string        `json:"payment_provider,omitempty"`
+	PaymentReference string        `json:"payment_reference,omitempty"`
+	PaymentURL       string        `json:"payment_url,omitempty"`
+	IssuedAt         time.Time     `json:"issued_at"`
+	PaidAt           *time.Time    `json:"paid_at,omitempty"`
+	Lines            []invoiceLine `json:"lines,omitempty"`
 }
+
+// errInvalidInvoicePeriod rejects a window whose end is not after its start.
+var errInvalidInvoicePeriod = errors.New("period_end must be after period_start")
+
+// invoiceOverlapError names the non-void invoice a requested window overlaps.
+// Usage is not marked as invoiced, so an overlapping window would bill (and
+// pay out) the shared part twice.
+type invoiceOverlapError struct{ ID, Number string }
+
+func (e *invoiceOverlapError) Error() string {
+	return fmt.Sprintf("period overlaps invoice %s (%s)", e.Number, e.ID)
+}
+
+const (
+	// sqlLockOrgInvoices serializes invoice generation per organization so
+	// the overlap check and the insert cannot interleave with another run.
+	sqlLockOrgInvoices = `SELECT pg_advisory_xact_lock(hashtextextended('novacron.invoices:' || $1, 0))`
+	// sqlOverlappingInvoice finds a non-void invoice of the org whose window
+	// intersects [$2, $3), other than the exact same window (which is the
+	// idempotent re-generation case).
+	sqlOverlappingInvoice = `
+		SELECT id::text, number FROM invoices
+		WHERE organization_id = $1 AND status <> 'void'
+		  AND period_start < $3 AND period_end > $2
+		  AND NOT (period_start = $2 AND period_end = $3)
+		ORDER BY period_start LIMIT 1`
+)
 
 // generateInvoice aggregates one org's usage in [start, end) and, if anything
 // is billable, inserts an invoice with its lines. It is idempotent per
 // (org, period): a second call for the same window returns the existing id
-// with created=false and never touches the lines.
+// with created=false and never touches the lines. A window with end <= start
+// returns errInvalidInvoicePeriod, and one that overlaps another non-void
+// invoice of the org returns *invoiceOverlapError.
 func generateInvoice(ctx context.Context, db *sql.DB, orgID string, start, end time.Time, rates usageRates) (invoiceID string, created bool, err error) {
 	if db == nil {
 		return "", false, fmt.Errorf("no database")
+	}
+	if !end.After(start) {
+		return "", false, errInvalidInvoicePeriod
 	}
 	orders, err := loadOrderPricing(ctx, db, orgID)
 	if err != nil {
@@ -255,6 +289,18 @@ func generateInvoice(ctx context.Context, db *sql.DB, orgID string, start, end t
 		return "", false, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, sqlLockOrgInvoices, orgID); err != nil {
+		return "", false, err
+	}
+	var overlapID, overlapNumber string
+	err = tx.QueryRowContext(ctx, sqlOverlappingInvoice, orgID, start, end).Scan(&overlapID, &overlapNumber)
+	switch {
+	case err == nil:
+		return "", false, &invoiceOverlapError{ID: overlapID, Number: overlapNumber}
+	case !errors.Is(err, sql.ErrNoRows):
+		return "", false, err
+	}
 
 	// The id and number are minted here so the row satisfies number's NOT NULL
 	// constraint in a single INSERT; the number is derived from the id.
@@ -388,6 +434,10 @@ func registerBillingInvoiceRoutes(root, apiRouter *mux.Router, db *sql.DB, vmMan
 				writeJSONError(w, http.StatusBadRequest, "period_start and period_end must be RFC3339")
 				return
 			}
+			if !e.After(s) {
+				writeJSONError(w, http.StatusBadRequest, errInvalidInvoicePeriod.Error())
+				return
+			}
 			start, end = s, e
 		}
 		rates := loadUsageRates()
@@ -417,12 +467,32 @@ func registerBillingInvoiceRoutes(root, apiRouter *mux.Router, db *sql.DB, vmMan
 			Created   bool   `json:"created"`
 		}
 		skip := []map[string]interface{}{}
+		failed := []map[string]interface{}{}
 		invoices := []gen{}
 		for _, org := range orgs {
 			id, created, err := generateInvoice(r.Context(), db, org, start, end, rates)
-			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "invoice generation failed")
-				return
+			var overlap *invoiceOverlapError
+			switch {
+			case errors.As(err, &overlap):
+				if req.OrgID != "" {
+					writeJSONError(w, http.StatusConflict, overlap.Error())
+					return
+				}
+				skip = append(skip, map[string]interface{}{
+					"organization_id": org, "reason": overlap.Error(),
+					"overlapping_invoice_id": overlap.ID, "overlapping_invoice_number": overlap.Number,
+				})
+				continue
+			case err != nil:
+				// One organization's failure (e.g. bad imported usage) must
+				// not stop the others from being invoiced.
+				log.Printf("billing: invoice generation for org %s failed: %s", logSafe(org), logSafe(err.Error()))
+				if req.OrgID != "" {
+					writeJSONError(w, http.StatusInternalServerError, "invoice generation failed")
+					return
+				}
+				failed = append(failed, map[string]interface{}{"organization_id": org, "reason": "invoice generation failed"})
+				continue
 			}
 			if id == "" {
 				skip = append(skip, map[string]interface{}{"organization_id": org, "reason": "no billable usage"})
@@ -431,11 +501,15 @@ func registerBillingInvoiceRoutes(root, apiRouter *mux.Router, db *sql.DB, vmMan
 			invoices = append(invoices, gen{InvoiceID: id, Created: created})
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"invoices": invoices, "skipped": skip, "collected": collected,
+			"invoices": invoices, "skipped": skip, "failed": failed, "collected": collected,
 		})
 	}).Methods(http.MethodPost)
 
 	apiRouter.HandleFunc("/billing/invoices", func(w http.ResponseWriter, r *http.Request) {
+		limit, offset, ok := listPage(w, r, marketplaceDefaultLimit, marketplaceMaxLimit)
+		if !ok {
+			return
+		}
 		scopeOrg, allOrgs, err := invoiceScope(r, db)
 		if err != nil {
 			writeJSONError(w, errStatusOf(err), "invoice access denied")
@@ -455,10 +529,18 @@ func registerBillingInvoiceRoutes(root, apiRouter *mux.Router, db *sql.DB, vmMan
 			args = append(args, status)
 			query += fmt.Sprintf(" AND status = $%d", len(args))
 		}
-		query += " ORDER BY issued_at DESC"
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"invoices": queryInvoices(r.Context(), db, query, args, false),
-		})
+		args = append(args, limit+1, offset)
+		query += fmt.Sprintf(" ORDER BY issued_at DESC, id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
+		invoices, err := queryInvoices(r.Context(), db, query, args, false)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "invoice query failed")
+			return
+		}
+		hasMore := len(invoices) > limit
+		if hasMore {
+			invoices = invoices[:limit]
+		}
+		writeJSON(w, http.StatusOK, pageBody("invoices", invoices, limit, offset, hasMore))
 	}).Methods(http.MethodGet)
 
 	apiRouter.HandleFunc("/billing/invoices/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -589,20 +671,20 @@ func orgsWithUsage(ctx context.Context, db *sql.DB, start, end time.Time) ([]str
 }
 
 // queryInvoices runs an invoice SELECT; withLines attaches the line items.
-func queryInvoices(ctx context.Context, db *sql.DB, query string, args []interface{}, withLines bool) []invoiceFromDB {
+func queryInvoices(ctx context.Context, db *sql.DB, query string, args []interface{}, withLines bool) ([]invoiceFromDB, error) {
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
-	var out []invoiceFromDB
+	out := []invoiceFromDB{}
 	for rows.Next() {
 		var inv invoiceFromDB
 		var provider, reference, url string
 		var paid sql.NullTime
 		if err := rows.Scan(&inv.ID, &inv.Number, &inv.OrganizationID, &inv.PeriodStart, &inv.PeriodEnd,
 			&inv.Currency, &inv.TotalCents, &inv.Status, &provider, &reference, &url, &inv.IssuedAt, &paid); err != nil {
-			return nil
+			return nil, err
 		}
 		inv.PaymentProvider, inv.PaymentReference, inv.PaymentURL = provider, reference, url
 		if paid.Valid {
@@ -614,7 +696,7 @@ func queryInvoices(ctx context.Context, db *sql.DB, query string, args []interfa
 		}
 		out = append(out, inv)
 	}
-	return out
+	return out, rows.Err()
 }
 
 // fetchInvoice reads one invoice, scoped: allOrgs skips the org predicate.
@@ -628,8 +710,8 @@ func fetchInvoice(ctx context.Context, db *sql.DB, id string, allOrgs bool, scop
 		args = append(args, scopeOrg)
 		query += fmt.Sprintf(" AND organization_id = $%d", len(args))
 	}
-	list := queryInvoices(ctx, db, query, args, withLines)
-	if len(list) == 0 {
+	list, err := queryInvoices(ctx, db, query, args, withLines)
+	if err != nil || len(list) == 0 {
 		return invoiceFromDB{}
 	}
 	return list[0]
@@ -658,6 +740,12 @@ func invoiceLinesFor(ctx context.Context, db *sql.DB, invoiceID string) []invoic
 	return out
 }
 
+// sqlRecordCheckoutSession stores a new checkout session on an open invoice
+// whose reference is still the one the caller read.
+const sqlRecordCheckoutSession = `
+	UPDATE invoices SET payment_url = $2, payment_reference = $3
+	WHERE id = $1 AND status = 'open' AND COALESCE(payment_reference, '') = $4`
+
 // invoicePay is the Stripe checkout step. It reads the invoice, requires it be
 // open, and hands the total to the gateway (billing_stripe.go).
 func invoicePay(w http.ResponseWriter, r *http.Request, db *sql.DB, id string, allOrgs bool, scopeOrg, frontendURL string) {
@@ -675,17 +763,42 @@ func invoicePay(w http.ResponseWriter, r *http.Request, db *sql.DB, id string, a
 		writeJSONError(w, http.StatusServiceUnavailable, "payment gateway not configured")
 		return
 	}
+	// The webhook settles the invoice only for the session stored in
+	// payment_reference, so a session the payer may still complete is reused
+	// rather than replaced; a completed one is awaiting its webhook.
+	if strings.HasPrefix(inv.PaymentReference, "cs_") && isHTTPSURL(inv.PaymentURL) {
+		status, err := cfg.checkoutSessionStatus(r.Context(), inv.PaymentReference)
+		if err != nil {
+			log.Printf("billing: invoice %s checkout session lookup failed: %s", id, logSafe(err.Error()))
+			writeJSONError(w, http.StatusBadGateway, "payment gateway error")
+			return
+		}
+		switch status {
+		case "open":
+			writeJSON(w, http.StatusOK, map[string]interface{}{"payment_url": inv.PaymentURL})
+			return
+		case "complete":
+			writeJSONError(w, http.StatusConflict, "payment already submitted; awaiting confirmation")
+			return
+		}
+	}
 	successURL := frontendURL + "/billing?invoice=" + id + "&paid=1"
 	cancelURL := frontendURL + "/billing?invoice=" + id
-	sessionID, url, err := cfg.createCheckoutSession(r.Context(), id, inv.Number, inv.TotalCents, successURL, cancelURL)
+	sessionID, url, err := cfg.createCheckoutSession(r.Context(), id, inv.Number, inv.Currency, inv.TotalCents, successURL, cancelURL)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("payment gateway error: %v", err))
+		log.Printf("billing: invoice %s checkout session failed: %s", id, logSafe(err.Error()))
+		writeJSONError(w, http.StatusBadGateway, "payment gateway error")
 		return
 	}
-	if _, err := db.ExecContext(r.Context(),
-		`UPDATE invoices SET payment_url = $2, payment_reference = $3 WHERE id = $1`,
-		id, url, sessionID); err != nil {
+	// Compare-and-set on the previous reference: of two concurrent pays only
+	// one stores its session, so the stored session is the one handed out.
+	res, err := db.ExecContext(r.Context(), sqlRecordCheckoutSession, id, url, sessionID, inv.PaymentReference)
+	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "failed to record payment session")
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeJSONError(w, http.StatusConflict, "invoice payment changed; retry")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"payment_url": url})

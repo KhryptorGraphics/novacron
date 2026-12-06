@@ -55,9 +55,11 @@ func TestRegisterMigratedDestStampsReceivingNode(t *testing.T) {
 	manager := newStubVMManager(t)
 	defer manager.Stop()
 
-	registerMigratedDest(db, manager, vmID, vm.VMConfig{
+	if err := registerMigratedDest(db, manager, vmID, vm.VMConfig{
 		ID: vmID, Name: "migrated-in-vm", Type: vm.VMTypeKVM, MemoryMB: 128, VCPUs: 1,
-	}, "node-b", "")
+	}, "node-b", "", "migration"); err != nil {
+		t.Fatalf("registerMigratedDest: %v", err)
+	}
 
 	var nodeID sql.NullString
 	if err := db.QueryRow(`SELECT node_id FROM vms WHERE id = $1`, vmID).Scan(&nodeID); err != nil {

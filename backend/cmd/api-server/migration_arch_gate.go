@@ -93,43 +93,109 @@ func (e *archMismatchError) write(w http.ResponseWriter) {
 	})
 }
 
+// migrationRefusal is an admission refusal that answers the request itself.
+type migrationRefusal interface {
+	write(w http.ResponseWriter)
+}
+
+// badMigrateRequest is a 400 refusal of a client-supplied migrate field.
+type badMigrateRequest string
+
+func (b badMigrateRequest) write(w http.ResponseWriter) {
+	writeJSONError(w, http.StatusBadRequest, string(b))
+}
+
+// errMigrateURINotAccepted refuses a client-chosen QEMU migration URI: QEMU
+// runs "exec:" URIs through a shell and "unix:"/"fd:" reach host sockets and
+// descriptors, so the URI is always chosen by the server.
+const errMigrateURINotAccepted = badMigrateRequest("uri is not accepted; the migration URI is chosen by the server")
+
+// errMigrateTargetAddrUnregistered refuses a target_addr that no registered
+// fabric peer owns: the architecture probe and the block-migration handshake
+// present this node's peer credential to that address.
+const errMigrateTargetAddrUnregistered = badMigrateRequest("target_addr must be the registered address of a fabric peer")
+
 // migrationPreflight is the admission check handed to routes constructed with
 // an injected executor (they have no VM manager of their own). nil disables the
-// gate -- only tests do that; production wiring always passes
-// newMigrationPreflight(vmManager).
-type migrationPreflight func(targetNode, probeAddr string) (warning string, refusal *archMismatchError)
+// architecture gate -- only tests do that; production wiring always passes
+// newMigrationPreflight(vmManager). A nil preflight has no peer registry, so
+// it refuses any explicit target_addr (fail closed).
+type migrationPreflight func(targetNode, probeAddr string) (warning string, refusal migrationRefusal)
 
-func (p migrationPreflight) check(targetNode, probeAddr string) (string, *archMismatchError) {
+func (p migrationPreflight) check(targetNode, probeAddr string) (string, migrationRefusal) {
 	if p == nil {
+		if strings.TrimSpace(probeAddr) != "" {
+			return "", errMigrateTargetAddrUnregistered
+		}
 		return "", nil
 	}
 	return p(targetNode, probeAddr)
 }
 
 func newMigrationPreflight(vmManager *core_vm.VMManager) migrationPreflight {
-	return func(targetNode, probeAddr string) (string, *archMismatchError) {
-		return checkMigrationArch(vmManager, targetNode, probeAddr)
+	return func(targetNode, probeAddr string) (string, migrationRefusal) {
+		var peers map[string]string
+		if vmManager != nil {
+			peers = vmManager.MigrationPeers()
+		}
+		// The target must be a fabric peer this node knows: anything else
+		// would only fail later inside the driver (formerly a 500).
+		target := strings.TrimSpace(targetNode)
+		if target == selfNodeID() {
+			return "", badMigrateRequest(fmt.Sprintf("target_node %q is this node; migrate to another fabric node", target))
+		}
+		if _, ok := peers[target]; !ok {
+			return "", badMigrateRequest(fmt.Sprintf("target_node %q is not a registered fabric node", target))
+		}
+		if addr := strings.TrimSpace(probeAddr); addr != "" {
+			if _, ok := registeredPeerAt(peers, addr); !ok {
+				return "", errMigrateTargetAddrUnregistered
+			}
+		}
+		warning, mismatch := checkMigrationArch(peers, targetNode, probeAddr)
+		if mismatch != nil {
+			return "", mismatch
+		}
+		return warning, nil
 	}
+}
+
+// registeredPeerAt returns the id of the fabric peer registered at addr.
+// Every outbound request that carries a peer credential must target such an
+// address, so a request-supplied address can never receive a credential.
+func registeredPeerAt(peers map[string]string, addr string) (string, bool) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return "", false
+	}
+	for id, registered := range peers {
+		if strings.TrimSpace(registered) == addr {
+			return id, true
+		}
+	}
+	return "", false
 }
 
 // checkMigrationArch decides whether this node may migrate a VM to targetNode.
 // probeAddr overrides the registered peer address when the caller already has
-// the address the guest will actually be sent to (explicit target_addr).
-func checkMigrationArch(vmManager *core_vm.VMManager, targetNode, probeAddr string) (string, *archMismatchError) {
+// the address the guest will actually be sent to (explicit target_addr, which
+// must itself be a registered peer address; fetchPeerCapacityFor refuses any
+// other without dialing).
+func checkMigrationArch(peers map[string]string, targetNode, probeAddr string) (string, *archMismatchError) {
 	targetNode = strings.TrimSpace(targetNode)
 	if targetNode == "" || targetNode == selfNodeID() {
 		return "", nil
 	}
 	addr := strings.TrimSpace(probeAddr)
-	if addr == "" && vmManager != nil {
-		addr = vmManager.MigrationPeers()[targetNode]
+	if addr == "" {
+		addr = peers[targetNode]
 	}
 	var targetArch string
 	if addr != "" {
-		if capacity, err := fetchPeerCapacityFor(targetNode, addr); err == nil {
+		if capacity, err := fetchPeerCapacityFor(peers, addr); err == nil {
 			targetArch = capacity.Arch
 		} else {
-			log.Printf("migration arch gate: capacity probe of %s (%s) failed: %v", targetNode, addr, err)
+			log.Printf("migration arch gate: capacity probe of %s (%s) failed: %v", logSafe(targetNode), logSafe(addr), err)
 		}
 	}
 	return decideMigrationArch(targetNode, targetArch)

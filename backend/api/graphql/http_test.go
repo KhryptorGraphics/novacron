@@ -2,6 +2,7 @@ package graphql
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -23,7 +24,7 @@ func TestNewVolumeHTTPHandlerSupportsVolumeLifecycle(t *testing.T) {
 		t.Fatalf("create storage manager: %v", err)
 	}
 
-	handler := NewVolumeHTTPHandler(NewResolverWithVolumeStore(store))
+	handler := asRole("admin", NewVolumeHTTPHandler(NewResolverWithVolumeStore(store)))
 
 	createBody := requestEnvelope{
 		Query: "mutation CreateVolume($input: CreateVolumeInput!) { createVolume(input: $input) { id name size tier vmId } }",
@@ -124,7 +125,7 @@ func TestVolumeListHonorsOptionalPagination(t *testing.T) {
 		t.Fatalf("create storage manager: %v", err)
 	}
 
-	handler := NewVolumeHTTPHandler(NewResolverWithVolumeStore(store))
+	handler := asRole("admin", NewVolumeHTTPHandler(NewResolverWithVolumeStore(store)))
 	createBody := requestEnvelope{
 		Query: "mutation CreateVolume($input: CreateVolumeInput!) { createVolume(input: $input) { id } }",
 		Variables: map[string]interface{}{
@@ -144,8 +145,8 @@ func TestVolumeListHonorsOptionalPagination(t *testing.T) {
 
 	for _, variables := range []map[string]interface{}{
 		{"pagination": map[string]interface{}{}},
-		{"pagination": map[string]interface{}{"page": 0}},
-		{"pagination": map[string]interface{}{"page": 0, "pageSize": 10}},
+		{"pagination": map[string]interface{}{"page": 1}},
+		{"pagination": map[string]interface{}{"page": 1, "pageSize": 10}},
 	} {
 		listBody := requestEnvelope{
 			Query:     "query Volumes($pagination: PaginationInput) { volumes(pagination: $pagination) { id } }",
@@ -171,7 +172,7 @@ func TestVolumeListHonorsOptionalPagination(t *testing.T) {
 func TestNewVolumeHTTPHandlerRejectsUnsupportedOperations(t *testing.T) {
 	t.Parallel()
 
-	handler := NewVolumeHTTPHandler(NewResolver())
+	handler := asRole("admin", NewVolumeHTTPHandler(NewResolver()))
 
 	body := requestEnvelope{
 		Query: "query Unsupported { vm(id: \"1\") { id } }",
@@ -226,4 +227,12 @@ func marshalEnvelope(t *testing.T, payload requestEnvelope) *bytes.Reader {
 		t.Fatalf("marshal request envelope: %v", err)
 	}
 	return bytes.NewReader(raw)
+}
+
+// asRole stands in for the server's auth middleware: it puts the role claim
+// on every request's context.
+func asRole(role string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), "role", role)))
+	})
 }

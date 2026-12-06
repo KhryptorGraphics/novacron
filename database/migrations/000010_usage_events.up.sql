@@ -1,6 +1,6 @@
 -- 000010_usage_events: persisted metering foundation for usage-based billing.
 --
--- Product rationale (research/profitability/*, 2026-09-21): the recommended
+-- Product rationale (docs/archive/research/profitability/*, 2026-09-21): the recommended
 -- revenue model is usage-metered utility on top of the fabric's EXISTING
 -- telemetry — the same telemetry the scheduler uses for placement decisions
 -- (bytes moved per transfer, job durations, vCPU allocations) is exactly the

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"testing"
@@ -32,7 +33,7 @@ func fakeOrderVM(t *testing.T, vmID string, err error, got *clusterCreateSpec) {
 func fakeOrderVMStatus(t *testing.T, st remoteVMStatus, err error) {
 	t.Helper()
 	prev := orderVMStatus
-	orderVMStatus = func(*core_vm.VMManager, string, string) (remoteVMStatus, error) { return st, err }
+	orderVMStatus = func(context.Context, *core_vm.VMManager, string, string) (remoteVMStatus, error) { return st, err }
 	t.Cleanup(func() { orderVMStatus = prev })
 }
 
@@ -308,4 +309,61 @@ func TestMarketplaceReviewRules(t *testing.T) {
 			t.Fatalf("repeat review = %d, want 409", code)
 		}
 	})
+}
+
+// TestMarketplaceOrderRefusesHostImagePaths: an order image that is not a
+// file name is refused before the order row exists, and on the offer's own
+// node a name with no file in the images directory is refused the same way;
+// no guest is created either way.
+func TestMarketplaceOrderRefusesHostImagePaths(t *testing.T) {
+	for _, c := range []struct {
+		name, image string
+		node        nodeProfile
+		offerRead   bool
+	}{
+		{"absolute path on a peer", "/var/lib/novacron/vms/victim/disk.qcow2", fabricNode("node-1", 8192, 0, 50, true), false},
+		{"protocol string on a peer", `json:{"file.filename":"/etc/shadow"}`, fabricNode("node-1", 8192, 0, 50, true), false},
+		{"traversal on a peer", "../vms/x/disk.qcow2", fabricNode("node-1", 8192, 0, 50, true), false},
+		{"missing file on this node", "cirros.qcow2", nodeProfile{NodeCapacity: NodeCapacity{
+			NodeID: "node-1", Arch: "amd64", Cores: 8, MemTotalMB: 8192, StorageTotalGB: 100, StorageFreeGB: 50, Reachable: true,
+		}}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			// The offer's node is node-1: this node when the case is local.
+			if c.offerRead {
+				t.Setenv("NOVACRON_NODE_ID", "node-1")
+			} else {
+				t.Setenv("NOVACRON_NODE_ID", "node-self")
+			}
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatalf("sqlmock: %v", err)
+			}
+			defer db.Close()
+			fakeFabric(t, c.node)
+			created := false
+			prev := createOrderVM
+			createOrderVM = func(context.Context, *sql.DB, *core_vm.VMManager, NodeCapacity, clusterCreateSpec) (string, error) {
+				created = true
+				return "", nil
+			}
+			t.Cleanup(func() { createOrderVM = prev })
+			if c.offerRead {
+				expectListedOffer(mock, "active", "active")
+			} else {
+				expectCaller(mock, mpUserA, mpOrgA)
+			}
+			body, _ := json.Marshal(map[string]interface{}{"offer_id": mpOffer, "name": "web-1", "vcpus": 1, "memory_mb": 256, "disk_size_gb": 1, "image": c.image})
+			code, out := mpCall(t, newMarketplaceRouter(t, db, "operator", mpUserA), http.MethodPost, "/api/marketplace/orders", string(body))
+			if code != http.StatusBadRequest || out["error"] != errInvalidImage.Error() {
+				t.Fatalf("image %q: %d %v, want 400 image refusal", c.image, code, out)
+			}
+			if created {
+				t.Fatal("a refused image reached the guest create")
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatalf("expectations (no order row may be written): %v", err)
+			}
+		})
+	}
 }

@@ -12,7 +12,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -55,7 +57,13 @@ func scanPayout(s rowScanner) (marketplacePayout, error) {
 }
 
 func (m *marketplace) queryPayouts(ctx context.Context, where string, args ...interface{}) ([]marketplacePayout, error) {
-	rows, err := m.db.QueryContext(ctx, payoutSelect+where+` ORDER BY p.created_at DESC`, args...)
+	return m.queryPayoutsTail(ctx, where+` ORDER BY p.created_at DESC`, args...)
+}
+
+// queryPayoutsTail runs payoutSelect followed by tail (WHERE, ORDER BY and
+// any LIMIT).
+func (m *marketplace) queryPayoutsTail(ctx context.Context, tail string, args ...interface{}) ([]marketplacePayout, error) {
+	rows, err := m.db.QueryContext(ctx, payoutSelect+tail, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -176,17 +184,26 @@ func (m *marketplace) generatePayouts(w http.ResponseWriter, r *http.Request) {
 
 func (m *marketplace) listPayouts(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	const order = ` ORDER BY p.created_at DESC, p.id DESC`
 	var payouts []marketplacePayout
 	var err error
+	var limit, offset int
 	switch {
 	case mpIsAdmin(ctx):
-		payouts, err = m.queryPayouts(ctx, "")
+		var ok bool
+		if limit, offset, ok = marketplacePage(w, r); !ok {
+			return
+		}
+		payouts, err = m.queryPayoutsTail(ctx, order+` LIMIT $1 OFFSET $2`, limit+1, offset)
 	case mpIsOperator(ctx):
 		orgID, _, ok := m.caller(w, r)
 		if !ok {
 			return
 		}
-		payouts, err = m.queryPayouts(ctx, ` WHERE p.operator_organization_id = $1`, orgID)
+		if limit, offset, ok = marketplacePage(w, r); !ok {
+			return
+		}
+		payouts, err = m.queryPayoutsTail(ctx, ` WHERE p.operator_organization_id = $1`+order+` LIMIT $2 OFFSET $3`, orgID, limit+1, offset)
 	default:
 		writeJSONError(w, http.StatusForbidden, "operator role required")
 		return
@@ -195,7 +212,11 @@ func (m *marketplace) listPayouts(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "payout query failed")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"payouts": payouts})
+	hasMore := len(payouts) > limit
+	if hasMore {
+		payouts = payouts[:limit]
+	}
+	writeJSON(w, http.StatusOK, pageBody("payouts", payouts, limit, offset, hasMore))
 }
 
 func (m *marketplace) payPayout(w http.ResponseWriter, r *http.Request) {
@@ -219,8 +240,8 @@ func (m *marketplace) payPayout(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 
-	// The row stays locked across the transfer so two concurrent pays cannot
-	// both send money.
+	// The status row is locked while it is read and moved on, so two
+	// concurrent pays cannot both start a transfer or both settle manually.
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "payout pay failed")
@@ -229,11 +250,7 @@ func (m *marketplace) payPayout(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = tx.Rollback() }()
 	var status, account string
 	var net int64
-	err = tx.QueryRowContext(ctx, `
-		SELECT p.status, p.net_cents, COALESCE(op.stripe_account_id, '')
-		FROM marketplace_payouts p
-		LEFT JOIN marketplace_operators op ON op.organization_id = p.operator_organization_id
-		WHERE p.id = $1 FOR UPDATE OF p`, id).Scan(&status, &net, &account)
+	err = tx.QueryRowContext(ctx, sqlLockPayout, id).Scan(&status, &net, &account)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSONError(w, http.StatusNotFound, "payout not found")
 		return
@@ -242,33 +259,111 @@ func (m *marketplace) payPayout(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "payout query failed")
 		return
 	}
-	if status != "accrued" {
+	stripe := loadStripeConfig()
+	viaStripe := stripe.enabled() && account != ""
+	switch {
+	case status == "paying" && !viaStripe:
+		// A transfer may already have reached Stripe: only Stripe can settle it.
+		writeJSONError(w, http.StatusConflict, "payout has a Stripe transfer in flight; configure Stripe to resume it")
+		return
+	case status != "accrued" && status != "paying":
 		writeJSONError(w, http.StatusConflict, "payout is not accrued")
 		return
 	}
 
-	provider, reference := "manual", in.Reference
-	if stripe := loadStripeConfig(); stripe.enabled() && account != "" {
-		transferID, err := stripe.createTransfer(ctx, net, account, id)
-		if err != nil {
-			writeJSONError(w, http.StatusBadGateway, "stripe transfer failed: "+err.Error())
+	if !viaStripe {
+		if in.Reference == "" {
+			writeJSONError(w, http.StatusBadRequest, "reference is required when the payout is not paid through Stripe")
 			return
 		}
-		provider, reference = "stripe", transferID
-	} else if reference == "" {
-		writeJSONError(w, http.StatusBadRequest, "reference is required when the payout is not paid through Stripe")
+		if _, err := tx.ExecContext(ctx, sqlSettlePayout, id, "manual", in.Reference, status); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "payout update failed")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "payout commit failed")
+			return
+		}
+		m.writePayout(ctx, w, id)
 		return
 	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE marketplace_payouts SET status = 'paid', paid_at = NOW(), payment_provider = $2, payment_reference = $3
-		WHERE id = $1`, id, provider, reference); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "payout update failed")
-		return
+
+	// Stripe: commit 'paying' BEFORE any money moves, so a lost reply, a
+	// client disconnect or a failed bookkeeping write leaves a payout that a
+	// retry resumes (same Idempotency-Key, transfer_group lookup) rather than
+	// an 'accrued' one a retry pays again.
+	resuming := status == "paying"
+	if !resuming {
+		if _, err := tx.ExecContext(ctx, sqlMarkPayoutPaying, id); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "payout update failed")
+			return
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "payout commit failed")
 		return
 	}
+
+	// The transfer and its bookkeeping run on a context the client cannot
+	// cancel: once Stripe may have accepted, the outcome must be recorded.
+	bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), payoutSettleTimeout)
+	defer cancel()
+	if _, err := settleStripePayout(bg, m.db, stripe, id, net, account, resuming); err != nil {
+		log.Printf("marketplace: payout %s stripe transfer failed (left paying; retry resumes it): %s", id, logSafe(err.Error()))
+		writeJSONError(w, http.StatusBadGateway, "stripe transfer failed; the payout stays paying and a retry resumes it")
+		return
+	}
+	m.writePayout(bg, w, id)
+}
+
+// payoutSettleTimeout bounds the Stripe transfer plus its bookkeeping.
+const payoutSettleTimeout = 60 * time.Second
+
+const (
+	sqlLockPayout = `
+		SELECT p.status, p.net_cents, COALESCE(op.stripe_account_id, '')
+		FROM marketplace_payouts p
+		LEFT JOIN marketplace_operators op ON op.organization_id = p.operator_organization_id
+		WHERE p.id = $1 FOR UPDATE OF p`
+	sqlMarkPayoutPaying = `
+		UPDATE marketplace_payouts SET status = 'paying', payment_provider = 'stripe'
+		WHERE id = $1 AND status = 'accrued'`
+	// sqlSettlePayout is guarded by the status the caller saw, so a settle
+	// never overwrites a payout another request already settled.
+	sqlSettlePayout = `
+		UPDATE marketplace_payouts SET status = 'paid', paid_at = NOW(), payment_provider = $2, payment_reference = $3
+		WHERE id = $1 AND status = $4`
+)
+
+// settleStripePayout makes (or, when resuming a 'paying' payout, finds) the
+// payout's transfer and marks the payout paid with its id. Every transfer
+// attempt for one payout carries the same Idempotency-Key, and a resumed
+// payout first looks for a transfer already made in its transfer_group, so
+// a payout is never transferred twice.
+func settleStripePayout(ctx context.Context, db *sql.DB, stripe stripeConfig, payoutID string, net int64, account string, resuming bool) (string, error) {
+	transferID := ""
+	if resuming {
+		found, err := stripe.findTransferByGroup(ctx, payoutID)
+		if err != nil {
+			return "", fmt.Errorf("look up existing transfer: %w", err)
+		}
+		transferID = found
+	}
+	if transferID == "" {
+		created, err := stripe.createTransfer(ctx, net, account, payoutID)
+		if err != nil {
+			return "", err
+		}
+		transferID = created
+	}
+	if _, err := db.ExecContext(ctx, sqlSettlePayout, payoutID, "stripe", transferID, "paying"); err != nil {
+		return "", fmt.Errorf("record transfer %s: %w", transferID, err)
+	}
+	return transferID, nil
+}
+
+// writePayout answers with the payout's current row.
+func (m *marketplace) writePayout(ctx context.Context, w http.ResponseWriter, id string) {
 	payouts, err := m.queryPayouts(ctx, ` WHERE p.id = $1`, id)
 	if err != nil || len(payouts) != 1 {
 		writeJSONError(w, http.StatusInternalServerError, "payout read failed")
@@ -326,7 +421,7 @@ func loadOperatorEarnings(ctx context.Context, db *sql.DB, orgID string, now tim
 		return e, err
 	}
 	if err := db.QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(net_cents) FILTER (WHERE status = 'accrued'), 0),
+		SELECT COALESCE(SUM(net_cents) FILTER (WHERE status IN ('accrued', 'paying')), 0),
 		       COALESCE(SUM(net_cents) FILTER (WHERE status = 'paid'), 0)
 		FROM marketplace_payouts WHERE operator_organization_id = $1`, orgID).Scan(&payoutsAccrued, &e.PaidCents); err != nil {
 		return e, err

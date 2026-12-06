@@ -92,6 +92,11 @@ type workUnitSpec struct {
 	MemoryMB       int               `json:"memory_mb,omitempty"`
 	VCPUs          int               `json:"vcpus,omitempty"`
 	AttemptLimit   int               `json:"attempt_limit,omitempty"`
+	// Limits caps the unit's memory, CPU and process count on the node that
+	// runs it (see core_vm.ProcessLimits); unset fields take that node's
+	// NOVACRON_PROCESS_*_LIMIT defaults. A unit killed at its memory limit
+	// ends failed, with the reason at the end of its stderr log.
+	Limits *core_vm.ProcessLimits `json:"limits,omitempty"`
 }
 
 // workUnitRecord is one persisted unit, read back with its resume state.
@@ -148,7 +153,7 @@ func registerFabricWorkUnitRoutes(root, apiRouter *mux.Router, db *sql.DB, vmMan
 		}
 		rec, decision, err := submitWorkUnit(r.Context(), db, vmManager, storagePath, spec)
 		if err != nil {
-			writeJSONError(w, workUnitErrorStatus(err), err.Error())
+			writeWorkUnitError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusCreated, map[string]interface{}{
@@ -180,10 +185,13 @@ func registerFabricWorkUnitRoutes(root, apiRouter *mux.Router, db *sql.DB, vmMan
 			"checkpoint": checkpoint, "checkpoint_state": rec.CheckpointState,
 			"created_at": rec.CreatedAt.UTC().Format(time.RFC3339),
 		}
+		if reason := jobExitReason(vmManager, rec.NodeID, rec.VMID); reason != "" {
+			payload["exit_reason"] = reason
+		}
 		if rec.NodeID == selfNodeID() || rec.NodeID == "" {
 			payload["logs"] = processLogTails(storagePath, rec.VMID)
 		} else if addr := vmManager.MigrationPeers()[rec.NodeID]; addr != "" {
-			if remote, err := fetchRemoteJobLogs(addr, rec.VMID); err == nil {
+			if remote, err := fetchRemoteJobLogs(rec.NodeID, addr, rec.VMID); err == nil {
 				payload["logs"] = remote
 			} else {
 				payload["logs_error"] = err.Error()
@@ -206,7 +214,7 @@ func registerFabricWorkUnitRoutes(root, apiRouter *mux.Router, db *sql.DB, vmMan
 			return
 		}
 		if err := retryWorkUnit(r.Context(), db, vmManager, storagePath, rec); err != nil {
-			writeJSONError(w, workUnitErrorStatus(err), err.Error())
+			writeWorkUnitError(w, err)
 			return
 		}
 		updated, err := getWorkUnit(r.Context(), db, rec.ID)
@@ -235,7 +243,7 @@ func registerFabricWorkUnitRoutes(root, apiRouter *mux.Router, db *sql.DB, vmMan
 		}
 		sha256Hex, size, cached, err := storeWorkUnitArtifact(storagePath, r.Body)
 		if err != nil {
-			writeJSONError(w, workUnitErrorStatus(err), err.Error())
+			writeWorkUnitError(w, err)
 			return
 		}
 		pruneWorkUnitArtifacts(r.Context(), db, storagePath)
@@ -277,7 +285,7 @@ func registerFabricWorkUnitRoutes(root, apiRouter *mux.Router, db *sql.DB, vmMan
 		}
 		_, size, cached, err := storeWorkUnitArtifactAtHash(storagePath, hash, r.Body)
 		if err != nil {
-			writeJSONError(w, workUnitErrorStatus(err), err.Error())
+			writeWorkUnitError(w, err)
 			return
 		}
 		status := http.StatusCreated
@@ -299,7 +307,7 @@ func registerFabricWorkUnitRoutes(root, apiRouter *mux.Router, db *sql.DB, vmMan
 		}
 		env, err := prepareWorkUnitEnvironment(storagePath, req.WorkUnitID, req.ArtifactHashes, req.Attempt, req.Env)
 		if err != nil {
-			writeJSONError(w, workUnitErrorStatus(err), err.Error())
+			writeWorkUnitError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"env": env})
@@ -342,6 +350,18 @@ func workUnitErrorStatus(err error) int {
 	default:
 		return http.StatusBadRequest
 	}
+}
+
+// writeWorkUnitError answers a work-unit failure: a 4xx or 503 names the
+// caller-visible cause; an internal failure (peer or driver error text) is a
+// fixed sentence with the cause logged.
+func writeWorkUnitError(w http.ResponseWriter, err error) {
+	status := workUnitErrorStatus(err)
+	if status >= http.StatusInternalServerError && status != http.StatusServiceUnavailable {
+		writeInternalError(w, "work unit operation failed", err)
+		return
+	}
+	writeJSONError(w, status, err.Error())
 }
 
 // placementBytes converts an input total for the placement cost without
@@ -408,6 +428,7 @@ func submitWorkUnit(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManage
 		// and attempt file) read-write.
 		SandboxROPaths: []string{env[envWorkUnitArtifactDir]},
 		SandboxRWPaths: []string{filepath.Dir(env[envWorkUnitCheckpoint])},
+		ProcessLimits:  spec.Limits,
 		Tags: map[string]interface{}{
 			"fabric_job_id":    workUnitID,
 			"fabric_work_unit": true,
@@ -424,12 +445,7 @@ func submitWorkUnit(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManage
 		rollbackJobVM(node, vmManager, vmID)
 		return nil, nil, err
 	}
-	if _, err := db.ExecContext(ctx, `
-		INSERT INTO fabric_jobs (id, vm_id, node_id, command, name, status, placed_by, organization_id,
-			work_unit, artifact_hashes, input_bytes, attempts, attempt_limit, checkpoint_path, checkpoint_state, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7, NULLIF($8, '')::uuid,
-			TRUE, $9, $10, $11, $12, NULLIF($13, ''), $14, NOW(), NOW())
-	`, workUnitID, vmID, node.NodeID, spec.Command, spec.Name, jobStatusRunning, decision.Decision,
+	if _, err := db.ExecContext(ctx, sqlInsertWorkUnit, workUnitID, vmID, node.NodeID, spec.Command, spec.Name, jobStatusRunning, decision.Decision,
 		orgLabelForVM(submitterOrg), hashesJSON, inputBytes, 1, attemptLimit,
 		env[envWorkUnitCheckpoint], "none",
 	); err != nil {
@@ -486,7 +502,7 @@ func retryWorkUnit(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManager
 	} else if node.Addr == "" {
 		err = fmt.Errorf("work unit's node %q is not registered", nodeID)
 	} else {
-		err = startRemoteJob(node.Addr, vmID)
+		err = startRemoteJob(node.NodeID, node.Addr, vmID)
 	}
 	if err != nil {
 		_, _ = db.ExecContext(ctx, `UPDATE fabric_jobs SET status = $2, error = $3, updated_at = NOW() WHERE id = $1`,
@@ -1016,3 +1032,10 @@ func pruneWorkUnitArtifacts(ctx context.Context, db *sql.DB, storagePath string)
 		}
 	}
 }
+
+// sqlInsertWorkUnit persists a work unit (a fabric_jobs row with work_unit).
+const sqlInsertWorkUnit = `
+	INSERT INTO fabric_jobs (id, vm_id, node_id, command, name, status, placed_by, organization_id,
+		work_unit, artifact_hashes, input_bytes, attempts, attempt_limit, checkpoint_path, checkpoint_state, created_at, updated_at)
+	VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7, NULLIF($8, '')::uuid,
+		TRUE, $9, $10, $11, $12, NULLIF($13, ''), $14, NOW(), NOW())`

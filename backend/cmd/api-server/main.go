@@ -22,13 +22,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/gorilla/handlers"
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
-	"github.com/jmoiron/sqlx"
 	graphqlapi "github.com/khryptorgraphics/novacron/backend/api/graphql"
 	orchestrationapi "github.com/khryptorgraphics/novacron/backend/api/orchestration"
 	securityapi "github.com/khryptorgraphics/novacron/backend/api/security"
@@ -45,7 +43,6 @@ import (
 	"github.com/khryptorgraphics/novacron/backend/core/storage"
 	core_vm "github.com/khryptorgraphics/novacron/backend/core/vm"
 	"github.com/khryptorgraphics/novacron/backend/pkg/config"
-	"github.com/khryptorgraphics/novacron/backend/pkg/database"
 	"github.com/khryptorgraphics/novacron/backend/pkg/logger"
 	monitoring_svc "github.com/khryptorgraphics/novacron/backend/pkg/services"
 	_ "github.com/lib/pq"
@@ -74,6 +71,15 @@ type canonicalServices struct {
 var restartSupervisor *core_vm.RestartSupervisor
 
 func main() {
+	os.Exit(run())
+}
+
+// run boots the server, serves until a shutdown signal and returns the exit
+// code. Its defers are the shutdown sequence (last registered runs first):
+// background loops are cancelled and awaited, then the restart supervisor,
+// metrics collector, VM manager, orchestration services and session sweeper
+// stop, and the database closes last.
+func run() int {
 	cfg, err := config.Load()
 	if err != nil {
 		logger.Fatal("Failed to load configuration", "error", err)
@@ -90,21 +96,44 @@ func main() {
 		cfg.Logging.Structured,
 	)
 	logger.SetGlobalLogger(appLogger)
+	// Validate refused this unless NOVACRON_ALLOW_INSECURE_PEERS=1 allowed it.
+	if cfg.InsecurePeersInProduction() {
+		appLogger.Warn("INSECURE: ENVIRONMENT=production with NOVACRON_ALLOW_INSECURE_PEERS=1 — fabric credentials (X-Migration-Secret) and node-to-node request bodies travel over plain http. Set NOVACRON_PEER_SCHEME=https with TLS_ENABLED=true, TLS_CERT_FILE and TLS_KEY_FILE on every node.")
+	}
 
 	appLogger.Info("Starting NovaCron API Server...",
 		"version", "1.0.0",
 		"api_port", cfg.Server.APIPort,
 	)
+	defer appLogger.Info("Shutdown complete")
+
+	// Signals are caught from the start: before the listener is up a signal
+	// ends the process at once (exit 0, nothing in flight); afterwards
+	// awaitShutdown drains in-flight requests.
+	quit := make(chan os.Signal, 2)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	stopBootWatch := watchBootSignals(quit, os.Exit)
 
 	db, err := initDatabase(cfg)
 	if err != nil {
 		appLogger.Fatal("Failed to initialize database", "error", err)
 	}
 	defer db.Close()
+	// First admin for a fresh install (NOVACRON_BOOTSTRAP_ADMIN_*); a no-op
+	// once any admin exists.
+	if created, err := bootstrapAdmin(context.Background(), db, cfg.Auth); err != nil {
+		appLogger.Error("Bootstrap admin failed", "error", err)
+		return 1
+	} else if created {
+		appLogger.Info("Bootstrap admin created", "email", cfg.Auth.BootstrapAdminEmail)
+	} else if cfg.Auth.BootstrapAdminEmail != "" {
+		appLogger.Info("Bootstrap admin skipped: an admin already exists")
+	}
 	// Session retention: expired sessions rows (refresh token past its TTL)
 	// are deleted hourly; see auth_session.go.
 	defer startSessionSweeper(context.Background(), db, sessionSweepInterval)()
 
+	maxSessionsPerUser = cfg.Auth.MaxSessionsPerUser
 	authManager := auth.NewSimpleAuthManager(cfg.Auth.Secret, db)
 	services, err := initializeCanonicalServices(cfg, db, authManager)
 	if err != nil {
@@ -127,14 +156,11 @@ func main() {
 		}
 	}
 
-	// Wire the VM metrics collector against the canonical manager: samples are
-	// inserted into vm_metrics on a 30s tick so /vms/{id}/metrics and
-	// /monitoring/vms stop reporting empty results. DeferStop until server
-	// shutdown. The canonical path uses *sql.DB; MonitoringService needs the
-	// sqlx-backed wrapper, so bridge via sqlx.NewDb on the existing handle.
-	sqlxDB := sqlx.NewDb(db, "postgres")
-	dbWrapper := &database.DB{DB: sqlxDB}
-	metricsSvc := monitoring_svc.NewMonitoringService(dbWrapper, nil, vmManager)
+	// Sample this host and its running VMs every 30 s into node_metrics and
+	// vm_metrics (units: column comments of migration 000023); rows older than
+	// NOVACRON_METRICS_RETENTION (default 168h) are pruned hourly. Stopped by
+	// the deferred Stop at shutdown.
+	metricsSvc := monitoring_svc.NewMonitoringService(db, vmManager, selfNodeID(), vmBasePath(cfg))
 	if err := metricsSvc.Start(); err != nil {
 		appLogger.Warn("Failed to start metrics collector", "error", err)
 	} else {
@@ -170,22 +196,52 @@ func main() {
 	// fresh until shutdown.
 	loadPersistedPeers(vmManager, db)
 	fabricCtx, fabricCancel := context.WithCancel(context.Background())
+	// Deferred in this order so fabricCancel runs first, then the wait for
+	// the loops, both before the database closes.
+	var loops loopGroup
+	defer loops.Wait(10 * time.Second)
 	defer fabricCancel()
-	go clusterHeartbeatLoop(fabricCtx, db, vmManager, newPeerLiveness(services.eventBus))
-	go startVCPUMeter(fabricCtx, db, vmManager)
-	go startHostAlerts(fabricCtx, services.websocketHandler, vmBasePath(cfg))
+	loops.Go(func() { clusterHeartbeatLoop(fabricCtx, db, vmManager, newPeerLiveness(services.eventBus)) })
+	loops.Go(func() { startVCPUMeter(fabricCtx, db, vmManager) })
+	loops.Go(func() { startHostAlerts(fabricCtx, services.websocketHandler, vmBasePath(cfg)) })
+
+	// Prometheus: DB pool stats join the default registry; /metrics is served
+	// only on the separate NOVACRON_METRICS_ADDR listener (server_metrics.go).
+	if err := registerDBPoolMetrics(db); err != nil {
+		appLogger.Warn("Failed to register database pool metrics", "error", err)
+	}
+	if cfg.Server.MetricsAddr != "" {
+		metricsLn, err := net.Listen("tcp", cfg.Server.MetricsAddr)
+		if err != nil {
+			appLogger.Error("NOVACRON_METRICS_ADDR: cannot listen", "addr", cfg.Server.MetricsAddr, "error", err)
+			return 1
+		}
+		metricsSrv := newMetricsServer(cfg.Server.MetricsAddr, cfg.Server.PprofEnabled)
+		defer metricsSrv.Close()
+		go func() {
+			if err := metricsSrv.Serve(metricsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				appLogger.Error("Metrics listener failed", "error", err)
+			}
+		}()
+		appLogger.Info("Metrics listener started", "addr", metricsLn.Addr().String(), "pprof", cfg.Server.PprofEnabled)
+	}
 
 	server := buildCanonicalServer(cfg, db, authManager, services, vmManager)
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		appLogger.Error("API listener failed", "addr", server.Addr, "error", err)
+		return 1
+	}
+	stopBootWatch()
 
+	serveErr := make(chan error, 1)
 	go func() {
-		appLogger.Info("API Server starting", "port", cfg.Server.APIPort)
-		serve := server.ListenAndServe
+		appLogger.Info("API Server starting", "port", cfg.Server.APIPort, "tls", cfg.Server.TLSEnabled)
 		if cfg.Server.TLSEnabled {
-			serve = func() error { return server.ListenAndServeTLS(cfg.Server.TLSCertFile, cfg.Server.TLSKeyFile) }
+			serveErr <- server.ServeTLS(listener, cfg.Server.TLSCertFile, cfg.Server.TLSKeyFile)
+			return
 		}
-		if err := serve(); err != nil && err != http.ErrServerClosed {
-			appLogger.Fatal("Server failed to start", "error", err)
-		}
+		serveErr <- server.Serve(listener)
 	}()
 
 	// Join AFTER the listener is up: the seed's mandatory reachability probe
@@ -205,35 +261,56 @@ func main() {
 	}
 	joinAtBoot(fabricCtx, selfNodeID(), vmManager, db)
 
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
+	serverPhase.Store(phaseServing)
+	appLogger.Info("API Server ready")
 
+	code := awaitShutdown(server, serveErr, quit, cfg.Server.ShutdownDrainDelay, cfg.Server.ShutdownTimeout, os.Exit)
 	if restartSupervisor != nil {
 		restartSupervisor.Stop() // stop watcher cleanly before the manager itself goes down
 	}
-
-	appLogger.Info("Shutting down server...")
-
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
-	defer cancel()
-
-	if err := server.Shutdown(ctx); err != nil {
-		appLogger.Fatal("Server forced to shutdown", "error", err)
-	}
-
-	appLogger.Info("Server exited gracefully")
+	appLogger.Info("HTTP server stopped; stopping background services", "exit_code", code)
+	return code
 }
 
+// buildCanonicalServer wraps the canonical router in the cross-cutting HTTP
+// layer (server_middleware.go) and sets the server timeouts. Zero values in
+// cfg (tests build Config literals) fall back to the config defaults.
 func buildCanonicalServer(cfg *config.Config, db *sql.DB, authManager *auth.SimpleAuthManager, services *canonicalServices, vmManager *core_vm.VMManager) *http.Server {
+	router := buildCanonicalRouter(cfg, db, authManager, services, vmManager)
+	readHeaderTimeout := cfg.Server.ReadHeaderTimeout
+	if readHeaderTimeout <= 0 {
+		readHeaderTimeout = 10 * time.Second
+	}
+	maxHeaderBytes := cfg.Server.MaxHeaderBytes
+	if maxHeaderBytes <= 0 {
+		// 64 KiB: a 16x reduction from net/http's 1 MiB default, comfortably
+		// above any legit JWT+cookie header set; caps header floods.
+		maxHeaderBytes = 64 << 10
+	}
+	return &http.Server{
+		Addr:              ":" + cfg.Server.APIPort,
+		Handler:           wrapCanonicalHandler(cfg, authManager.GetJWTSecret(), router),
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       cfg.Server.ReadTimeout,
+		// Handlers that legitimately run longer extend their own deadline
+		// with extendWriteDeadline.
+		WriteTimeout:   cfg.Server.WriteTimeout,
+		IdleTimeout:    cfg.Server.IdleTimeout,
+		MaxHeaderBytes: maxHeaderBytes,
+	}
+}
+
+// buildCanonicalRouter registers every canonical route on one router.
+func buildCanonicalRouter(cfg *config.Config, db *sql.DB, authManager *auth.SimpleAuthManager, services *canonicalServices, vmManager *core_vm.VMManager) *mux.Router {
 	router := mux.NewRouter()
 	router.StrictSlash(true)
 
 	// Cross-cutting hardening applied on the root router (gorilla/mux propagates
-	// parent middleware to subrouter routes, parent-outermost): recover panics
-	// into a clean 500 first, then cap request-body size. Auth/RBAC live on the
+	// parent middleware to subrouter routes, parent-outermost): record the
+	// matched route template for the access log and metrics, recover panics
+	// into a clean 500, then cap request-body size. Auth/RBAC live on the
 	// /api subrouters and run inside these.
-	router.Use(recoverMiddleware, maxBodyBytesMiddleware(maxBodyBytes()))
+	router.Use(captureRouteMiddleware, recoverMiddleware, maxBodyBytesMiddleware(maxBodyBytes()))
 
 	// Email delivery is optional: cfg.Email.SMTPHost == "" disables it and the
 	// auth token routes fail closed with 503 before touching the database.
@@ -252,8 +329,7 @@ func buildCanonicalServer(cfg *config.Config, db *sql.DB, authManager *auth.Simp
 		})
 	}
 
-	corsHandler := buildCORSHandler(cfg)
-
+	selfRegistration.Store(cfg.Auth.AllowRegistration)
 	registerPublicRoutes(router, authManager, db, services.twoFactorService, emailService, vmManager)
 
 	apiRouter := router.PathPrefix("/api").Subrouter()
@@ -308,6 +384,8 @@ func buildCanonicalServer(cfg *config.Config, db *sql.DB, authManager *auth.Simp
 	// Cross-node cluster: aggregate inventory (/api/cluster) + placement/dispatch
 	// RPCs (/internal/cluster/capacity, /internal/vms/create).
 	registerClusterRoutes(router, apiRouter, db, vmManager, vmBasePath(cfg))
+	// Node-to-node backup transfer RPCs (cross-node restore).
+	registerBackupInternalRoutes(router, db, vmManager, vmBasePath(cfg))
 
 	registerCanonicalSecurityRoutes(router, authManager, db, services.securityHandlers)
 	registerSecurityWebSocketAliases(router, authManager, db, services.securityHandlers)
@@ -326,21 +404,15 @@ func buildCanonicalServer(cfg *config.Config, db *sql.DB, authManager *auth.Simp
 	// cluster admissions) — auth_session.go.
 	registerAuthSessionRoutes(router, authManager, db, vmManager, services.twoFactorService)
 
+	// Probes: /health (backward-compatible DB + storage check), /livez
+	// (process serves) and /readyz (startup done, not draining, DB answers).
 	router.HandleFunc("/health", healthCheckHandler(cfg, db)).Methods(http.MethodGet)
+	router.HandleFunc("/livez", livezHandler()).Methods(http.MethodGet)
+	router.HandleFunc("/readyz", readyzHandler(db)).Methods(http.MethodGet)
 
 	router.HandleFunc("/api/info", apiInfoHandler()).Methods(http.MethodGet)
 
-	return &http.Server{
-		Addr:         ":" + cfg.Server.APIPort,
-		Handler:      corsHandler(router),
-		ReadTimeout:  cfg.Server.ReadTimeout,
-		WriteTimeout: cfg.Server.WriteTimeout,
-		IdleTimeout:  cfg.Server.IdleTimeout,
-		// 64 KiB: a real 16x reduction from net/http's 1 MiB default (used when 0),
-		// comfortably above any legit JWT+cookie header set; caps slowloris-style
-		// header floods.
-		MaxHeaderBytes: 64 << 10,
-	}
+	return router
 }
 
 const incomingMigrationMarker = ".novacron-incoming-migration"
@@ -423,6 +495,18 @@ func clearIncomingMigrationMarker(destDir string) {
 	}
 }
 
+// writeIncomingStartError maps a failed StartIncoming*: core/vm refuses a
+// listen URI or NBD target it does not accept with an error containing
+// "rejected", which is the caller's input (400, message kept); anything else
+// is this node's failure (500, detail only in the log).
+func writeIncomingStartError(w http.ResponseWriter, what string, err error) {
+	if strings.Contains(err.Error(), "rejected") {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("%s: %v", what, err))
+		return
+	}
+	writeInternalError(w, what+" failed", err)
+}
+
 // cleanupOrphanedIncoming stops and removes a half-started migration
 // destination whose guest never resumed (source died or was interrupted).
 // Without it the dest keeps a paused qemu holding the disk lock, the VM id is
@@ -447,51 +531,24 @@ func cleanupOrphanedIncoming(kd *core_vm.KVMDriverEnhanced, vmID, destDir string
 	log.Printf("orphan cleanup: removed half-started migration dest %s", logSafe(vmID))
 }
 
-func buildCORSHandler(cfg *config.Config) mux.MiddlewareFunc {
-	allowedOrigins := cfg.CORS.AllowedOrigins
-	if len(allowedOrigins) == 0 {
-		allowedOrigins = []string{
-			"http://localhost:8092",
-			"http://localhost:3001",
-			"http://localhost:3000",
-		}
-	}
-
-	allowedMethods := cfg.CORS.AllowedMethods
-	if len(allowedMethods) == 0 {
-		allowedMethods = []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodOptions}
-	}
-
-	allowedHeaders := cfg.CORS.AllowedHeaders
-	if len(allowedHeaders) == 0 {
-		allowedHeaders = []string{"Content-Type", "Authorization", "X-User-Email"}
-	}
-
-	return handlers.CORS(
-		handlers.AllowedOrigins(allowedOrigins),
-		handlers.AllowedMethods(allowedMethods),
-		handlers.AllowedHeaders(allowedHeaders),
-		handlers.AllowCredentials(),
-	)
-}
-
 func initDatabase(cfg *config.Config) (*sql.DB, error) {
-	db, err := sql.Open("postgres", cfg.Database.URL)
+	db, err := sql.Open("postgres", withDefaultConnectTimeout(cfg.Database.URL))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
 
-	db.SetMaxOpenConns(cfg.Database.MaxConnections)
-	db.SetMaxIdleConns(cfg.Database.MaxConnections / 2)
-	db.SetConnMaxLifetime(cfg.Database.ConnMaxLifetime)
-	db.SetConnMaxIdleTime(cfg.Database.ConnMaxIdleTime)
+	applyPoolSettings(db, cfg.Database)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	if err := db.PingContext(ctx); err != nil {
+	// A database that is still starting (compose, a reboot) is waited for
+	// with backoff for DB_CONNECT_MAX_WAIT; the server never serves without
+	// one.
+	maxWait := cfg.Database.ConnectMaxWait
+	if maxWait <= 0 {
+		maxWait = 60 * time.Second
+	}
+	if err := waitForDatabase(context.Background(), db, maxWait, time.Now, sleepCtx); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("failed to ping database: %w", err)
+		return nil, err
 	}
 
 	if err := requireMigratedSchema(db); err != nil {
@@ -506,17 +563,30 @@ func initDatabase(cfg *config.Config) (*sql.DB, error) {
 // this binary's SQL is written against: 000018 added the networks catalog
 // (networks table, vms.network_id) behind /networks and VM create, and 000019
 // added the fabric work-unit columns (work_unit, artifact_hashes, input_bytes,
-// attempts, attempt_limit, checkpoint_path, checkpoint_state).
-const requiredSchemaVersion = 19
+// attempts, attempt_limit, checkpoint_path, checkpoint_state), and 000024
+// added networks.organization_id/shared that networks.go selects, 000025
+// added user_two_factor.last_step (TOTP replay guard read at login), 000026
+// the vms(organization_id, created_at) index and 000027 the active-offers
+// browse index. Always the latest migration
+// (TestRequiredSchemaVersionIsLatestMigration).
+const requiredSchemaVersion = 27
 
 // sqlSchemaMigrationState reads golang-migrate's bookkeeping table
 // (database/migrate.go, postgres driver default table name).
 const sqlSchemaMigrationState = `SELECT version, dirty FROM schema_migrations LIMIT 1`
 
+// sqlLatestVMMetrics reads a VM's newest sample for /vms/{id}/metrics:
+// cpu_usage and memory_percent, both percent (0-100). memory_usage holds
+// bytes since 000023, so it is not what the "memory_usage" field reports.
+const sqlLatestVMMetrics = `
+	SELECT COALESCE(cpu_usage, 0), COALESCE(memory_percent, 0)
+	FROM vm_metrics WHERE vm_id = $1
+	ORDER BY timestamp DESC
+	LIMIT 1`
+
 // requireMigratedSchema verifies the canonical golang-migrate-managed schema
-// (database/migrations, applied by `make db-migrate`, the docker-compose
-// `migrate` init service, or the k8s migrate Job — see
-// docker/api-entrypoint.sh) is applied through requiredSchemaVersion and not
+// (database/migrations, applied by `make db-migrate` or the docker-compose
+// `migrate` service) is applied through requiredSchemaVersion and not
 // dirty. The server deliberately does NOT create tables: an earlier embedded
 // DDL drifted from the canonical schema (VARCHAR ids, a vm_interfaces table)
 // and could not even boot against it, so it was removed rather than forked.
@@ -527,10 +597,10 @@ func requireMigratedSchema(db *sql.DB) error {
 	var dirty bool
 	err := db.QueryRow(sqlSchemaMigrationState).Scan(&version, &dirty)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("canonical database schema not present (schema_migrations is empty): apply database/migrations first (make db-migrate, the docker-compose 'migrate' service, or the k8s migrate Job)")
+		return fmt.Errorf("canonical database schema not present (schema_migrations is empty): apply database/migrations first (make db-migrate or the docker-compose 'migrate' service)")
 	}
 	if err != nil {
-		return fmt.Errorf("canonical database schema not present or unreadable (%v): apply database/migrations first (make db-migrate, the docker-compose 'migrate' service, or the k8s migrate Job)", err)
+		return fmt.Errorf("canonical database schema not present or unreadable (%v): apply database/migrations first (make db-migrate or the docker-compose 'migrate' service)", err)
 	}
 	if dirty {
 		return fmt.Errorf("database schema is dirty at migration %d: a migration failed half-way; repair it (migrate force) before starting the server", version)
@@ -562,6 +632,7 @@ func requireAuth(authManager *auth.SimpleAuthManager, db *sql.DB) func(http.Hand
 				writeJSONError(w, status, err.Error())
 				return
 			}
+			noteRequestUser(ctx)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
@@ -574,6 +645,22 @@ func registerOrchestrationRoutes(apiRouter *mux.Router, api *orchestrationapi.Or
 	orchestrationRouter := apiRouter.NewRoute().Subrouter()
 	orchestrationRouter.Use(requireAnyRoleMiddleware("admin", "super-admin"))
 	api.RegisterRoutes(orchestrationRouter)
+}
+
+// vmMutationRoles may change a VM (create, delete, power actions, network
+// interfaces). Viewers, read-only accounts and self-registered accounts only
+// read; reads stay organization-scoped by requireOrgScope.
+var vmMutationRoles = []string{"operator", "admin", "super-admin"}
+
+// denyVMMutation answers 403 and reports true unless the caller holds one of
+// vmMutationRoles. It runs before the organization lookup so a denied caller
+// learns nothing about which VM ids exist.
+func denyVMMutation(w http.ResponseWriter, r *http.Request) bool {
+	if hasAnyRole(r.Context(), vmMutationRoles...) {
+		return false
+	}
+	writeJSONError(w, http.StatusForbidden, "insufficient permissions")
+	return true
 }
 
 func requireAnyRoleMiddleware(requiredRoles ...string) mux.MiddlewareFunc {
@@ -626,21 +713,49 @@ func registerPublicRoutes(router *mux.Router, authManager *auth.SimpleAuthManage
 		}
 
 		username, err := resolveLoginUsername(db, identifier)
-		if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			writeJSONError(w, http.StatusUnauthorized, "invalid credentials")
+			return
+		}
+		if err != nil {
+			// The database, not the password, failed: do not tell the user
+			// their credentials are wrong.
+			logger.Error("login: username lookup failed", "request_id", requestIDFrom(r.Context()), "error", err)
+			writeJSONError(w, http.StatusServiceUnavailable, "authentication temporarily unavailable")
 			return
 		}
 
 		// Authenticate's own token is discarded: the access token the client
 		// receives is minted by issueSessionToken with the session's sid.
+		// bcrypt is CPU-bound: past the CPU count, extra checks only queue
+		// (holding goroutines and memory), so a full house answers 503.
+		release, ok := acquirePasswordCheck(r.Context())
+		if !ok {
+			w.Header().Set("Retry-After", "1")
+			writeJSONError(w, http.StatusServiceUnavailable, "server busy; retry shortly")
+			return
+		}
 		user, _, err := authManager.Authenticate(username, loginReq.Password)
+		release()
+		if errors.Is(err, auth.ErrAuthUnavailable) {
+			logger.Error("login: credential check unavailable", "request_id", requestIDFrom(r.Context()), "error", err)
+			writeJSONError(w, http.StatusServiceUnavailable, "authentication temporarily unavailable")
+			return
+		}
 		if err != nil {
 			writeJSONError(w, http.StatusUnauthorized, "invalid credentials")
 			return
 		}
 
 		userPayload := frontendUser(user)
-		twoFactorEnabled := userHasEnabledTwoFactor(twoFactorService, user.ID)
+		// A failed 2FA lookup must not skip the second factor: answer 503
+		// and issue nothing.
+		twoFactorEnabled, err := twoFactorRequired(twoFactorService, user.ID)
+		if err != nil {
+			logger.Error("login: 2FA state lookup failed", "request_id", requestIDFrom(r.Context()), "error", err)
+			writeJSONError(w, http.StatusServiceUnavailable, "authentication temporarily unavailable")
+			return
+		}
 		userPayload["two_factor_enabled"] = twoFactorEnabled
 
 		if twoFactorEnabled {
@@ -659,16 +774,22 @@ func registerPublicRoutes(router *mux.Router, authManager *auth.SimpleAuthManage
 			return
 		}
 
-		issueAuthResponse(w, r, authManager, db, vmManager, twoFactorService, trustedProxies, user, nil)
+		issueAuthResponse(w, r, authManager, db, vmManager, false, trustedProxies, user, nil)
 	})
 
 	registerHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Mounted behind registrationOnly (NOVACRON_ALLOW_REGISTRATION) and
+		// the signup limiter; see server_registration.go.
+		if db == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "registration unavailable")
+			return
+		}
+		// A tenant/organization in the request is ignored: every
+		// self-registered account gets a new organization of its own.
 		var registerReq struct {
 			Username  string `json:"username"`
 			Email     string `json:"email"`
 			Password  string `json:"password"`
-			TenantID  string `json:"tenant_id,omitempty"`
-			TenantID2 string `json:"tenantId,omitempty"`
 			FirstName string `json:"firstName,omitempty"`
 			LastName  string `json:"lastName,omitempty"`
 		}
@@ -684,13 +805,9 @@ func registerPublicRoutes(router *mux.Router, authManager *auth.SimpleAuthManage
 			writeJSONError(w, http.StatusBadRequest, "email and password are required")
 			return
 		}
-
-		tenantID := strings.TrimSpace(registerReq.TenantID)
-		if tenantID == "" {
-			tenantID = strings.TrimSpace(registerReq.TenantID2)
-		}
-		if tenantID == "" {
-			tenantID = "default"
+		if err := validateCanonicalPassword(password); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
 		}
 
 		username := strings.TrimSpace(registerReq.Username)
@@ -698,9 +815,13 @@ func registerPublicRoutes(router *mux.Router, authManager *auth.SimpleAuthManage
 			username = defaultUsernameFromEmail(email)
 		}
 
-		user, err := authManager.CreateUser(username, email, password, "user", tenantID)
+		user, err := createSelfServiceAccount(r.Context(), db, username, email, password)
+		if errors.Is(err, errAccountExists) {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
 		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("failed to create user: %v", err))
+			writeInternalError(w, "failed to create account", err)
 			return
 		}
 
@@ -711,6 +832,7 @@ func registerPublicRoutes(router *mux.Router, authManager *auth.SimpleAuthManage
 		if registerReq.LastName != "" {
 			resp["lastName"] = registerReq.LastName
 		}
+		resp["organization_id"] = user.TenantID
 
 		writeJSON(w, http.StatusCreated, resp)
 
@@ -749,10 +871,27 @@ func registerPublicRoutes(router *mux.Router, authManager *auth.SimpleAuthManage
 	for _, path := range []string{"/auth/login", "/api/auth/login"} {
 		router.Handle(path, rateLimitedLogin).Methods(http.MethodPost)
 	}
-	for _, path := range []string{"/auth/register", "/api/auth/register"} {
-		router.Handle(path, registerHandler).Methods(http.MethodPost)
+	// Self-registration and its email-availability probe exist only while
+	// NOVACRON_ALLOW_REGISTRATION is on (register answers 403, check-email
+	// 404 otherwise, before any limiter or database work). When on, both
+	// share a per-IP limiter of the login kind (NOVACRON_LOGIN_RATE_LIMIT per
+	// NOVACRON_LOGIN_RATE_WINDOW_S): register spends a bcrypt hash, and
+	// check-email would otherwise enumerate accounts at full speed.
+	registrationOnly := func(disabledStatus int, disabledMessage string, next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !selfRegistration.Load() {
+				writeJSONError(w, disabledStatus, disabledMessage)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
 	}
-	router.Handle("/api/auth/check-email", checkEmailHandler).Methods(http.MethodGet)
+	signupLimiter := loginRateLimitMiddleware(newLoginRateLimiterFromEnv())
+	rateLimitedRegister := registrationOnly(http.StatusForbidden, "registration is disabled", signupLimiter(registerHandler))
+	for _, path := range []string{"/auth/register", "/api/auth/register"} {
+		router.Handle(path, rateLimitedRegister).Methods(http.MethodPost)
+	}
+	router.Handle("/api/auth/check-email", registrationOnly(http.StatusNotFound, "not found", signupLimiter(checkEmailHandler))).Methods(http.MethodGet)
 
 	forgotPasswordHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -1008,8 +1147,9 @@ func registerPublicRoutes(router *mux.Router, authManager *auth.SimpleAuthManage
 			return
 		}
 
+		// A valid second factor means 2FA is enabled for this user.
 		remaining := verifyResponse.RemainingCodes
-		issueAuthResponse(w, r, authManager, db, vmManager, twoFactorService, trustedProxies, user, &remaining)
+		issueAuthResponse(w, r, authManager, db, vmManager, true, trustedProxies, user, &remaining)
 	}).Methods(http.MethodPost)
 }
 
@@ -1076,73 +1216,13 @@ func orgVisible(scopeOrg string, rowOrg sql.NullString) bool {
 }
 
 func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.VMManager, storagePath string) {
-	router.HandleFunc("/vms", func(w http.ResponseWriter, r *http.Request) {
-		// Org filtering: admin/super-admin roles see everything; everyone else
-		// is scoped by requireOrgScope. VMs outside the caller's scope are
-		// INVISIBLE, not denied (see requireOrgScope's 404-hides-existence
-		// semantics); defense-in-depth RLS remains a separate bead (novacron-ok7).
-		scopeOrg, isAdmin, _ := requireOrgScope(r.Context(), nil, "")
-
-		// Unfiltered (admin) and uuid-org statements stay byte-identical to
-		// the pre-org queries so existing callers (and mocks) are unaffected.
-		// The NULL-org variant is the legacy/claim-less scope: those callers
-		// see only unattributed rows, never another org's. (This also fixes a
-		// live bug: the old code passed a non-uuid tenant label like
-		// "default" into `organization_id = $1`, which Postgres rejects --
-		// uuid has no text equality operator -- 500ing every legacy list.)
-		var rows *sql.Rows
-		var err error
-		switch {
-		case isAdmin:
-			rows, err = db.Query(`SELECT id, name, state, node_id, organization_id, cpu_cores, memory_mb, disk_gb, created_at, updated_at FROM vms ORDER BY created_at DESC`)
-		case scopeOrg != "":
-			rows, err = db.Query(`SELECT id, name, state, node_id, organization_id, cpu_cores, memory_mb, disk_gb, created_at, updated_at FROM vms WHERE organization_id = $1 ORDER BY created_at DESC`, scopeOrg)
-		default:
-			rows, err = db.Query(`SELECT id, name, state, node_id, organization_id, cpu_cores, memory_mb, disk_gb, created_at, updated_at FROM vms WHERE organization_id IS NULL ORDER BY created_at DESC`)
-		}
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed to query VMs")
-			return
-		}
-		defer rows.Close()
-
-		vms := make([]map[string]interface{}, 0)
-		for rows.Next() {
-			var id, name, state string
-			var orgID sql.NullString
-			var nodeID sql.NullString
-			var cpuCores, memoryMB, diskGB int
-			var createdAt, updatedAt time.Time
-
-			if err := rows.Scan(&id, &name, &state, &nodeID, &orgID, &cpuCores, &memoryMB, &diskGB, &createdAt, &updatedAt); err != nil {
-				continue
-			}
-
-			// Reconcile DB metadata with the manager's live runtime state.
-			state = liveVMState(vmManager, id, state)
-
-			vms = append(vms, map[string]interface{}{
-				"id":              id,
-				"name":            name,
-				"state":           state,
-				"status":          state,
-				"vcpus":           cpuCores,
-				"memory_mb":       memoryMB,
-				"disk_gb":         diskGB,
-				"node_id":         nullableString(nodeID),
-				"organization_id": nullableString(orgID),
-				"created_at":      createdAt.Format(time.RFC3339),
-				"updated_at":      updatedAt.Format(time.RFC3339),
-			})
-		}
-
-		writeJSON(w, http.StatusOK, vms)
-	}).Methods(http.MethodGet)
+	router.HandleFunc("/vms", listVMsHandler(db, vmManager)).Methods(http.MethodGet)
 
 	// Cross-node cluster placement (see cluster.go): node_id ""/"auto"/"cluster"
 	// best-fits across all nodes and dispatches to the chosen one; an explicit peer
 	// id dispatches there; this node's own id or an unknown label creates locally.
-	router.HandleFunc("/vms", clusteredCreateHandler(db, vmManager, storagePath)).Methods(http.MethodPost)
+	// Creating a VM is an operator action (vmMutationRoles).
+	router.Handle("/vms", requireAnyRole(vmMutationRoles...)(clusteredCreateHandler(db, vmManager, storagePath))).Methods(http.MethodPost)
 
 	router.HandleFunc("/vms/{id}", func(w http.ResponseWriter, r *http.Request) {
 		vmID := mux.Vars(r)["id"]
@@ -1214,12 +1294,7 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 		}
 
 		var cpuUsage, memoryUsage float64
-		err := db.QueryRow(`
-			SELECT COALESCE(cpu_usage, 0), COALESCE(memory_usage, 0)
-			FROM vm_metrics WHERE vm_id = $1
-			ORDER BY timestamp DESC
-			LIMIT 1
-		`, vmID).Scan(&cpuUsage, &memoryUsage)
+		err := db.QueryRow(sqlLatestVMMetrics, vmID).Scan(&cpuUsage, &memoryUsage)
 		if errors.Is(err, sql.ErrNoRows) {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -1240,72 +1315,10 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 		writeJSON(w, http.StatusOK, hostMetrics(storagePath))
 	}).Methods(http.MethodGet)
 
-	router.HandleFunc("/monitoring/vms", func(w http.ResponseWriter, r *http.Request) {
-		scopeOrg, isAdmin, _ := requireOrgScope(r.Context(), nil, "")
-		var rows *sql.Rows
-		var err error
-		switch {
-		case isAdmin:
-			rows, err = db.Query(`SELECT id, name, state FROM vms ORDER BY created_at DESC`)
-		case scopeOrg != "":
-			rows, err = db.Query(`SELECT id, name, state, organization_id FROM vms WHERE organization_id = $1 ORDER BY created_at DESC`, scopeOrg)
-		default:
-			rows, err = db.Query(`SELECT id, name, state, organization_id FROM vms WHERE organization_id IS NULL ORDER BY created_at DESC`)
-		}
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed to query VMs")
-			return
-		}
-		defer rows.Close()
+	router.HandleFunc("/monitoring/vms", monitoringVMsHandler(db)).Methods(http.MethodGet)
 
-		type vmRow struct{ id, name, state string }
-		var base []vmRow
-		for rows.Next() {
-			var v vmRow
-			if isAdmin {
-				if err := rows.Scan(&v.id, &v.name, &v.state); err != nil {
-					continue
-				}
-			} else {
-				var rowOrg sql.NullString
-				if err := rows.Scan(&v.id, &v.name, &v.state, &rowOrg); err != nil || !orgVisible(scopeOrg, rowOrg) {
-					continue
-				}
-			}
-			base = append(base, v)
-		}
-
-		// Real per-VM metrics from the vm_metrics table (same source as
-		// /vms/{id}/metrics). Fields are omitted when no sample has been
-		// recorded, rather than serving a fabricated placeholder value.
-		vmMetrics := make([]map[string]interface{}, 0, len(base))
-		for _, v := range base {
-			entry := map[string]interface{}{
-				"vmId":   v.id,
-				"name":   v.name,
-				"status": v.state,
-			}
-			var cpu, mem sql.NullFloat64
-			if err := db.QueryRow(`
-				SELECT cpu_usage, memory_usage FROM vm_metrics
-				WHERE vm_id = $1 ORDER BY timestamp DESC LIMIT 1
-			`, v.id).Scan(&cpu, &mem); err == nil {
-				if cpu.Valid {
-					entry["cpuUsage"] = cpu.Float64
-				}
-				if mem.Valid {
-					entry["memoryUsage"] = mem.Float64
-				}
-			}
-			vmMetrics = append(vmMetrics, entry)
-		}
-
-		writeJSON(w, http.StatusOK, vmMetrics)
-	}).Methods(http.MethodGet)
-
-	router.HandleFunc("/monitoring/alerts", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, recentAlerts.list())
-	}).Methods(http.MethodGet)
+	// Organization-filtered (admins see all): realtime_events.go.
+	router.Handle("/monitoring/alerts", listAlertsHandler(recentAlerts)).Methods(http.MethodGet)
 	router.Handle("/monitoring/alerts/{id}/acknowledge", acknowledgeAlertHandler(recentAlerts)).Methods(http.MethodPost)
 
 	// Networks catalog: registerNetworkRoutes (networks.go), wired next to
@@ -1366,6 +1379,9 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 	}).Methods(http.MethodGet)
 
 	router.HandleFunc("/vms/{vm_id}/interfaces", func(w http.ResponseWriter, r *http.Request) {
+		if denyVMMutation(w, r) {
+			return
+		}
 		vmID := mux.Vars(r)["vm_id"]
 		_, _, visible := requireOrgScope(r.Context(), db, vmID)
 		if !visible {
@@ -1455,6 +1471,9 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 	}).Methods(http.MethodGet)
 
 	router.HandleFunc("/vms/{vm_id}/interfaces/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if denyVMMutation(w, r) {
+			return
+		}
 		vmID := mux.Vars(r)["vm_id"]
 		interfaceID := mux.Vars(r)["id"]
 		if _, _, visible := requireOrgScope(r.Context(), db, vmID); !visible {
@@ -1503,6 +1522,9 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 	}).Methods(http.MethodPut)
 
 	router.HandleFunc("/vms/{vm_id}/interfaces/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if denyVMMutation(w, r) {
+			return
+		}
 		vmID := mux.Vars(r)["vm_id"]
 		interfaceID := mux.Vars(r)["id"]
 		if _, _, visible := requireOrgScope(r.Context(), db, vmID); !visible {
@@ -1558,6 +1580,10 @@ func newVMManager(cfg *config.Config) *core_vm.VMManager {
 		logger.Warn("VM manager init failed; VM runtime operations disabled", "error", err)
 		return nil
 	}
+	// Log once at boot whether native commands run sandboxed and which
+	// resource-limit backend is in force (the process driver is otherwise
+	// built lazily on the first job).
+	core_vm.ReportProcessIsolation()
 	return m
 }
 
@@ -1577,7 +1603,33 @@ func vmActionStatus(err error) int {
 	if errors.Is(err, core_vm.ErrVMNotFound) {
 		return http.StatusNotFound
 	}
+	// core/vm reports a state the action does not allow as "VM <id> is in
+	// state <s>, cannot <action>" (the state can change between the
+	// handler's check and the driver call).
+	if msg := err.Error(); strings.Contains(msg, " is in state ") && strings.Contains(msg, ", cannot ") {
+		return http.StatusConflict
+	}
 	return http.StatusInternalServerError
+}
+
+// vmActionAllowed mirrors core/vm's state rules for the power routes: start
+// from stopped, created or failed (running is an idempotent no-op); stop from
+// running (stopped is a no-op); pause only a running VM; resume only a paused
+// one; restart from any state start or stop accepts.
+func vmActionAllowed(action string, s core_vm.State) bool {
+	switch action {
+	case "start":
+		return s == core_vm.StateStopped || s == core_vm.StateCreated || s == core_vm.StateFailed || s == core_vm.StateRunning
+	case "stop":
+		return s == core_vm.StateRunning || s == core_vm.StateStopped
+	case "pause":
+		return s == core_vm.StateRunning
+	case "resume":
+		return s == core_vm.StatePaused
+	case "restart":
+		return s == core_vm.StateRunning || s == core_vm.StateStopped || s == core_vm.StateCreated || s == core_vm.StateFailed
+	}
+	return true
 }
 
 // registerVMDeleteRoute drops source metadata only after the real driver has
@@ -1597,6 +1649,9 @@ func registerVMDeleteRoute(router *mux.Router, db *sql.DB, vmManager *core_vm.VM
 
 func registerVMDeleteRouteWithDeleter(router *mux.Router, db *sql.DB, deleteVM func(context.Context, string) error) {
 	router.HandleFunc("/vms/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if denyVMMutation(w, r) {
+			return
+		}
 		vmID := mux.Vars(r)["id"]
 		scopeOrg, isAdmin, visible := requireOrgScope(r.Context(), db, vmID)
 		if !visible {
@@ -1609,7 +1664,7 @@ func registerVMDeleteRouteWithDeleter(router *mux.Router, db *sql.DB, deleteVM f
 			ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 			defer cancel()
 			if err := deleteVM(ctx, vmID); err != nil {
-				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to delete VM: %v", err))
+				writeInternalError(w, "failed to delete VM; its record was kept", err)
 				return
 			}
 		}
@@ -1644,6 +1699,9 @@ func registerVMDeleteRouteWithDeleter(router *mux.Router, db *sql.DB, deleteVM f
 
 func registerVMPowerRoute(router *mux.Router, db *sql.DB, vmManager *core_vm.VMManager, action string) {
 	router.HandleFunc("/vms/{id}/"+action, func(w http.ResponseWriter, r *http.Request) {
+		if denyVMMutation(w, r) {
+			return
+		}
 		vmID := mux.Vars(r)["id"]
 		scopeOrg, isAdmin, visible := requireOrgScope(r.Context(), db, vmID)
 		if !visible {
@@ -1652,6 +1710,13 @@ func registerVMPowerRoute(router *mux.Router, db *sql.DB, vmManager *core_vm.VMM
 		}
 		if vmManager == nil {
 			writeJSONError(w, http.StatusServiceUnavailable, "vm manager unavailable")
+			return
+		}
+
+		// A power action the VM's current state does not allow is the
+		// caller's conflict (409), not a server failure.
+		if vm, gerr := vmManager.GetVM(vmID); gerr == nil && !vmActionAllowed(action, vm.State()) {
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("cannot %s VM in state %s", action, vm.State()))
 			return
 		}
 
@@ -1785,7 +1850,17 @@ func registerInternalMigrationRoutes(router *mux.Router, db *sql.DB, vmManager *
 			writeJSONError(w, http.StatusBadRequest, "invalid vm_id")
 			return
 		}
-		uri := fmt.Sprintf("tcp:0.0.0.0:%d", port)
+		// Listen only on the address the source dials (core/vm sends it in
+		// both modes, IPv6 bracketed), never on every interface.
+		host := req.AdvertiseHost
+		if host == "" {
+			host = "127.0.0.1"
+		}
+		uri := fmt.Sprintf("tcp:%s:%d", host, port)
+		if err := core_vm.ValidateIncomingMigrationURI(uri); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 
 		extendWriteDeadline(w, 90*time.Second)
 		ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
@@ -1794,16 +1869,14 @@ func registerInternalMigrationRoutes(router *mux.Router, db *sql.DB, vmManager *
 			writeJSONError(w, http.StatusConflict, fmt.Sprintf("incoming VM destination is not available: %v", err))
 			return
 		}
-
+		// The source polls this outcome (/internal/migrate/registration) and
+		// retires its own row only once it reads "registered".
+		migratedDestRegistrations.set(req.VMID, migratedDestPending, nil)
 		if req.Block {
-			host := req.AdvertiseHost
-			if host == "" {
-				host = "127.0.0.1"
-			}
 			_, nbdURI, berr := kd.StartIncomingBlock(ctx, req.VMID, destDir, uri, host, req.DiskSizeBytes, req.Config)
 			if berr != nil {
 				cleanupOrphanedIncoming(kd, req.VMID, destDir)
-				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("start incoming block destination: %v", berr))
+				writeIncomingStartError(w, "start incoming block destination", berr)
 				return
 			}
 			// Once the guest resumes here, tear down the NBD export AND register the
@@ -1813,17 +1886,18 @@ func registerInternalMigrationRoutes(router *mux.Router, db *sql.DB, vmManager *
 				if err := kd.AwaitFinishIncomingBlock(req.VMID, 10*time.Minute); err != nil {
 					logger.Warn("block incoming did not resume; cleaning up orphaned dest", "vm", req.VMID, "error", err)
 					cleanupOrphanedIncoming(kd, req.VMID, destDir)
+					migratedDestRegistrations.set(req.VMID, migratedDestFailed, errors.New("the guest did not resume on the destination"))
 					return
 				}
 				clearIncomingMigrationMarker(destDir)
-				registerMigratedDest(db, vmManager, req.VMID, req.Config, req.TargetNodeID, req.OrganizationID)
+				recordMigratedDest(db, vmManager, req.VMID, req.Config, req.TargetNodeID, req.OrganizationID, "migration")
 			}()
 			writeJSON(w, http.StatusOK, core_vm.IncomingMigrationResponse{Port: port, NBDURI: nbdURI})
 			return
 		}
 		if _, err := kd.StartIncomingWithDisk(ctx, req.VMID, destDir, uri, req.DiskPath, req.Config); err != nil {
 			cleanupOrphanedIncoming(kd, req.VMID, destDir)
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("start incoming destination: %v", err))
+			writeIncomingStartError(w, "start incoming destination", err)
 			return
 		}
 		// Register the migrated VM in this node's manager + DB once its guest
@@ -1832,10 +1906,11 @@ func registerInternalMigrationRoutes(router *mux.Router, db *sql.DB, vmManager *
 			if err := kd.WaitResumed(req.VMID, 10*time.Minute); err != nil {
 				logger.Warn("shared incoming did not resume; cleaning up orphaned dest", "vm", req.VMID, "error", err)
 				cleanupOrphanedIncoming(kd, req.VMID, destDir)
+				migratedDestRegistrations.set(req.VMID, migratedDestFailed, errors.New("the guest did not resume on the destination"))
 				return
 			}
 			clearIncomingMigrationMarker(destDir)
-			registerMigratedDest(db, vmManager, req.VMID, req.Config, req.TargetNodeID, req.OrganizationID)
+			recordMigratedDest(db, vmManager, req.VMID, req.Config, req.TargetNodeID, req.OrganizationID, "migration")
 		}()
 
 		writeJSON(w, http.StatusOK, core_vm.IncomingMigrationResponse{Port: port})
@@ -1889,6 +1964,7 @@ func registerInternalMigrationRoutes(router *mux.Router, db *sql.DB, vmManager *
 		cleanupOrphanedIncoming(kd, req.VMID, destDir)
 		writeJSON(w, http.StatusOK, map[string]interface{}{"aborted": true, "vm_id": req.VMID})
 	}).Methods(http.MethodPost)
+	registerMigrationRegistrationRoute(router, db)
 }
 
 // registerMigratedDest registers a VM that has just migrated ONTO this node into
@@ -1899,14 +1975,15 @@ func registerInternalMigrationRoutes(router *mux.Router, db *sql.DB, vmManager *
 // ponytail: does not re-increment this node's resource accounting for the
 // migrated-in VM (AddVM is a pure map add) -- a minor dest-quota under-count,
 // revisited when migration owns accounting end-to-end.
-// registerMigratedDest persists a migrated VM into the destination node's
-// manager and vms table. OrganizationID comes from the incoming-migration
-// wire field OR from VMConfig.OrganizationID — without it the migrated row
-// has NULL organization and is invisible to the destination's scoped
-// listings (only admins see it), defeating cross-node tenant placement.
-func registerMigratedDest(db *sql.DB, manager *core_vm.VMManager, vmID string, cfg core_vm.VMConfig, nodeID string, orgID string) {
+//
+// The organization comes from the incoming-migration wire field OR from
+// VMConfig.OrganizationID; one this node has never seen is learned
+// (execWithLearnedOrg) in the same transaction, so the row stays in its
+// tenant's scope. A failure is returned (and reported to the source through
+// recordMigratedDest) so the source keeps its row.
+func registerMigratedDest(db *sql.DB, manager *core_vm.VMManager, vmID string, cfg core_vm.VMConfig, nodeID string, orgID string, via string) error {
 	if manager == nil {
-		return
+		return errors.New("vm manager unavailable")
 	}
 	cfg.ID = vmID
 	// Fold the wire-level request field (explicit preference) into the config so
@@ -1914,6 +1991,8 @@ func registerMigratedDest(db *sql.DB, manager *core_vm.VMManager, vmID string, c
 	if orgID == "" && cfg.OrganizationID != "" {
 		orgID = cfg.OrganizationID
 	}
+	// Only a UUID can name a row of organizations; a legacy label is NULL.
+	orgID = orgLabelForVM(orgID)
 	// vms.node_id records where the guest ACTUALLY runs, so it must be this
 	// node's own id - not the target the SOURCE claimed. The source's claim
 	// can differ from reality (a target_addr override points at a different
@@ -1931,14 +2010,16 @@ func registerMigratedDest(db *sql.DB, manager *core_vm.VMManager, vmID string, c
 	nodeID = self
 	vm, err := core_vm.NewVM(cfg)
 	if err != nil {
-		logger.Warn("migrated-VM register skipped: rebuild failed", "vm", vmID, "error", err)
-		return
+		return fmt.Errorf("rebuild migrated VM: %w", err)
 	}
 	vm.SetState(core_vm.StateRunning)
 	if nodeID != "" {
 		vm.SetNodeID(nodeID)
 	}
 	manager.AddVM(vm)
+	if db == nil {
+		return nil
+	}
 
 	// The migrating VM's owner exists in the SOURCE node's user directory, not
 	// necessarily here; vms.owner_id is a local FK, so a foreign owner must
@@ -1968,7 +2049,7 @@ func registerMigratedDest(db *sql.DB, manager *core_vm.VMManager, vmID string, c
 		"disk_size_gb": cfg.DiskSizeGB,
 		"image":        cfg.Image,
 	})
-	if _, err := db.Exec(`
+	if _, err := execWithLearnedOrg(context.Background(), db, orgID, via, `
 		INSERT INTO vms (id, name, state, cpu_cores, memory_mb, disk_gb, os_type, node_id, owner_id, requested_owner_id, metadata, organization_id, created_at, updated_at)
 		VALUES ($1, $2, 'running', $3, $4, $5, $6, NULLIF($7, ''), NULLIF($8, '')::uuid, NULLIF($9, '')::uuid, $10, NULLIF($11, '')::uuid, NOW(), NOW())
 		ON CONFLICT (id) DO UPDATE SET
@@ -1979,10 +2060,10 @@ func registerMigratedDest(db *sql.DB, manager *core_vm.VMManager, vmID string, c
 			-- migrated VM lands inside its owner's org scope, never invisible.
 			organization_id = COALESCE(EXCLUDED.organization_id, vms.organization_id), updated_at = NOW()
 	`, vmID, cfg.Name, vcpusOrDefault(cfg.VCPUs), cfg.MemoryMB, cfg.DiskSizeGB, nullableStringValue(cfg.Image), nodeID, ownerString(owner), ownerString(requestedOwner), configPayload, orgID); err != nil {
-		logger.Warn("migrated-VM DB register failed", "vm", vmID, "error", err)
-		return
+		return fmt.Errorf("register migrated VM row: %w", err)
 	}
 	logger.Info("registered migrated-in VM on destination node", "vm", vmID, "node", nodeID)
+	return nil
 }
 
 // ownerString renders a parsed owner for the SQL NULLIF($8,”)::uuid idiom.
@@ -2043,7 +2124,7 @@ func registerVMMigrateRoute(router *mux.Router, db *sql.DB, vmManager *core_vm.V
 	if vmManager != nil {
 		migrateVM = vmManager.MigrateVM
 	}
-	registerVMMigrateRouteWithPreflight(router, db, migrateVM, newMigrationPreflight(vmManager))
+	registerVMMigrateRouteConfirmed(router, db, migrateVM, newMigrationPreflight(vmManager), newMigratedDestConfirm(vmManager))
 }
 
 func registerVMMigrateRouteWithExecutor(router *mux.Router, db *sql.DB, migrateVM func(context.Context, string, string, map[string]string) error) {
@@ -2053,8 +2134,20 @@ func registerVMMigrateRouteWithExecutor(router *mux.Router, db *sql.DB, migrateV
 // registerVMMigrateRouteWithPreflight is the route body; preflight is the
 // same-architecture admission gate (migration_arch_gate.go), nil only in tests.
 func registerVMMigrateRouteWithPreflight(router *mux.Router, db *sql.DB, migrateVM func(context.Context, string, string, map[string]string) error, preflight migrationPreflight) {
+	registerVMMigrateRouteConfirmed(router, db, migrateVM, preflight, nil)
+}
+
+// registerVMMigrateRouteConfirmed adds confirm: after the guest moved, the
+// source row is retired only once the destination reports it registered the
+// VM (nil skips the check, for tests with a fake executor).
+func registerVMMigrateRouteConfirmed(router *mux.Router, db *sql.DB, migrateVM func(context.Context, string, string, map[string]string) error, preflight migrationPreflight, confirm migratedDestConfirm) {
 	router.HandleFunc("/vms/{id}/migrate", func(w http.ResponseWriter, r *http.Request) {
 		vmID := mux.Vars(r)["id"]
+		// Moving a guest is an operator action.
+		if !hasAnyRole(r.Context(), "operator", "admin", "super-admin") {
+			writeJSONError(w, http.StatusForbidden, "insufficient permissions")
+			return
+		}
 		scopeOrg, isAdmin, visible := requireOrgScope(r.Context(), db, vmID)
 		if !visible {
 			writeJSONError(w, http.StatusNotFound, "vm not found")
@@ -2068,8 +2161,10 @@ func registerVMMigrateRouteWithPreflight(router *mux.Router, db *sql.DB, migrate
 		var req struct {
 			TargetNode    string `json:"target_node"`
 			MigrationType string `json:"migration_type,omitempty"`
-			URI           string `json:"uri,omitempty"`
-			TargetAddr    string `json:"target_addr,omitempty"` // dest api host:port for block migration
+			// URI is decoded only to refuse it: the QEMU migration URI is
+			// always chosen by the server (exec: would run a shell).
+			URI        string `json:"uri,omitempty"`
+			TargetAddr string `json:"target_addr,omitempty"` // dest api host:port for block migration; must be a registered peer address
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid request body")
@@ -2079,13 +2174,14 @@ func registerVMMigrateRouteWithPreflight(router *mux.Router, db *sql.DB, migrate
 			writeJSONError(w, http.StatusBadRequest, "target_node is required")
 			return
 		}
+		if req.URI != "" {
+			errMigrateURINotAccepted.write(w)
+			return
+		}
 
 		options := map[string]string{}
 		if req.MigrationType != "" {
 			options["migration_type"] = req.MigrationType
-		}
-		if req.URI != "" {
-			options["uri"] = req.URI // explicit QEMU URI passes straight to the driver
 		}
 		if req.TargetAddr != "" {
 			options["target_addr"] = req.TargetAddr // dest api addr for block migration
@@ -2107,6 +2203,12 @@ func registerVMMigrateRouteWithPreflight(router *mux.Router, db *sql.DB, migrate
 			writeJSONError(w, vmActionStatus(err), fmt.Sprintf("failed to migrate VM: %v", err))
 			return
 		}
+		if confirm != nil {
+			if err := confirm(ctx, req.TargetNode, req.TargetAddr, vmID); err != nil {
+				writeJSONError(w, http.StatusBadGateway, err.Error())
+				return
+			}
+		}
 
 		// The VM now runs on req.TargetNode; the manager already retired it here
 		// (forgetVM). Remove the source DB row too so this node stops listing a
@@ -2122,16 +2224,16 @@ func registerVMMigrateRouteWithPreflight(router *mux.Router, db *sql.DB, migrate
 			result, err = db.Exec(`DELETE FROM vms WHERE id = $1 AND organization_id IS NULL`, vmID)
 		}
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("migration succeeded to node %s but source VM row cleanup failed: %v", req.TargetNode, err))
+			writeInternalError(w, fmt.Sprintf("migration succeeded to node %s but source VM row cleanup failed", req.TargetNode), err)
 			return
 		}
 		rowsAffected, err := result.RowsAffected()
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("migration succeeded to node %s but source VM row cleanup result could not be confirmed: %v", req.TargetNode, err))
+			writeInternalError(w, fmt.Sprintf("migration succeeded to node %s but source VM row cleanup result could not be confirmed", req.TargetNode), err)
 			return
 		}
 		if rowsAffected == 0 {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("migration succeeded to node %s but source VM row cleanup failed: no source row was deleted", req.TargetNode))
+			writeInternalError(w, fmt.Sprintf("migration succeeded to node %s but source VM row cleanup failed: no source row was deleted", req.TargetNode), errors.New("source row delete affected 0 rows"))
 			return
 		}
 
@@ -2250,7 +2352,7 @@ func reconcileOrphanedMigrationDests(db *sql.DB, vmBase string, manager *core_vm
 		}
 		cfg.ID = id
 		logger.Warn("adopting an orphaned migration destination with no DB row (its registerMigratedDest goroutine likely died with a prior api-server process)", "vm", id)
-		registerMigratedDest(db, manager, id, cfg, selfNodeID(), cfg.OrganizationID)
+		recordMigratedDest(db, manager, id, cfg, selfNodeID(), cfg.OrganizationID, "boot adoption")
 	}
 }
 
@@ -2313,7 +2415,7 @@ func pidFileAlive(path, vmID string) bool {
 
 func initializeCanonicalServices(cfg *config.Config, db *sql.DB, authManager *auth.SimpleAuthManager) (*canonicalServices, error) {
 	auditLogger := audit.NewSimpleAuditLogger()
-	twoFactorService := auth.NewTwoFactorService("NovaCron", []byte(authManager.GetJWTSecret()), db)
+	twoFactorService := auth.NewTwoFactorService("NovaCron", twoFactorEncryptionKey(cfg, authManager), db)
 	securityHandlers := securityapi.NewSecurityHandlers(twoFactorService, auditLogger).WithRBACStore(securityapi.NewPostgresRBACStore(db))
 
 	volumeStore, err := storage.NewStorageManager(storage.StorageManagerConfig{
@@ -2894,6 +2996,7 @@ func wsAuthMiddleware(authManager *auth.SimpleAuthManager, db *sql.DB) func(http
 				writeJSONError(w, status, err.Error())
 				return
 			}
+			noteRequestUser(ctx)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
@@ -2935,14 +3038,18 @@ func healthCheckHandler(cfg *config.Config, db *sql.DB) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		if err := db.PingContext(ctx); err != nil {
-			checks["database"] = fmt.Sprintf("error: %v", err)
+			// Details go to the server log only: the driver error names hosts
+			// and ports, and this endpoint is unauthenticated.
+			logger.Warn("health: database ping failed", "error", err)
+			checks["database"] = "error: database unreachable"
 			status = "unhealthy"
 		} else {
 			checks["database"] = "ok"
 		}
 
 		if _, err := os.Stat(cfg.VM.StoragePath); err != nil {
-			checks["storage"] = fmt.Sprintf("warning: %v", err)
+			logger.Warn("health: storage path not accessible", "error", err)
+			checks["storage"] = "warning: storage path not accessible"
 		} else {
 			checks["storage"] = "ok"
 		}
@@ -3077,13 +3184,13 @@ func extractBearerToken(authHeader string) (string, error) {
 	return token, nil
 }
 
+// validateJWT verifies an access or pending-2FA token: HS256 only (no other
+// HMAC size, no "none"), signed with jwtSecret, and carrying an exp claim
+// that has not passed. Every issuer in this server sets exp.
 func validateJWT(tokenString, jwtSecret string) (jwt.MapClaims, error) {
 	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %s", token.Method.Alg())
-		}
 		return []byte(jwtSecret), nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired())
 	if err != nil {
 		return nil, err
 	}
@@ -3118,13 +3225,29 @@ func defaultUsernameFromEmail(email string) string {
 	return localPart
 }
 
+// userHasEnabledTwoFactor reports 2FA for display (user payloads); a failed
+// lookup shows as disabled. Login decides with twoFactorRequired instead.
 func userHasEnabledTwoFactor(twoFactorService *auth.TwoFactorService, userID string) bool {
-	if twoFactorService == nil || strings.TrimSpace(userID) == "" {
-		return false
-	}
+	enabled, err := twoFactorRequired(twoFactorService, userID)
+	return err == nil && enabled
+}
 
+// twoFactorRequired reports whether userID must pass a second factor. A user
+// without 2FA configured (no user_two_factor row) gets false, nil; any other
+// lookup failure is an error, and login must then fail closed rather than
+// skip the second factor.
+func twoFactorRequired(twoFactorService *auth.TwoFactorService, userID string) (bool, error) {
+	if twoFactorService == nil || strings.TrimSpace(userID) == "" {
+		return false, nil
+	}
 	info, err := twoFactorService.GetUserTwoFactorInfo(userID)
-	return err == nil && info != nil && info.Enabled
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return info != nil && info.Enabled, nil
 }
 
 func issuePending2FAToken(secret string, user *auth.User) (string, error) {
@@ -3398,7 +3521,15 @@ func notImplementedJSON(message string) http.Handler {
 	})
 }
 
+// writeJSONError answers {"error": message}. A 500 never carries the message
+// to the client: handlers pass error text that can hold SQL, driver errors or
+// file paths, so the client gets a generic message plus the request id, and
+// the message goes to the server log under that id (writeInternalError).
 func writeJSONError(w http.ResponseWriter, status int, message string) {
+	if status == http.StatusInternalServerError {
+		writeInternalError(w, "internal server error", errors.New(message))
+		return
+	}
 	writeJSON(w, status, map[string]interface{}{"error": message})
 }
 

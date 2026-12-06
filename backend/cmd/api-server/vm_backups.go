@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,8 +25,10 @@ import (
 )
 
 // VM disk backups: a full qcow2 copy of a KVM guest's disk, taken with the
-// guest paused, recorded in vm_backups (migration 000022). A backup file lives
-// on the node that took it; restores are local to that node.
+// guest paused, recorded in vm_backups (migration 000022) with a sidecar
+// <id>.json beside the file (backup_sidecar.go). A backup file lives on the
+// node that took it; that node restores it locally or streams it to a peer
+// that restores it there (backup_transfer.go).
 
 const (
 	backupStatusRunning   = "running"
@@ -124,10 +127,18 @@ func runBackup(db *sql.DB, vmManager *core_vm.VMManager, storagePath, backupID, 
 		logger.Warn("backup failed", "backup_id", backupID, "vm_id", vmID, "error", err)
 		return
 	}
-	if _, uerr := db.ExecContext(ctx,
-		`UPDATE vm_backups SET status = 'completed', size_bytes = $2, sha256 = $3, completed_at = NOW() WHERE id = $1`,
-		backupID, size, sum); uerr != nil {
+	b, uerr := scanVMBackup(db.QueryRowContext(ctx,
+		`UPDATE vm_backups SET status = 'completed', size_bytes = $2, sha256 = $3, completed_at = NOW() WHERE id = $1
+		 RETURNING `+vmBackupColumns,
+		backupID, size, sum))
+	if uerr != nil {
 		logger.Error("backup: record completion", "backup_id", backupID, "error", uerr)
+		return
+	}
+	// The sidecar lets the file be re-registered if this node's database is
+	// lost. A failed write is retried by the boot-time backfill.
+	if err := writeBackupSidecar(storagePath, sidecarFor(b)); err != nil {
+		logger.Warn("backup: write sidecar", "backup_id", backupID, "error", err)
 	}
 }
 
@@ -243,14 +254,32 @@ func loadVisibleBackup(r *http.Request, db *sql.DB) (vmBackup, bool, bool, error
 	return b, isAdmin, true, nil
 }
 
-// queryScopedBackups lists backups newest first, optionally for one VM, inside
-// the caller's organization scope.
-func queryScopedBackups(ctx context.Context, db *sql.DB, vmID string) ([]vmBackup, bool, error) {
+// Backup lists return at most backupListLimit rows (?limit=, default 1000,
+// at most 10000), newest first, and say when more exist.
+const (
+	defaultBackupListLimit = 1000
+	maxBackupListLimit     = 10000
+)
+
+// backupListLimit reads ?limit=; a missing, unparsable or out-of-range value
+// gives the default, as /billing/usage does.
+func backupListLimit(r *http.Request) int {
+	if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && v > 0 && v <= maxBackupListLimit {
+		return v
+	}
+	return defaultBackupListLimit
+}
+
+// queryScopedBackups lists up to limit backups newest first, optionally for
+// one VM, inside the caller's organization scope. truncated reports that more
+// rows match.
+func queryScopedBackups(ctx context.Context, db *sql.DB, vmID string, limit int) (out []vmBackup, isAdmin, truncated bool, err error) {
 	scopeOrg, isAdmin, _ := requireOrgScope(ctx, nil, "")
 	// Fixed statements per scope (no SQL is assembled from request data);
-	// the scoped variants mirror requireOrgScope's org predicate.
+	// the scoped variants mirror requireOrgScope's org predicate. One row
+	// past the limit is read to tell a full page from a truncated one.
 	const sel = `SELECT ` + vmBackupColumns + ` FROM vm_backups`
-	const order = ` ORDER BY created_at DESC`
+	order := ` ORDER BY created_at DESC, id DESC LIMIT ` + strconv.Itoa(limit+1)
 	var q string
 	var args []interface{}
 	switch {
@@ -269,26 +298,29 @@ func queryScopedBackups(ctx context.Context, db *sql.DB, vmID string) ([]vmBacku
 	}
 	rows, err := db.QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, isAdmin, err
+		return nil, isAdmin, false, err
 	}
 	defer rows.Close()
-	out := []vmBackup{}
+	out = []vmBackup{}
 	for rows.Next() {
 		b, err := scanVMBackup(rows)
 		if err != nil {
-			return nil, isAdmin, err
+			return nil, isAdmin, false, err
 		}
 		out = append(out, b)
 	}
-	return out, isAdmin, rows.Err()
+	if len(out) > limit {
+		out, truncated = out[:limit], true
+	}
+	return out, isAdmin, truncated, rows.Err()
 }
 
-func writeBackupList(w http.ResponseWriter, backups []vmBackup, isAdmin bool) {
+func writeBackupList(w http.ResponseWriter, backups []vmBackup, isAdmin bool, limit int, truncated bool) {
 	views := make([]map[string]interface{}, 0, len(backups))
 	for _, b := range backups {
 		views = append(views, b.view(isAdmin))
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"backups": views})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"backups": views, "limit": limit, "truncated": truncated})
 }
 
 func canOperateBackups(ctx context.Context) bool {
@@ -303,9 +335,34 @@ func registerVMBackupRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.V
 		if err := failInterruptedBackups(ctx, db); err != nil {
 			logger.Warn("backup: could not fail interrupted backups", "error", err)
 		}
+		backfillBackupSidecars(ctx, db, storagePath)
 		cancel()
 	}
 	removeStalePartials(storagePath)
+
+	// POST /backups/import re-registers backup files from their sidecars,
+	// e.g. after this node's database was lost and recreated.
+	router.HandleFunc("/backups/import", func(w http.ResponseWriter, r *http.Request) {
+		if !hasAnyRole(r.Context(), "admin", "super-admin") {
+			writeJSONError(w, http.StatusForbidden, "insufficient permissions")
+			return
+		}
+		if db == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "database unavailable")
+			return
+		}
+		// Every unknown file is re-hashed before it is registered.
+		extendWriteDeadline(w, backupTimeout)
+		ctx, cancel := context.WithTimeout(r.Context(), backupTimeout)
+		defer cancel()
+		res, err := importBackups(ctx, db, storagePath)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "backup import failed")
+			logger.Error("backup import", "error", err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}).Methods(http.MethodPost)
 
 	router.HandleFunc("/vms/{id}/backups", func(w http.ResponseWriter, r *http.Request) {
 		if !canOperateBackups(r.Context()) {
@@ -372,21 +429,23 @@ func registerVMBackupRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.V
 			writeJSONError(w, http.StatusNotFound, "vm not found")
 			return
 		}
-		backups, isAdmin, err := queryScopedBackups(r.Context(), db, parsed.String())
+		limit := backupListLimit(r)
+		backups, isAdmin, truncated, err := queryScopedBackups(r.Context(), db, parsed.String(), limit)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "failed to query backups")
 			return
 		}
-		writeBackupList(w, backups, isAdmin)
+		writeBackupList(w, backups, isAdmin, limit, truncated)
 	}).Methods(http.MethodGet)
 
 	router.HandleFunc("/backups", func(w http.ResponseWriter, r *http.Request) {
-		backups, isAdmin, err := queryScopedBackups(r.Context(), db, "")
+		limit := backupListLimit(r)
+		backups, isAdmin, truncated, err := queryScopedBackups(r.Context(), db, "", limit)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "failed to query backups")
 			return
 		}
-		writeBackupList(w, backups, isAdmin)
+		writeBackupList(w, backups, isAdmin, limit, truncated)
 	}).Methods(http.MethodGet)
 
 	router.HandleFunc("/backups/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -409,6 +468,9 @@ func registerVMBackupRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.V
 		}
 		var body struct {
 			Name string `json:"name"`
+			// NodeID picks the node the VM is restored on: empty or this
+			// node restores here; a registered peer gets the file streamed.
+			NodeID string `json:"node_id"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid request body")
@@ -444,22 +506,34 @@ func registerVMBackupRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.V
 			writeJSONError(w, http.StatusServiceUnavailable, "vm manager unavailable")
 			return
 		}
+		userID, _ := r.Context().Value("user_id").(string)
+		orgClaim, _ := r.Context().Value("organization_id").(string)
+		if target := strings.TrimSpace(body.NodeID); target != "" && target != selfNodeID() {
+			extendWriteDeadline(w, backupTransferTimeout()+vmCreateTimeout())
+			out, err := restoreBackupOnPeer(r.Context(), vmManager, b, target, body.Name, userID, orgLabelForVM(orgClaim))
+			if err != nil {
+				logger.Warn("backup: cross-node restore failed", "backup_id", b.ID, "target", logSafe(target), "error", err)
+				writeRestoreError(w, err)
+				return
+			}
+			out["restored_from"] = b.ID
+			writeJSON(w, http.StatusCreated, out)
+			return
+		}
 		var cfg core_vm.VMConfig
 		if err := json.Unmarshal(b.VMConfig, &cfg); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "stored vm config is unreadable")
 			return
 		}
-		userID, _ := r.Context().Value("user_id").(string)
-		orgClaim, _ := r.Context().Value("organization_id").(string)
 		spec := clusterCreateSpec{
 			Name: body.Name, VCPUs: cfg.VCPUs, CPUShares: cfg.CPUShares, MemoryMB: cfg.MemoryMB,
-			DiskSizeGB: cfg.DiskSizeGB, Image: b.Path,
+			DiskSizeGB: cfg.DiskSizeGB, TrustedImagePath: b.Path,
 			OwnerID: userID, OrganizationID: orgLabelForVM(orgClaim),
 		}
 		extendWriteDeadline(w, vmCreateTimeout())
 		ctx, cancel := context.WithTimeout(r.Context(), vmCreateTimeout())
 		defer cancel()
-		vmID, state, err := createVMLocal(ctx, db, vmManager, spec)
+		vmID, state, err := restoreCreateVM(ctx, db, vmManager, spec)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to restore VM: %v", err))
 			return
@@ -496,6 +570,9 @@ func registerVMBackupRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.V
 		if err := os.Remove(b.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			writeJSONError(w, http.StatusInternalServerError, "failed to remove backup file")
 			return
+		}
+		if err := os.Remove(backupSidecarPath(storagePath, b.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logger.Warn("backup: remove sidecar", "backup_id", b.ID, "error", err)
 		}
 		if _, err := db.ExecContext(r.Context(), `DELETE FROM vm_backups WHERE id = $1`, b.ID); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "failed to delete backup")

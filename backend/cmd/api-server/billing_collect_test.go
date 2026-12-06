@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -290,5 +291,75 @@ func TestRegisterBillingInternalRoutesSecretGate(t *testing.T) {
 	}
 	if body.NextAfter != 7 {
 		t.Fatalf("next_after = %d, want 7", body.NextAfter)
+	}
+}
+
+// TestValidateCollectedEvent (SecBackend LD2): a peer is another machine, so
+// an imported event must look like one this node would have recorded.
+func TestValidateCollectedEvent(t *testing.T) {
+	good := collected(1, defaultOrganizationID, "vcpu_seconds", 60)
+	if err := validateCollectedEvent(good); err != nil {
+		t.Fatalf("valid event refused: %v", err)
+	}
+	for _, unit := range []struct{ evtype, unit string }{
+		{"job_seconds", "seconds"}, {"egress_bytes", "bytes"}, {"migration", "count"},
+	} {
+		ev := good
+		ev.EventType, ev.Unit = unit.evtype, unit.unit
+		if err := validateCollectedEvent(ev); err != nil {
+			t.Fatalf("%s/%s refused: %v", unit.evtype, unit.unit, err)
+		}
+	}
+	bad := map[string]func(*collectedUsageEvent){
+		"negative quantity": func(e *collectedUsageEvent) { e.Quantity = -3600 },
+		"zero quantity":     func(e *collectedUsageEvent) { e.Quantity = 0 },
+		"NaN quantity":      func(e *collectedUsageEvent) { e.Quantity = math.NaN() },
+		"infinite quantity": func(e *collectedUsageEvent) { e.Quantity = math.Inf(1) },
+		"huge quantity":     func(e *collectedUsageEvent) { e.Quantity = 1e18 },
+		"unknown type":      func(e *collectedUsageEvent) { e.EventType = "gpu_seconds" },
+		"wrong unit":        func(e *collectedUsageEvent) { e.Unit = "bytes" },
+		"bad vm id":         func(e *collectedUsageEvent) { e.VMID = "not-a-uuid" },
+		"bad job id":        func(e *collectedUsageEvent) { e.JobID = "x'); DROP" },
+		"no timestamp":      func(e *collectedUsageEvent) { e.OccurredAt = time.Time{} },
+		"no id":             func(e *collectedUsageEvent) { e.ID = 0 },
+	}
+	for name, mutate := range bad {
+		ev := good
+		mutate(&ev)
+		if err := validateCollectedEvent(ev); err == nil {
+			t.Fatalf("%s accepted", name)
+		}
+	}
+}
+
+// TestCollectPeerUsageSkipsInvalidEvents: a refused event is counted and
+// named, never inserted, and the valid events around it still import.
+func TestCollectPeerUsageSkipsInvalidEvents(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+	events := []collectedUsageEvent{
+		collected(10, defaultOrganizationID, "vcpu_seconds", -3600),
+		collected(11, defaultOrganizationID, "vcpu_seconds", 60),
+		collected(12, defaultOrganizationID, "bitcoin_mined", 1),
+	}
+	srv := peerUsageServer(t, events, "s3cret")
+	defer srv.Close()
+	t.Setenv("NOVACRON_MIGRATION_SECRET", "s3cret")
+	mock.ExpectQuery("SELECT COALESCE\\(MAX\\(origin_event_id\\), 0\\) FROM usage_events").
+		WithArgs("peer").WillReturnRows(sqlmock.NewRows([]string{"max"}).AddRow(0))
+	mock.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+	mock.ExpectExec("INSERT INTO usage_events").
+		WithArgs(defaultOrganizationID, "vcpu_seconds", "", "", "", "", 60.0, "vcpu_seconds", sqlmock.AnyArg(), sqlmock.AnyArg(), "peer", int64(11)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	res := collectPeerUsage(context.Background(), db, map[string]string{"peer": peerAddr(srv)})["peer"]
+	if res.Error != "" || res.Imported != 1 || res.Skipped != 2 || len(res.Rejected) != 2 {
+		t.Fatalf("result = %+v, want 1 imported and 2 skipped", res)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("expectations: %v", err)
 	}
 }

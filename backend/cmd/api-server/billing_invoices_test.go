@@ -4,10 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"regexp"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -22,10 +23,10 @@ func TestCentsFor(t *testing.T) {
 		qty, price float64
 		want       int64
 	}{
-		{1, 0.01, 1},          // exactly one cent
-		{1, 0.014, 1},         // rounds down
-		{1, 0.015, 2},         // rounds up at half cent
-		{1, 0.025, 3},         // rounds up at half cent
+		{1, 0.01, 1},            // exactly one cent
+		{1, 0.014, 1},           // rounds down
+		{1, 0.015, 2},           // rounds up at half cent
+		{1, 0.025, 3},           // rounds up at half cent
 		{3600, 0.027 / 3600, 3}, // 1 vCPU-hour at 0.027/hr
 		{0, 5, 0},
 	}
@@ -263,6 +264,7 @@ func TestGenerateInvoiceIdempotent(t *testing.T) {
 
 	// The INSERT ... ON CONFLICT DO NOTHING RETURNING id yields no rows.
 	mock.ExpectBegin()
+	expectNoOverlap(mock, "org-a", start, end)
 	mock.ExpectQuery("INSERT INTO invoices \\(id, number, organization_id").
 		WithArgs(sqlmock.AnyArg(), invoiceNumberArg{period: "202610"}, "org-a", start, end, int64(3), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}))
@@ -337,6 +339,7 @@ func TestGenerateInvoicePricesMarketplaceOrders(t *testing.T) {
 			AddRow("vcpu_seconds", vmID, 36000.0). // 10 vCPU hours at $1 = 1000 cents
 			AddRow("vcpu_seconds", "", 3600.0))    // 1 vCPU hour at the platform $0.5 = 50 cents
 	mock.ExpectBegin()
+	expectNoOverlap(mock, "org-a", start, end)
 	mock.ExpectQuery("INSERT INTO invoices \\(id, number, organization_id").
 		WithArgs(sqlmock.AnyArg(), invoiceNumberArg{period: "202610"}, "org-a", start, end, int64(1050), sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("ignored"))
@@ -355,6 +358,63 @@ func TestGenerateInvoicePricesMarketplaceOrders(t *testing.T) {
 	_, created, err := generateInvoice(context.Background(), db, "org-a", start, end, usageRates{PerVCPUHour: 0.5})
 	if err != nil || !created {
 		t.Fatalf("generate: created=%v err=%v", created, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("expectations: %v", err)
+	}
+}
+
+// expectNoOverlap expects the per-org invoice lock and an overlap check that
+// finds nothing.
+func expectNoOverlap(mock sqlmock.Sqlmock, org string, start, end time.Time) {
+	mock.ExpectExec(regexp.QuoteMeta(sqlLockOrgInvoices)).WithArgs(org).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(regexp.QuoteMeta(sqlOverlappingInvoice)).WithArgs(org, start, end).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "number"}))
+}
+
+// TestGenerateInvoiceRefusesOverlap (SecBackend M3): a window that overlaps
+// another non-void invoice of the org is refused with that invoice named,
+// before anything is inserted.
+func TestGenerateInvoiceRefusesOverlap(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+	start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 15)
+	mock.ExpectQuery("FROM marketplace_orders o").WithArgs("org-a").WillReturnRows(sqlmock.NewRows(orderPricingColumns()))
+	mock.ExpectQuery("SELECT event_type, COALESCE\\(vm_id").WithArgs("org-a", start, end).
+		WillReturnRows(sqlmock.NewRows([]string{"event_type", "resource", "sum"}).AddRow("vcpu_seconds", "", 3600.0))
+	mock.ExpectBegin()
+	mock.ExpectExec(regexp.QuoteMeta(sqlLockOrgInvoices)).WithArgs("org-a").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery(regexp.QuoteMeta(sqlOverlappingInvoice)).WithArgs("org-a", start, end).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "number"}).AddRow("inv-oct", "INV-202610-ABCDEF01"))
+	mock.ExpectRollback()
+
+	_, created, err := generateInvoice(context.Background(), db, "org-a", start, end, usageRates{PerVCPUHour: 0.5})
+	var overlap *invoiceOverlapError
+	if !errors.As(err, &overlap) || overlap.ID != "inv-oct" || overlap.Number != "INV-202610-ABCDEF01" || created {
+		t.Fatalf("generate = created %v err %v, want an overlap naming INV-202610-ABCDEF01", created, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("expectations: %v", err)
+	}
+}
+
+// TestGenerateInvoiceRejectsEmptyPeriod: end <= start is refused before any
+// query runs.
+func TestGenerateInvoiceRejectsEmptyPeriod(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+	start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	for _, end := range []time.Time{start, start.Add(-time.Hour)} {
+		if _, _, err := generateInvoice(context.Background(), db, "org-a", start, end, usageRates{}); !errors.Is(err, errInvalidInvoicePeriod) {
+			t.Fatalf("end %v: err = %v, want errInvalidInvoicePeriod", end, err)
+		}
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("expectations: %v", err)
@@ -390,5 +450,56 @@ func TestInvoiceNumber(t *testing.T) {
 	got := invoiceNumber(start, "abcdef01-2345-6789-abcd-ef0123456789")
 	if got != "INV-202610-ABCDEF01" {
 		t.Fatalf("invoiceNumber = %q, want INV-202610-ABCDEF01", got)
+	}
+}
+
+// TestInvoiceListPaged: the list reads limit+1 rows at the requested offset,
+// reports has_more from the extra row, and a failed query is a 500, not an
+// empty 200.
+func TestInvoiceListPaged(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+	now := time.Now().UTC()
+	rows := sqlmock.NewRows(invoiceColumns())
+	for _, id := range []string{"inv-3", "inv-2", "inv-1"} {
+		rows.AddRow(id, "INV-"+id, "org-a", now, now, "usd", 100, "open", "", "", "", now, nil)
+	}
+	mock.ExpectQuery("SELECT organization_id FROM users").WithArgs("user-1").
+		WillReturnRows(sqlmock.NewRows([]string{"organization_id"}).AddRow("org-a"))
+	mock.ExpectQuery(`FROM invoices WHERE 1=1 AND organization_id = \$1 ORDER BY issued_at DESC, id DESC LIMIT \$2 OFFSET \$3`).
+		WithArgs("org-a", 3, 4).WillReturnRows(rows)
+	mock.ExpectQuery("SELECT organization_id FROM users").WithArgs("user-1").
+		WillReturnRows(sqlmock.NewRows([]string{"organization_id"}).AddRow("org-a"))
+	mock.ExpectQuery(`FROM invoices WHERE 1=1 AND organization_id = \$1 ORDER BY`).
+		WillReturnError(errors.New("connection reset"))
+
+	router := newInvoiceRouter(t, db, "operator", "user-1")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/billing/invoices?limit=2&offset=4", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d (%s)", w.Code, w.Body.String())
+	}
+	body := invoiceJSON(t, w)
+	list, _ := body["invoices"].([]interface{})
+	if len(list) != 2 || body["has_more"] != true || body["limit"] != float64(2) || body["offset"] != float64(4) {
+		t.Fatalf("page = %v", body)
+	}
+
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/billing/invoices", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("failed query: status = %d, want 500 (%s)", w.Code, w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/billing/invoices?limit=501", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("limit=501: status = %d, want 400", w.Code)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("expectations: %v", err)
 	}
 }

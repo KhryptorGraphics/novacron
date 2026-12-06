@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -42,20 +43,20 @@ func fakeStripe(t *testing.T, wantBearer string, wantFields map[string]string, r
 
 func TestCreateCheckoutSessionAgainstFakeStripe(t *testing.T) {
 	srv := fakeStripe(t, "sk_test_123", map[string]string{
-		"mode":                                  "payment",
-		"client_reference_id":                   "inv-1",
-		"metadata[invoice_id]":                  "inv-1",
-		"success_url":                           "http://app/billing?invoice=inv-1&paid=1",
-		"cancel_url":                            "http://app/billing?invoice=inv-1",
-		"line_items[0][quantity]":               "1",
-		"line_items[0][price_data][currency]":   "usd",
-		"line_items[0][price_data][unit_amount]": "1234",
+		"mode":                                          "payment",
+		"client_reference_id":                           "inv-1",
+		"metadata[invoice_id]":                          "inv-1",
+		"success_url":                                   "http://app/billing?invoice=inv-1&paid=1",
+		"cancel_url":                                    "http://app/billing?invoice=inv-1",
+		"line_items[0][quantity]":                       "1",
+		"line_items[0][price_data][currency]":           "usd",
+		"line_items[0][price_data][unit_amount]":        "1234",
 		"line_items[0][price_data][product_data][name]": "NovaCron invoice INV-202610-ABCDEF01",
 	}, `{"id":"cs_test_9","url":"https://checkout.stripe.com/pay/cs_test_9"}`)
 	defer srv.Close()
 
 	cfg := stripeConfig{SecretKey: "sk_test_123", APIBase: srv.URL}
-	id, u, err := cfg.createCheckoutSession(context.Background(), "inv-1", "INV-202610-ABCDEF01", 1234,
+	id, u, err := cfg.createCheckoutSession(context.Background(), "inv-1", "INV-202610-ABCDEF01", "usd", 1234,
 		"http://app/billing?invoice=inv-1&paid=1", "http://app/billing?invoice=inv-1")
 	if err != nil {
 		t.Fatalf("checkout: %v", err)
@@ -73,7 +74,7 @@ func TestStripeErrorSurfacesMessage(t *testing.T) {
 	defer srv.Close()
 
 	cfg := stripeConfig{SecretKey: "sk", APIBase: srv.URL}
-	_, _, err := cfg.createCheckoutSession(context.Background(), "i", "n", 1, "s", "c")
+	_, _, err := cfg.createCheckoutSession(context.Background(), "i", "n", "usd", 1, "s", "c")
 	if err == nil || !strings.Contains(err.Error(), "no such price") {
 		t.Fatalf("err = %v, want Stripe's message", err)
 	}
@@ -105,8 +106,45 @@ func TestVerifyStripeSignature(t *testing.T) {
 	}
 }
 
-// TestStripeWebhookMarksPaid: a verified completed session marks an open
-// invoice paid; a void one is left alone (the UPDATE is status='open'-guarded).
+// postSignedWebhook posts event to the webhook with a valid signature and
+// returns the status code.
+func postSignedWebhook(t *testing.T, baseURL, secret string, event map[string]interface{}) int {
+	t.Helper()
+	body, _ := json.Marshal(event)
+	ts := time.Now().Unix()
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(append([]byte(fmt.Sprintf("%d.", ts)), body...))
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/webhooks/stripe", strings.NewReader(string(body)))
+	req.Header.Set("Stripe-Signature", fmt.Sprintf("t=%d,v1=%s", ts, hex.EncodeToString(mac.Sum(nil))))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("post webhook: %v", err)
+	}
+	resp.Body.Close()
+	return resp.StatusCode
+}
+
+// checkoutCompleted is a checkout.session.completed event.
+func checkoutCompleted(invoiceID, sessionID string, amountTotal int64, currency string) map[string]interface{} {
+	return map[string]interface{}{
+		"type": "checkout.session.completed",
+		"data": map[string]interface{}{
+			"object": map[string]interface{}{
+				"id":                  sessionID,
+				"payment_status":      "paid",
+				"client_reference_id": invoiceID,
+				"amount_total":        amountTotal,
+				"currency":            currency,
+			},
+		},
+	}
+}
+
+const webhookInvoiceID = "00000000-0000-0000-0000-00000000c0de"
+
+// TestStripeWebhookMarksPaid: a verified completed session settles the
+// invoice only through the guarded UPDATE, which carries the session id,
+// amount and currency the invoice must match.
 func TestStripeWebhookMarksPaid(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
@@ -115,8 +153,8 @@ func TestStripeWebhookMarksPaid(t *testing.T) {
 	defer db.Close()
 	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_test")
 
-	mock.ExpectExec("UPDATE invoices SET status='paid'").
-		WithArgs("inv-1", "cs_test_9").
+	mock.ExpectExec(regexp.QuoteMeta(sqlMarkInvoicePaidByCheckout)).
+		WithArgs(webhookInvoiceID, "cs_test_9", int64(1234), "usd").
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	router := mux.NewRouter()
@@ -124,34 +162,109 @@ func TestStripeWebhookMarksPaid(t *testing.T) {
 	srv := httptest.NewServer(router)
 	defer srv.Close()
 
-	event := map[string]interface{}{
-		"type": "checkout.session.completed",
-		"data": map[string]interface{}{
-			"object": map[string]interface{}{
-				"id":                   "cs_test_9",
-				"payment_status":       "paid",
-				"client_reference_id":  "inv-1",
-			},
-		},
-	}
-	body, _ := json.Marshal(event)
-	ts := time.Now().Unix()
-	mac := hmac.New(sha256.New, []byte("whsec_test"))
-	mac.Write(append([]byte(fmt.Sprintf("%d.", ts)), body...))
-	header := fmt.Sprintf("t=%d,v1=%s", ts, hex.EncodeToString(mac.Sum(nil)))
-
-	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/webhooks/stripe", strings.NewReader(string(body)))
-	req.Header.Set("Stripe-Signature", header)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("post: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	if code := postSignedWebhook(t, srv.URL, "whsec_test", checkoutCompleted(webhookInvoiceID, "cs_test_9", 1234, "usd")); code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", code)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("expectations: %v", err)
+	}
+}
+
+// TestStripeWebhookIgnoresUnusableEvents: an event without amount_total or
+// currency, or whose client_reference_id is not an invoice id, touches no
+// row and still answers 200 so Stripe stops retrying it.
+func TestStripeWebhookIgnoresUnusableEvents(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+	t.Setenv("STRIPE_WEBHOOK_SECRET", "whsec_test")
+	router := mux.NewRouter()
+	registerStripeWebhook(router, db)
+	srv := httptest.NewServer(router)
+	defer srv.Close()
+
+	noAmount := checkoutCompleted(webhookInvoiceID, "cs_test_9", 0, "usd")
+	delete(noAmount["data"].(map[string]interface{})["object"].(map[string]interface{}), "amount_total")
+	for name, ev := range map[string]map[string]interface{}{
+		"no amount":      noAmount,
+		"no currency":    checkoutCompleted(webhookInvoiceID, "cs_test_9", 1234, ""),
+		"not an invoice": checkoutCompleted("inv-1", "cs_test_9", 1234, "usd"),
+		"no session id":  checkoutCompleted(webhookInvoiceID, "", 1234, "usd"),
+	} {
+		if code := postSignedWebhook(t, srv.URL, "whsec_test", ev); code != http.StatusOK {
+			t.Fatalf("%s: status = %d, want 200", name, code)
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("an unusable event reached the database: %v", err)
+	}
+}
+
+// TestCreateCheckoutSessionRejectsNonHTTPSURL: a session URL that is not
+// https is refused before the pay route could store and redirect to it.
+func TestCreateCheckoutSessionRejectsNonHTTPSURL(t *testing.T) {
+	for _, u := range []string{"http://checkout.example/pay", "javascript:alert(1)", "https:///nohost", "//evil.example/x"} {
+		reply, _ := json.Marshal(map[string]string{"id": "cs_1", "url": u})
+		srv := fakeStripe(t, "sk", nil, string(reply))
+		cfg := stripeConfig{SecretKey: "sk", APIBase: srv.URL}
+		_, _, err := cfg.createCheckoutSession(context.Background(), "i", "n", "usd", 1, "s", "c")
+		srv.Close()
+		if err == nil || !strings.Contains(err.Error(), "not https") {
+			t.Fatalf("url %q: err = %v, want a not-https refusal", u, err)
+		}
+	}
+}
+
+// TestCreateTransferSendsPayoutIdempotencyKey: every transfer attempt for a
+// payout carries Idempotency-Key payout-<id>, so Stripe returns the first
+// transfer to a retry instead of making a second one.
+func TestCreateTransferSendsPayoutIdempotencyKey(t *testing.T) {
+	var keys []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		keys = append(keys, r.Header.Get("Idempotency-Key"))
+		_ = r.ParseForm()
+		if r.PostForm.Get("transfer_group") != "p-1" || r.PostForm.Get("amount") != "880" {
+			t.Errorf("transfer form = %v", r.PostForm)
+		}
+		fmt.Fprint(w, `{"id":"tr_1"}`)
+	}))
+	defer srv.Close()
+	cfg := stripeConfig{SecretKey: "sk", APIBase: srv.URL}
+	for range 2 {
+		if id, err := cfg.createTransfer(context.Background(), 880, "acct_1", "p-1"); err != nil || id != "tr_1" {
+			t.Fatalf("transfer = %q %v", id, err)
+		}
+	}
+	if len(keys) != 2 || keys[0] != "payout-p-1" || keys[1] != "payout-p-1" {
+		t.Fatalf("Idempotency-Key headers = %q, want payout-p-1 twice", keys)
+	}
+}
+
+// TestFindTransferByGroup reads the first transfer of a transfer_group and
+// reports none for an empty list.
+func TestFindTransferByGroup(t *testing.T) {
+	var query string
+	reply := `{"object":"list","data":[{"id":"tr_9"}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/transfers" {
+			t.Errorf("request = %s %s", r.Method, r.URL.Path)
+		}
+		query = r.URL.RawQuery
+		fmt.Fprint(w, reply)
+	}))
+	defer srv.Close()
+	cfg := stripeConfig{SecretKey: "sk", APIBase: srv.URL}
+	if id, err := cfg.findTransferByGroup(context.Background(), "p-1"); err != nil || id != "tr_9" {
+		t.Fatalf("find = %q %v, want tr_9", id, err)
+	}
+	if !strings.Contains(query, "transfer_group=p-1") {
+		t.Fatalf("query = %q, want transfer_group=p-1", query)
+	}
+	reply = `{"object":"list","data":[]}`
+	if id, err := cfg.findTransferByGroup(context.Background(), "p-1"); err != nil || id != "" {
+		t.Fatalf("find on empty list = %q %v, want none", id, err)
 	}
 }
 
@@ -191,7 +304,7 @@ func TestStripeAgainstStripeMock(t *testing.T) {
 	}
 	cfg := stripeConfig{SecretKey: "sk_test_00000000000000", APIBase: base}
 
-	id, u, err := cfg.createCheckoutSession(context.Background(), "inv-mock", "INV-MOCK", 1234,
+	id, u, err := cfg.createCheckoutSession(context.Background(), "inv-mock", "INV-MOCK", "usd", 1234,
 		"https://example.com/s", "https://example.com/c")
 	if err != nil {
 		t.Fatalf("checkout against stripe-mock: %v", err)
@@ -200,12 +313,19 @@ func TestStripeAgainstStripeMock(t *testing.T) {
 		t.Fatalf("stripe-mock returned %q/%q", id, u)
 	}
 
+	if status, err := cfg.checkoutSessionStatus(context.Background(), id); err != nil || status == "" {
+		t.Fatalf("session status against stripe-mock = %q %v", status, err)
+	}
+
 	tID, err := cfg.createTransfer(context.Background(), 100, "acct_mock", "grp-1")
 	if err != nil {
 		t.Fatalf("transfer against stripe-mock: %v", err)
 	}
 	if tID == "" {
 		t.Fatal("stripe-mock returned an empty transfer id")
+	}
+	if _, err := cfg.findTransferByGroup(context.Background(), "grp-1"); err != nil {
+		t.Fatalf("transfer list against stripe-mock: %v", err)
 	}
 }
 

@@ -25,7 +25,9 @@ func ackRequest(t *testing.T, store *alertStore, id, role string) *httptest.Resp
 
 func TestAcknowledgeAlertHandler(t *testing.T) {
 	store := newAlertStore(10)
-	stored := store.add(storedAlert{Type: "security_alert", Data: map[string]interface{}{"title": "t"}, Timestamp: time.Now()})
+	// A tenant alert of the unattributed scope, which ackRequest's claim-less
+	// callers share.
+	stored := store.add(storedAlert{Type: "security_alert", Data: map[string]interface{}{"title": "t"}, Timestamp: time.Now(), audience: alertAudience{tenant: true}})
 	if stored.ID == "" {
 		t.Fatal("add did not assign an id")
 	}

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -169,6 +170,8 @@ func newBackupMock(t *testing.T) (*sql.DB, sqlmock.Sqlmock) {
 	// Registration fails this node's interrupted backups.
 	mock.ExpectExec(`UPDATE vm_backups SET status = 'failed', error = 'interrupted by restart' WHERE status = 'running' AND node_id = \$1`).
 		WithArgs(selfNodeID()).WillReturnResult(sqlmock.NewResult(0, 0))
+	// ... and writes the sidecars its completed backups lack.
+	expectSidecarBackfill(mock, sqlmock.NewRows([]string{"id"}))
 	return db, mock
 }
 
@@ -327,7 +330,7 @@ func TestVMBackupsReadScope(t *testing.T) {
 	})
 	t.Run("list is filtered by the caller's organization", func(t *testing.T) {
 		db, mock := newBackupMock(t)
-		mock.ExpectQuery(`FROM vm_backups WHERE organization_id = \$1 ORDER BY created_at DESC`).
+		mock.ExpectQuery(`FROM vm_backups WHERE organization_id = \$1 ORDER BY created_at DESC, id DESC LIMIT 1001$`).
 			WithArgs(backupOrgA).WillReturnRows(backupRow(backupOrgA, selfNodeID(), "completed", "/x"))
 		router, authMgr := newBackupRouter(t, db, nil, t.TempDir())
 		rec := doBackupRequest(t, router, orgScopeToken(t, authMgr, "u-1", backupOrgA, "viewer"), http.MethodGet, "/api/backups", nil)
@@ -343,7 +346,7 @@ func TestVMBackupsReadScope(t *testing.T) {
 	})
 	t.Run("per-VM list for a claimless caller sees unattributed rows only", func(t *testing.T) {
 		db, mock := newBackupMock(t)
-		mock.ExpectQuery(`FROM vm_backups WHERE vm_id = \$1 AND organization_id IS NULL ORDER BY created_at DESC`).
+		mock.ExpectQuery(`FROM vm_backups WHERE vm_id = \$1 AND organization_id IS NULL ORDER BY created_at DESC, id DESC LIMIT 1001$`).
 			WithArgs(backupVMID).WillReturnRows(sqlmock.NewRows(nil))
 		router, authMgr := newBackupRouter(t, db, nil, t.TempDir())
 		rec := doBackupRequest(t, router, orgScopeToken(t, authMgr, "u-1", "legacy", "viewer"), http.MethodGet, "/api/vms/"+backupVMID+"/backups", nil)
@@ -352,6 +355,41 @@ func TestVMBackupsReadScope(t *testing.T) {
 		}
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Fatal(err)
+		}
+	})
+	t.Run("list is bounded by ?limit= and reports truncation", func(t *testing.T) {
+		for _, tc := range []struct {
+			query     string
+			sqlLimit  string
+			rows      int
+			wantLen   int
+			truncated bool
+		}{
+			{query: "?limit=2", sqlLimit: "3", rows: 3, wantLen: 2, truncated: true},
+			{query: "?limit=2", sqlLimit: "3", rows: 2, wantLen: 2, truncated: false},
+			{query: "?limit=0", sqlLimit: "1001", rows: 1, wantLen: 1, truncated: false},
+			{query: "?limit=10001", sqlLimit: "1001", rows: 1, wantLen: 1, truncated: false},
+		} {
+			db, mock := newBackupMock(t)
+			rows := sqlmock.NewRows([]string{"id", "vm_id", "vm_name", "organization_id", "node_id", "path", "size_bytes", "sha256", "vm_config", "status", "error", "created_at", "completed_at"})
+			for i := 0; i < tc.rows; i++ {
+				rows.AddRow(fmt.Sprintf("dddddddd-4444-4444-4444-%012d", i), backupVMID, "web-01", backupOrgA, selfNodeID(), "/x", int64(1), "ab", []byte(`{}`), "completed", "", time.Now(), nil)
+			}
+			mock.ExpectQuery(`FROM vm_backups WHERE organization_id = \$1 ORDER BY created_at DESC, id DESC LIMIT ` + tc.sqlLimit + `$`).
+				WithArgs(backupOrgA).WillReturnRows(rows)
+			router, authMgr := newBackupRouter(t, db, nil, t.TempDir())
+			rec := doBackupRequest(t, router, orgScopeToken(t, authMgr, "u-1", backupOrgA, "viewer"), http.MethodGet, "/api/backups"+tc.query, nil)
+			var payload struct {
+				Backups   []map[string]interface{} `json:"backups"`
+				Truncated bool                     `json:"truncated"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil || rec.Code != http.StatusOK ||
+				len(payload.Backups) != tc.wantLen || payload.Truncated != tc.truncated {
+				t.Fatalf("%s with %d rows: got %d body=%s", tc.query, tc.rows, rec.Code, rec.Body.String())
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatalf("%s: %v", tc.query, err)
+			}
 		}
 	})
 }
@@ -600,6 +638,11 @@ func TestVMBackupsDBLifecycle(t *testing.T) {
 	}
 	if got := listBackups(t, router, admin, "/api/backups"); len(got) != 2 || got[0]["path"] == nil {
 		t.Fatalf("admin list: %v", got)
+	}
+	// The bounded statement runs on postgres: one row of two, truncated.
+	rec = doBackupRequest(t, router, admin, http.MethodGet, "/api/backups?limit=1", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"truncated":true`) || len(listBackups(t, router, admin, "/api/backups?limit=1")) != 1 {
+		t.Fatalf("limited admin list: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// Delete removes the file and the row.

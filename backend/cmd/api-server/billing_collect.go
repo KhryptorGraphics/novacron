@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -47,10 +48,57 @@ type collectedUsageEvent struct {
 	OccurredAt     time.Time              `json:"occurred_at"`
 }
 
-// peerCollectResult reports one peer's collection outcome.
+// peerCollectResult reports one peer's collection outcome. Skipped counts the
+// events refused by validateCollectedEvent; Rejected names the first few.
 type peerCollectResult struct {
-	Imported int    `json:"imported"`
-	Error    string `json:"error,omitempty"`
+	Imported int      `json:"imported"`
+	Skipped  int      `json:"skipped,omitempty"`
+	Rejected []string `json:"rejected,omitempty"`
+	Error    string   `json:"error,omitempty"`
+}
+
+// maxRejectedReported bounds peerCollectResult.Rejected.
+const maxRejectedReported = 20
+
+// collectedEventUnits is every usage event type this fabric records (see the
+// recordUsageEvent call sites) with the unit it is recorded in. A peer is
+// another machine: anything else it sends is refused rather than billed.
+var collectedEventUnits = map[string]string{
+	"vcpu_seconds": "vcpu_seconds",
+	"job_seconds":  "seconds",
+	"egress_bytes": "bytes",
+	"migration":    "count",
+}
+
+// maxCollectedQuantity bounds one imported event (1e15 bytes is a petabyte;
+// 1e15 seconds is millions of years), keeping invoice cents far from int64
+// overflow.
+const maxCollectedQuantity = 1e15
+
+// validateCollectedEvent refuses an imported event this node would not have
+// recorded itself: an unknown event type or unit, a quantity that is not a
+// finite positive number within bounds (a negative one would break
+// invoices.total_cents >= 0 and abort invoice generation), a malformed VM or
+// job id, or a missing id or timestamp.
+func validateCollectedEvent(ev collectedUsageEvent) error {
+	unit, known := collectedEventUnits[ev.EventType]
+	switch {
+	case ev.ID <= 0:
+		return fmt.Errorf("event id %d is not positive", ev.ID)
+	case !known:
+		return fmt.Errorf("unknown event type %q", ev.EventType)
+	case ev.Unit != unit:
+		return fmt.Errorf("unit %q is not %q for %s", ev.Unit, unit, ev.EventType)
+	case math.IsNaN(ev.Quantity) || math.IsInf(ev.Quantity, 0) || ev.Quantity <= 0 || ev.Quantity > maxCollectedQuantity:
+		return fmt.Errorf("quantity %v is not a positive finite number up to %g", ev.Quantity, float64(maxCollectedQuantity))
+	case ev.VMID != "" && !isUUID(ev.VMID):
+		return fmt.Errorf("vm_id is not a uuid")
+	case ev.JobID != "" && !isUUID(ev.JobID):
+		return fmt.Errorf("job_id is not a uuid")
+	case ev.OccurredAt.IsZero():
+		return fmt.Errorf("occurred_at is missing")
+	}
+	return nil
 }
 
 // registerBillingInternalRoutes mounts the node-to-node usage read endpoint on
@@ -198,9 +246,9 @@ func fetchPeerUsagePage(ctx context.Context, nodeID, addr string, after int64) (
 		return nil, 0, fmt.Errorf("fetch usage from %s: %s: %s", addr, resp.Status, strings.TrimSpace(string(b)))
 	}
 	var page struct {
-		NodeID     string                   `json:"node_id"`
-		Events     []collectedUsageEvent    `json:"events"`
-		NextAfter  int64                    `json:"next_after"`
+		NodeID    string                `json:"node_id"`
+		Events    []collectedUsageEvent `json:"events"`
+		NextAfter int64                 `json:"next_after"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
 		return nil, 0, fmt.Errorf("decode usage page from %s: %w", addr, err)
@@ -234,6 +282,13 @@ func collectPeerUsage(ctx context.Context, db *sql.DB, peers map[string]string) 
 				break
 			}
 			for _, ev := range events {
+				if err := validateCollectedEvent(ev); err != nil {
+					res.Skipped++
+					if len(res.Rejected) < maxRejectedReported {
+						res.Rejected = append(res.Rejected, fmt.Sprintf("event %d: %v", ev.ID, err))
+					}
+					continue
+				}
 				n, err := importCollectedEvent(ctx, db, nodeID, ev)
 				if err != nil {
 					if res.Error == "" {

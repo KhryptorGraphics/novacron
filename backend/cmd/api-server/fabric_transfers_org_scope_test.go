@@ -107,7 +107,7 @@ func TestTransferPostDeniesCrossOrg(t *testing.T) {
 			"vm_id":       vmID,
 			"target_node": "node-B",
 		})))
-	req.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgB, "viewer"))
+	req.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgB, "operator"))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	const notFoundBody = "{\"error\":\"vm not found on this node\"}\n"
@@ -171,7 +171,7 @@ func TestTransferPostSameOrg(t *testing.T) {
 			"vm_id":       vmID,
 			"target_node": "node-B",
 		})))
-	req.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgA, "viewer"))
+	req.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgA, "operator"))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusAccepted {
@@ -265,7 +265,7 @@ func TestTransferPostMissingVMFailsClosed(t *testing.T) {
 			"vm_id":       vmID,
 			"target_node": "node-B",
 		})))
-	req.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgA, "viewer"))
+	req.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgA, "operator"))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	const notFoundBody = "{\"error\":\"vm not found on this node\"}\n"
@@ -471,5 +471,34 @@ func TestTransferAdminSeesAll(t *testing.T) {
 	}
 	if strings.Contains(detailRec.Body.String(), orgA) || strings.Contains(detailRec.Body.String(), "organization_id") || strings.Contains(detailRec.Body.String(), "OrganizationID") {
 		t.Fatalf("admin detail must not expose internal organization data: %s", detailRec.Body.String())
+	}
+}
+
+// TestTransferPostRequiresOperator: admitting a transfer moves a guest, so a
+// viewer of the VM's own organization is refused before any lookup.
+func TestTransferPostRequiresOperator(t *testing.T) {
+	cleanup := setupTransferStore(t)
+	defer cleanup()
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+	router, authMgr := newTransferRouter(t, db)
+	req := httptest.NewRequest(http.MethodPost, "/api/transfers",
+		bytes.NewReader(marshalBody(t, map[string]interface{}{
+			"kind": "migration", "vm_id": "11111111-1111-1111-1111-111111111111", "target_node": "node-B",
+		})))
+	req.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", "22222222-2222-2222-2222-222222222222", "viewer"))
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("viewer POST /transfers: status %d body=%s, want 403", rec.Code, rec.Body.String())
+	}
+	if len(transfers.list()) != 0 {
+		t.Fatal("a refused POST created a transfer")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("database touched for a viewer: %v", err)
 	}
 }

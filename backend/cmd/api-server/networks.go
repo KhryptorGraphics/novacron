@@ -9,9 +9,16 @@ package main
 // primary NIC bridged onto it, recorded in vms.network_id, which blocks
 // deleting a network that still has VMs.
 //
-//	GET    /networks       any authenticated caller (vm_count is org-scoped)
+// Tenancy (000024_networks_tenancy): every network belongs to one
+// organization; an admin may mark it shared. A VM attaches only to a network
+// of its own organization or a shared one, and the catalog lists only those
+// to non-admins (admins see every network). Networks that existed before
+// 000024 belong to the default organization and are not shared.
+//
+//	GET    /networks       any authenticated caller (own org's + shared)
 //	POST   /networks       admin / super-admin
-//	GET    /networks/{id}  any authenticated caller
+//	GET    /networks/{id}  any authenticated caller (404 outside the scope)
+//	PATCH  /networks/{id}  admin / super-admin ({"shared": bool})
 //	DELETE /networks/{id}  admin / super-admin
 //
 // The catalog is node-local: each node's database lists the bridges of that
@@ -68,18 +75,21 @@ func registerNetworkRoutes(router *mux.Router, db *sql.DB, prov provision.Provis
 	router.HandleFunc("/networks", listNetworksHandler(db)).Methods(http.MethodGet)
 	router.Handle("/networks", adminOnly(createNetworkHandler(db, prov))).Methods(http.MethodPost)
 	router.HandleFunc("/networks/{id}", getNetworkHandler(db)).Methods(http.MethodGet)
+	router.Handle("/networks/{id}", adminOnly(updateNetworkSharingHandler(db))).Methods(http.MethodPatch)
 	router.Handle("/networks/{id}", adminOnly(deleteNetworkHandler(db, prov))).Methods(http.MethodDelete)
 }
 
 // networkColumns is the SELECT list scanned by scanNetwork; the vm_count
 // column is appended by networkVMCount.
-const networkColumns = `n.id, n.name, n.bridge, n.cidr::text, host(n.gateway), n.vlan_id, n.mtu, n.created_by, n.created_at, n.updated_at`
+const networkColumns = `n.id, n.name, n.bridge, n.cidr::text, host(n.gateway), n.vlan_id, n.mtu, n.organization_id::text, n.shared, n.created_by, n.created_at, n.updated_at`
 
 type networkRecord struct {
 	ID, Name, Bridge, CIDR string
 	Gateway, CreatedBy     sql.NullString
 	VLANID                 sql.NullInt64
 	MTU                    int
+	OrganizationID         string
+	Shared                 bool
 	CreatedAt, UpdatedAt   time.Time
 	VMCount                int64
 }
@@ -90,7 +100,7 @@ type rowScanner interface {
 
 func scanNetwork(row rowScanner) (networkRecord, error) {
 	var n networkRecord
-	err := row.Scan(&n.ID, &n.Name, &n.Bridge, &n.CIDR, &n.Gateway, &n.VLANID, &n.MTU, &n.CreatedBy, &n.CreatedAt, &n.UpdatedAt, &n.VMCount)
+	err := row.Scan(&n.ID, &n.Name, &n.Bridge, &n.CIDR, &n.Gateway, &n.VLANID, &n.MTU, &n.OrganizationID, &n.Shared, &n.CreatedBy, &n.CreatedAt, &n.UpdatedAt, &n.VMCount)
 	return n, err
 }
 
@@ -100,17 +110,19 @@ func (n networkRecord) JSON() map[string]interface{} {
 		vlan = n.VLANID.Int64
 	}
 	return map[string]interface{}{
-		"id":         n.ID,
-		"name":       n.Name,
-		"bridge":     n.Bridge,
-		"cidr":       n.CIDR,
-		"gateway":    nullableString(n.Gateway),
-		"vlan_id":    vlan,
-		"mtu":        n.MTU,
-		"created_by": nullableString(n.CreatedBy),
-		"vm_count":   n.VMCount,
-		"created_at": n.CreatedAt.UTC().Format(time.RFC3339),
-		"updated_at": n.UpdatedAt.UTC().Format(time.RFC3339),
+		"id":              n.ID,
+		"name":            n.Name,
+		"bridge":          n.Bridge,
+		"cidr":            n.CIDR,
+		"gateway":         nullableString(n.Gateway),
+		"vlan_id":         vlan,
+		"mtu":             n.MTU,
+		"organization_id": n.OrganizationID,
+		"shared":          n.Shared,
+		"created_by":      nullableString(n.CreatedBy),
+		"vm_count":        n.VMCount,
+		"created_at":      n.CreatedAt.UTC().Format(time.RFC3339),
+		"updated_at":      n.UpdatedAt.UTC().Format(time.RFC3339),
 	}
 }
 
@@ -135,10 +147,33 @@ func networkVMCount(ctx context.Context, argIndex int) (string, []interface{}) {
 	}
 }
 
+// networkVisibility returns the WHERE predicate limiting the catalog to the
+// caller's scope: admins see every network (empty predicate), everyone else
+// the shared networks plus those of their own organization. A claim-less or
+// legacy caller (scope "") sees only shared networks: a network always has an
+// owning organization, so there is no unattributed network to match. The
+// predicate's parameter is $argIndex.
+func networkVisibility(ctx context.Context, argIndex int) (string, []interface{}) {
+	scopeOrg, isAdmin, _ := requireOrgScope(ctx, nil, "")
+	switch {
+	case isAdmin:
+		return "", nil
+	case scopeOrg != "":
+		return fmt.Sprintf(`(n.shared OR n.organization_id = $%d)`, argIndex), []interface{}{scopeOrg}
+	default:
+		return `n.shared`, nil
+	}
+}
+
 func listNetworksHandler(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		countExpr, args := networkVMCount(r.Context(), 1)
-		rows, err := db.QueryContext(r.Context(), `SELECT `+networkColumns+`, `+countExpr+` FROM networks n ORDER BY n.created_at DESC, n.name`, args...)
+		where, visArgs := networkVisibility(r.Context(), len(args)+1)
+		if where != "" {
+			where = ` WHERE ` + where
+		}
+		args = append(args, visArgs...)
+		rows, err := db.QueryContext(r.Context(), `SELECT `+networkColumns+`, `+countExpr+` FROM networks n`+where+` ORDER BY n.created_at DESC, n.name`, args...)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "failed to query networks")
 			return
@@ -169,7 +204,13 @@ func getNetworkHandler(db *sql.DB) http.HandlerFunc {
 			return
 		}
 		countExpr, args := networkVMCount(r.Context(), 2)
-		n, err := scanNetwork(db.QueryRowContext(r.Context(), `SELECT `+networkColumns+`, `+countExpr+` FROM networks n WHERE n.id = $1`, append([]interface{}{id}, args...)...))
+		args = append([]interface{}{id}, args...)
+		where, visArgs := networkVisibility(r.Context(), len(args)+1)
+		if where != "" {
+			where = ` AND ` + where
+		}
+		args = append(args, visArgs...)
+		n, err := scanNetwork(db.QueryRowContext(r.Context(), `SELECT `+networkColumns+`, `+countExpr+` FROM networks n WHERE n.id = $1`+where, args...))
 		if errors.Is(err, sql.ErrNoRows) {
 			writeJSONError(w, http.StatusNotFound, "network not found")
 			return
@@ -193,10 +234,28 @@ func networkIDParam(r *http.Request) (string, bool) {
 }
 
 const sqlInsertNetwork = `
-	INSERT INTO networks (id, name, bridge, cidr, gateway, vlan_id, mtu, created_by, created_at, updated_at)
-	VALUES ($1, $2, $3, $4::cidr, NULLIF($5, '')::inet, $6, $7,
-		(SELECT u.id FROM users u WHERE u.id = NULLIF($8, '')::uuid), NOW(), NOW())
+	INSERT INTO networks (id, name, bridge, cidr, gateway, vlan_id, mtu, organization_id, shared, created_by, created_at, updated_at)
+	VALUES ($1, $2, $3, $4::cidr, NULLIF($5, '')::inet, $6, $7, $8::uuid, $9,
+		(SELECT u.id FROM users u WHERE u.id = NULLIF($10, '')::uuid), NOW(), NOW())
 	RETURNING created_by, created_at, updated_at`
+
+// networkOwnerOrg is the organization a new network belongs to: the body's
+// organization_id when given (it must be a uuid), else the creating admin's
+// own organization claim, else the default organization.
+func networkOwnerOrg(ctx context.Context, bodyOrg string) (string, error) {
+	if bodyOrg = strings.TrimSpace(bodyOrg); bodyOrg != "" {
+		u, err := uuid.Parse(bodyOrg)
+		if err != nil {
+			return "", fmt.Errorf("organization_id must be an organization id")
+		}
+		return u.String(), nil
+	}
+	claim, _ := ctx.Value("organization_id").(string)
+	if org := orgLabelForVM(claim); org != "" {
+		return org, nil
+	}
+	return defaultOrganizationID, nil
+}
 
 // createNetworkHandler validates the request, inserts the row and provisions
 // the bridge inside one transaction: the row commits only after the host
@@ -205,11 +264,13 @@ const sqlInsertNetwork = `
 func createNetworkHandler(db *sql.DB, prov provision.Provisioner) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Name    string `json:"name"`
-			CIDR    string `json:"cidr"`
-			Gateway string `json:"gateway"`
-			VLANID  *int   `json:"vlan_id"`
-			MTU     *int   `json:"mtu"`
+			Name           string `json:"name"`
+			CIDR           string `json:"cidr"`
+			Gateway        string `json:"gateway"`
+			VLANID         *int   `json:"vlan_id"`
+			MTU            *int   `json:"mtu"`
+			OrganizationID string `json:"organization_id"`
+			Shared         bool   `json:"shared"`
 		}
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
@@ -233,6 +294,11 @@ func createNetworkHandler(db *sql.DB, prov provision.Provisioner) http.HandlerFu
 		mtu := provision.DefaultMTU
 		if req.MTU != nil {
 			mtu = *req.MTU
+		}
+		orgID, err := networkOwnerOrg(r.Context(), req.OrganizationID)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
 		}
 		id := uuid.NewString()
 		spec, err := provision.NewSpec(id, req.CIDR, req.Gateway, vlan, mtu)
@@ -262,8 +328,9 @@ func createNetworkHandler(db *sql.DB, prov provision.Provisioner) http.HandlerFu
 		defer tx.Rollback() // no-op after Commit
 
 		n := networkRecord{ID: id, Name: name, Bridge: spec.Bridge, CIDR: spec.CIDR.String(), MTU: mtu,
-			Gateway: sql.NullString{String: gateway, Valid: gateway != ""}, VLANID: sql.NullInt64{Int64: int64(vlan), Valid: vlan != 0}}
-		err = tx.QueryRowContext(ctx, sqlInsertNetwork, id, name, spec.Bridge, n.CIDR, gateway, vlanArg, mtu, userID).
+			Gateway: sql.NullString{String: gateway, Valid: gateway != ""}, VLANID: sql.NullInt64{Int64: int64(vlan), Valid: vlan != 0},
+			OrganizationID: orgID, Shared: req.Shared}
+		err = tx.QueryRowContext(ctx, sqlInsertNetwork, id, name, spec.Bridge, n.CIDR, gateway, vlanArg, mtu, orgID, req.Shared, userID).
 			Scan(&n.CreatedBy, &n.CreatedAt, &n.UpdatedAt)
 		if err != nil {
 			switch pgErrorCode(err) {
@@ -271,6 +338,8 @@ func createNetworkHandler(db *sql.DB, prov provision.Provisioner) http.HandlerFu
 				writeJSONError(w, http.StatusConflict, fmt.Sprintf("a network named %q already exists", name))
 			case "23P01": // exclusion_violation (networks_cidr_no_overlap)
 				writeJSONError(w, http.StatusConflict, fmt.Sprintf("cidr %s overlaps an existing network", n.CIDR))
+			case "23503": // foreign_key_violation: organization_id (created_by is resolved in the INSERT)
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("organization_id %s does not name an organization", orgID))
 			default:
 				writeJSONError(w, http.StatusInternalServerError, "failed to create network")
 			}
@@ -290,6 +359,81 @@ func createNetworkHandler(db *sql.DB, prov provision.Provisioner) http.HandlerFu
 		}
 		writeJSON(w, http.StatusCreated, n.JSON())
 	}
+}
+
+// updateNetworkSharingHandler serves PATCH /networks/{id} {"shared": bool}.
+// Making a network private is refused (409 with their ids) while VMs of
+// other organizations are attached: they would stay on a segment their
+// organization may no longer use. The row lock conflicts with the FK lock a
+// concurrent VM insert takes on the network row.
+func updateNetworkSharingHandler(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := networkIDParam(r)
+		if !ok {
+			writeJSONError(w, http.StatusNotFound, "network not found")
+			return
+		}
+		var req struct {
+			Shared *bool `json:"shared"`
+		}
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
+			return
+		}
+		if req.Shared == nil {
+			writeJSONError(w, http.StatusBadRequest, "shared (true or false) is required")
+			return
+		}
+		ctx := r.Context()
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to update network")
+			return
+		}
+		defer tx.Rollback() // no-op after Commit
+
+		n, err := scanNetwork(tx.QueryRowContext(ctx, `SELECT `+networkColumns+`, (SELECT count(*) FROM vms v WHERE v.network_id = n.id) FROM networks n WHERE n.id = $1 FOR UPDATE`, id))
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSONError(w, http.StatusNotFound, "network not found")
+			return
+		}
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to update network")
+			return
+		}
+		if !*req.Shared && n.Shared {
+			foreign, err := foreignVMIDs(ctx, tx, id, n.OrganizationID)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "failed to update network")
+				return
+			}
+			if len(foreign) > 0 {
+				writeJSON(w, http.StatusConflict, map[string]interface{}{
+					"error":  fmt.Sprintf("network %q has %d VM(s) of other organizations attached; delete them before making it private", n.Name, len(foreign)),
+					"vm_ids": foreign,
+				})
+				return
+			}
+		}
+		if err := tx.QueryRowContext(ctx, `UPDATE networks SET shared = $2 WHERE id = $1 RETURNING updated_at`, id, *req.Shared).Scan(&n.UpdatedAt); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to update network")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to update network")
+			return
+		}
+		n.Shared = *req.Shared
+		writeJSON(w, http.StatusOK, n.JSON())
+	}
+}
+
+// foreignVMIDs lists the VMs on a network whose organization is not the
+// network's own (VMs without an organization count as foreign).
+func foreignVMIDs(ctx context.Context, tx *sql.Tx, networkID, orgID string) ([]string, error) {
+	return queryVMIDs(ctx, tx, `SELECT id::text FROM vms WHERE network_id = $1 AND organization_id IS DISTINCT FROM $2::uuid ORDER BY created_at, id`, networkID, orgID)
 }
 
 // deleteNetworkHandler refuses while any VM is attached (409 with their ids),
@@ -360,7 +504,11 @@ func deleteNetworkHandler(db *sql.DB, prov provision.Provisioner) http.HandlerFu
 }
 
 func attachedVMIDs(ctx context.Context, tx *sql.Tx, networkID string) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id::text FROM vms WHERE network_id = $1 ORDER BY created_at, id`, networkID)
+	return queryVMIDs(ctx, tx, `SELECT id::text FROM vms WHERE network_id = $1 ORDER BY created_at, id`, networkID)
+}
+
+func queryVMIDs(ctx context.Context, tx *sql.Tx, query string, args ...interface{}) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -384,8 +532,8 @@ func writeNetworkInUse(w http.ResponseWriter, name string, vmIDs []string) {
 }
 
 // writeProvisionError maps host provisioning failures: conditions the caller
-// can act on are 4xx, anything else (permissions, kernel errors) is a 500
-// whose message names the host-side cause for the admin.
+// can act on are 4xx; anything else (permissions, kernel errors) is a 500 with
+// a fixed sentence, and the host-side cause goes to the log with the request id.
 func writeProvisionError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, provision.ErrNoUplink):
@@ -393,7 +541,7 @@ func writeProvisionError(w http.ResponseWriter, err error) {
 	case errors.Is(err, provision.ErrAddressConflict), errors.Is(err, provision.ErrForeignLink), errors.Is(err, provision.ErrBridgeInUse):
 		writeJSONError(w, http.StatusConflict, err.Error())
 	default:
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("network provisioning failed: %v", err))
+		writeInternalError(w, "network provisioning failed on this host", err)
 	}
 }
 
@@ -444,18 +592,23 @@ func reconcileNetworks(db *sql.DB, prov provision.Provisioner) {
 // node's catalog (a client error, unlike a failed lookup).
 var errUnknownNetwork = errors.New("unknown network_id")
 
-// resolveCatalogNetwork validates a VM create's network_id: it must name a
-// catalog network on this node. Returns the canonical id.
-func resolveCatalogNetwork(ctx context.Context, db *sql.DB, networkID string) (string, error) {
+// resolveCatalogNetworkForOrg validates a VM create's network_id for a VM of
+// organization orgID ("" = a VM without an organization): it must name a
+// catalog network on this node that belongs to orgID or is shared. A network
+// outside that scope is reported exactly like a missing one, so a create
+// cannot probe other organizations' networks. Returns the canonical id.
+func resolveCatalogNetworkForOrg(ctx context.Context, db *sql.DB, networkID, orgID string) (string, error) {
 	id, err := uuid.Parse(strings.TrimSpace(networkID))
 	if err != nil {
 		return "", fmt.Errorf("%w: %q is not a network id", errUnknownNetwork, networkID)
 	}
-	var exists bool
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM networks WHERE id = $1)`, id.String()).Scan(&exists); err != nil {
+	var usable bool
+	if err := db.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM networks WHERE id = $1 AND (shared OR organization_id = NULLIF($2, '')::uuid))`,
+		id.String(), orgLabelForVM(orgID)).Scan(&usable); err != nil {
 		return "", fmt.Errorf("failed to look up network_id: %w", err)
 	}
-	if !exists {
+	if !usable {
 		return "", fmt.Errorf("%w: no network %s on this node", errUnknownNetwork, id)
 	}
 	return id.String(), nil

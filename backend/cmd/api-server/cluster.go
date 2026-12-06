@@ -13,8 +13,10 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -155,29 +157,64 @@ func storageGB(path string) (totalGB, freeGB int64) {
 	return
 }
 
-// allNodeCapacities returns this node's capacity plus every peer's (fetched live).
-// Unreachable peers are included with Reachable=false so the inventory is honest.
+// allNodeCapacities returns this node's capacity plus every peer's, for
+// decisions (placement, migration targets, the transfer arch gate): a peer
+// not yet observed is probed and waited for. Unreachable peers are included
+// with Reachable=false so the inventory is honest. Peer capacities come from
+// peerCapacities, which the heartbeat keeps fresh; only a missing or stale
+// entry is probed here.
 func allNodeCapacities(vmManager *core_vm.VMManager, storagePath string) []NodeCapacity {
+	return nodeCapacities(vmManager, storagePath, true)
+}
+
+// inventoryNodeCapacities is allNodeCapacities for read-only views
+// (/cluster, /cluster/nodes, marketplace browse): a peer not observed yet is
+// reported unreachable instead of being waited for.
+func inventoryNodeCapacities(vmManager *core_vm.VMManager, storagePath string) []NodeCapacity {
+	return nodeCapacities(vmManager, storagePath, false)
+}
+
+func nodeCapacities(vmManager *core_vm.VMManager, storagePath string, wait bool) []NodeCapacity {
 	caps := []NodeCapacity{localNodeCapacity(vmManager, storagePath)}
 	if vmManager == nil {
 		return caps
 	}
-	for id, addr := range vmManager.MigrationPeers() {
-		if c, err := fetchPeerCapacityFor(id, addr); err == nil {
-			c.NodeID, c.Addr = id, addr
-			caps = append(caps, c)
-		} else {
-			caps = append(caps, NodeCapacity{NodeID: id, Addr: addr, Reachable: false})
-		}
+	// Peers needing a probe are probed concurrently: a request costs the
+	// slowest such peer (bounded by the probe's 5 s timeout), not the sum.
+	peers := vmManager.MigrationPeers()
+	ids := make([]string, 0, len(peers))
+	for id := range peers {
+		ids = append(ids, id)
 	}
-	return caps
+	sort.Strings(ids)
+	out := make([]NodeCapacity, len(ids))
+	var wg sync.WaitGroup
+	for i, id := range ids {
+		wg.Add(1)
+		go func(i int, id string) {
+			defer wg.Done()
+			out[i] = peerCapacities.capacity(peers, id, wait)
+		}(i, id)
+	}
+	wg.Wait()
+	return append(caps, out...)
 }
 
-// fetchPeerCapacityFor fetches a peer's capacity, authenticating with the
-// credential that belongs to that peer (NOVACRON_NODE_SECRETS entry when
-// configured, else the cluster-wide secret): the peer accepts only its own
-// credential once where relevant, so the node id is required, not optional.
-func fetchPeerCapacityFor(nodeID, addr string) (NodeCapacity, error) {
+// errUnregisteredPeerAddr refuses an outbound credentialed request to an
+// address no registered fabric peer owns.
+var errUnregisteredPeerAddr = errors.New("address is not a registered fabric peer; peer credential withheld")
+
+// fetchPeerCapacityFor fetches the capacity of the peer registered at addr,
+// authenticating with the credential that belongs to that peer
+// (NOVACRON_NODE_SECRETS entry when configured, else the cluster-wide secret):
+// the peer accepts only its own credential where relevant. An address no
+// entry of peers owns is refused without dialing, so a request-supplied
+// address can never receive this node's credential.
+func fetchPeerCapacityFor(peers map[string]string, addr string) (NodeCapacity, error) {
+	nodeID, ok := registeredPeerAt(peers, addr)
+	if !ok {
+		return NodeCapacity{}, fmt.Errorf("%w: %s", errUnregisteredPeerAddr, addr)
+	}
 	secret, _ := nodeCredential(nodeID)
 	return fetchPeerCapacityWithSecret(addr, secret)
 }
@@ -267,12 +304,37 @@ type clusterCreateSpec struct {
 	// driver with NOVACRON_PROCESS_SANDBOX=bwrap); ignored otherwise.
 	SandboxROPaths []string `json:"sandbox_ro_paths,omitempty"`
 	SandboxRWPaths []string `json:"sandbox_rw_paths,omitempty"`
+	// ProcessLimits caps a fabric job's memory, CPU and process count (process
+	// driver; nil or zero fields take the executing node's
+	// NOVACRON_PROCESS_*_LIMIT defaults). Ignored for KVM guests.
+	ProcessLimits *core_vm.ProcessLimits `json:"process_limits,omitempty"`
+	// TrustedImagePath is the disk source chosen by server code: a backup
+	// restore's file, or the path the creating node resolved spec.Image to
+	// (resolveSpecImage). JSON can never set it, so no client or peer can
+	// name a host path for a guest disk.
+	TrustedImagePath string `json:"-"`
+	// orgVia names, for a learned organization row, how the organization
+	// reached this node (empty: "a create request").
+	orgVia string
 }
 
 // createVMLocal provisions a VM on THIS node (manager create + DB row) and returns
 // its id and state. Shared by the /vms route (local placement) and the
 // /internal/vms/create dispatch RPC. node_id is stored as this node's id so the
 // row records where the guest actually runs.
+
+// sqlInsertVMRow inserts a VM row; with a network_id ($13) it inserts only
+// while that network belongs to the VM's organization ($11) or is shared,
+// share-locking the network row for the statement.
+const sqlInsertVMRow = `
+	INSERT INTO vms (id, name, state, cpu_cores, memory_mb, disk_gb, os_type, node_id, owner_id, requested_owner_id, organization_id, metadata, network_id, created_at, updated_at)
+	SELECT $1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, '')::uuid, NULLIF($10, '')::uuid,
+		(SELECT o.id FROM organizations o WHERE o.id = NULLIF($11, '')::uuid), $12, NULLIF($13, '')::uuid, NOW(), NOW()
+	WHERE NULLIF($13, '') IS NULL OR EXISTS (
+		SELECT 1 FROM networks n
+		WHERE n.id = NULLIF($13, '')::uuid AND (n.shared OR n.organization_id = NULLIF($11, '')::uuid)
+		FOR SHARE)
+`
 
 // runtimeTenant returns the in-memory quota-accounting bucket for a create.
 // The canonical vms table has no tenancy column, so this label is used only
@@ -350,9 +412,18 @@ func createVMLocal(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManager
 		if db == nil {
 			return "", "", fmt.Errorf("%w: no networks catalog", errUnknownNetwork)
 		}
-		if networkID, err = resolveCatalogNetwork(ctx, db, spec.NetworkID); err != nil {
+		if networkID, err = resolveCatalogNetworkForOrg(ctx, db, spec.NetworkID, spec.OrganizationID); err != nil {
 			return "", "", err
 		}
+	}
+	// The disk source is only ever a server-resolved path: an image name that
+	// was not resolved on this node (resolveSpecImage) is refused here too.
+	if spec.Image != "" && spec.TrustedImagePath == "" {
+		return "", "", errInvalidImage
+	}
+	imageLabel := spec.Image
+	if imageLabel == "" {
+		imageLabel = spec.TrustedImagePath
 	}
 	if vmManager != nil {
 		if _, cerr := vmManager.CreateVM(ctx, core_vm.CreateVMRequest{
@@ -364,9 +435,10 @@ func createVMLocal(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManager
 				// plain VM create boots a KVM guest as before.
 				Type:  vmTypeForSpec(spec),
 				VCPUs: spec.VCPUs, CPUShares: spec.CPUShares, MemoryMB: spec.MemoryMB, DiskSizeGB: spec.DiskSizeGB,
-				Image: spec.Image, OwnerID: ownerID, OrganizationID: orgLabelForVM(spec.OrganizationID),
+				Image: spec.TrustedImagePath, OwnerID: ownerID, OrganizationID: orgLabelForVM(spec.OrganizationID),
 				Command: spec.Command, Args: spec.Args, Env: spec.Env,
 				SandboxROPaths: spec.SandboxROPaths, SandboxRWPaths: spec.SandboxRWPaths,
+				ProcessLimits: spec.ProcessLimits,
 				// Bridges the KVM guest's primary NIC onto the catalog
 				// network (core/vm kvmNICArgs).
 				NetworkID: networkID,
@@ -389,21 +461,33 @@ func createVMLocal(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManager
 	}
 	metadataPayload, _ := json.Marshal(map[string]interface{}{
 		"cpu_shares": spec.CPUShares, "vcpus": cores, "memory_mb": spec.MemoryMB,
-		"disk_size_gb": spec.DiskSizeGB, "image": spec.Image, "tags": spec.Tags,
+		"disk_size_gb": spec.DiskSizeGB, "image": imageLabel, "tags": spec.Tags,
 	})
-	// organization_id is an FK to the LOCAL organizations directory -- the same
-	// trap owner_id above documents: a create dispatched from a peer can name an
-	// org this node has never seen, and a legacy token carries a non-UUID tenant
-	// label (e.g. "default"). Resolving the column inside the INSERT (scalar
-	// subquery) keeps the FK honest without a second roundtrip: an org this node
-	// cannot resolve is stamped NULL instead of failing the whole create, and
-	// usageOrgForVM then attributes the row to the default org.
+	// organization_id is an FK to the LOCAL organizations directory: a create
+	// dispatched from a peer (or a backup restored from one, or a request with
+	// a fabric-signed token) can name an org this node has never seen. Each
+	// node keeps its own organizations table, so this node learns the org in
+	// the INSERT's transaction (execWithLearnedOrg) and the VM and its usage
+	// stay with the tenant. A legacy non-UUID tenant label (e.g. "default")
+	// is stamped NULL by orgLabelForVM and the scalar subquery.
 	orgID := orgLabelForVM(spec.OrganizationID)
-	if _, dberr := db.ExecContext(ctx, `
-		INSERT INTO vms (id, name, state, cpu_cores, memory_mb, disk_gb, os_type, node_id, owner_id, requested_owner_id, organization_id, metadata, network_id, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NULLIF($9, '')::uuid, NULLIF($10, '')::uuid,
-			(SELECT o.id FROM organizations o WHERE o.id = NULLIF($11, '')::uuid), $12, NULLIF($13, '')::uuid, NOW(), NOW())
-	`, vmID, spec.Name, state, cores, spec.MemoryMB, spec.DiskSizeGB, nullableStringValue(spec.Image), selfNodeID(), ownerID, requestedOwnerID, orgID, metadataPayload, networkID); dberr != nil {
+	via := spec.orgVia
+	if via == "" {
+		via = "a create request"
+	}
+	// The network's tenancy is re-checked inside the INSERT and the network
+	// row is share-locked for the statement, so a concurrent change that makes
+	// the network private (PATCH /networks/{id}) either waits for this row or
+	// makes the insert match nothing: the earlier check alone was a race.
+	res, dberr := execWithLearnedOrg(ctx, db, orgID, via, sqlInsertVMRow,
+		vmID, spec.Name, state, cores, spec.MemoryMB, spec.DiskSizeGB, nullableStringValue(imageLabel), selfNodeID(),
+		ownerID, requestedOwnerID, orgID, metadataPayload, networkID)
+	if dberr == nil && networkID != "" {
+		if n, rerr := res.RowsAffected(); rerr == nil && n == 0 {
+			dberr = fmt.Errorf("%w: no network %s on this node", errUnknownNetwork, networkID)
+		}
+	}
+	if dberr != nil {
 		if vmManager != nil {
 			_ = vmManager.DeleteVM(context.Background(), vmID)
 		}
@@ -421,21 +505,15 @@ func vmTypeForSpec(spec clusterCreateSpec) core_vm.VMType {
 	return core_vm.VMTypeKVM
 }
 
-// dispatchCreateToPeer sends a create to a chosen peer's /internal/vms/create
-// and returns its {id, node_id, state}. This entry point carries no peer node
-// id, so it can only authenticate with the fabric-wide secret; callers that
-// know the id (clusteredCreateHandler) use dispatchCreateToPeerAs so the peer's
-// own NOVACRON_NODE_SECRETS credential is presented when configured.
-func dispatchCreateToPeer(addr string, spec clusterCreateSpec) (map[string]interface{}, error) {
-	return dispatchCreateToPeerAs("", addr, spec)
-}
-
 // dispatchCreateToPeerAs dispatches a create to nodeID at addr, authenticating
 // with the credential that belongs to that node (nodeCredential): its
 // NOVACRON_NODE_SECRETS entry when configured, else the cluster-wide secret.
 // A peer whose credential we do not hold cannot be driven — its inbound gate
 // accepts only its own credential (and the cluster secret while set).
 func dispatchCreateToPeerAs(nodeID, addr string, spec clusterCreateSpec) (map[string]interface{}, error) {
+	// The peer's allocation changes (or its create failed): the next
+	// placement must see its live capacity, not the cached one.
+	defer peerCapacities.forget(nodeID)
 	body, _ := json.Marshal(spec)
 	ctx, cancel := context.WithTimeout(context.Background(), vmCreateTimeout())
 	defer cancel()
@@ -451,11 +529,43 @@ func dispatchCreateToPeerAs(nodeID, addr string, spec clusterCreateSpec) (map[st
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("dispatch create %s: %s: %s", addr, resp.Status, strings.TrimSpace(string(b)))
+		perr := &peerRejection{Status: resp.StatusCode, Body: strings.TrimSpace(string(b))}
+		var parsed struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(b, &parsed) == nil {
+			perr.Message = parsed.Error
+		}
+		return nil, perr
 	}
 	var out map[string]interface{}
 	err = json.NewDecoder(resp.Body).Decode(&out)
 	return out, err
+}
+
+// peerRejection is a peer's non-success answer to a dispatched create. A 4xx
+// names a mistake in the request (an image the peer does not hold, a bad
+// size), which the dispatching node relays; anything else stays internal.
+type peerRejection struct {
+	Status  int
+	Message string // the peer's JSON "error", when it sent one
+	Body    string
+}
+
+func (e *peerRejection) Error() string {
+	return fmt.Sprintf("peer answered %d: %s", e.Status, e.Body)
+}
+
+// relayPeerRejection answers a failed dispatch: a peer 4xx with a message is
+// relayed with its status, everything else is a 502 that names the node only.
+func relayPeerRejection(w http.ResponseWriter, nodeID string, err error) {
+	var perr *peerRejection
+	if errors.As(err, &perr) && perr.Status >= 400 && perr.Status < 500 && perr.Status != http.StatusForbidden && perr.Message != "" {
+		writeJSONError(w, perr.Status, perr.Message)
+		return
+	}
+	log.Printf("cluster dispatch to node %s failed: %s", logSafe(nodeID), logSafe(err.Error()))
+	writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("cluster dispatch to node %s failed", nodeID))
 }
 
 // clusteredCreateHandler replaces the node-local /vms create with cluster
@@ -493,22 +603,12 @@ func clusteredCreateHandler(db *sql.DB, vmManager *core_vm.VMManager, storagePat
 			writeJSONError(w, http.StatusBadRequest, "vcpus must be between 1 and 256")
 			return
 		}
-		networkID := strings.TrimSpace(req.NetworkID)
-		if networkID != "" {
-			if db == nil {
-				writeJSONError(w, http.StatusBadRequest, "network_id: no networks catalog")
-				return
-			}
-			resolved, err := resolveCatalogNetwork(r.Context(), db, networkID)
-			if errors.Is(err, errUnknownNetwork) {
-				writeJSONError(w, http.StatusBadRequest, err.Error())
-				return
-			}
-			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-			networkID = resolved
+		// The image is a file NAME in the creating node's images directory;
+		// reject any other shape here, before placement or dispatch.
+		req.Image = strings.TrimSpace(req.Image)
+		if req.Image != "" && !validImageName(req.Image) {
+			writeJSONError(w, http.StatusBadRequest, errInvalidImage.Error())
+			return
 		}
 		// requireAuth puts the (string) user_id claim on the context; only a
 		// well-formed uuid can own a canonical vms row (owner_id -> users.id).
@@ -536,6 +636,24 @@ func clusteredCreateHandler(db *sql.DB, vmManager *core_vm.VMManager, storagePat
 				writeJSONError(w, http.StatusForbidden, "organization_id must match your organization")
 				return
 			}
+		}
+		// The network must belong to (or be shared with) the VM's organization.
+		networkID := strings.TrimSpace(req.NetworkID)
+		if networkID != "" {
+			if db == nil {
+				writeJSONError(w, http.StatusBadRequest, "network_id: no networks catalog")
+				return
+			}
+			resolved, err := resolveCatalogNetworkForOrg(r.Context(), db, networkID, orgID)
+			if errors.Is(err, errUnknownNetwork) {
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			networkID = resolved
 		}
 		spec := clusterCreateSpec{
 			Name: req.Name, VCPUs: req.VCPUs, CPUShares: req.CPUShares, MemoryMB: req.MemoryMB,
@@ -583,7 +701,7 @@ func clusteredCreateHandler(db *sql.DB, vmManager *core_vm.VMManager, storagePat
 		if dispatchAddr != "" {
 			out, err := dispatchCreateToPeerAs(placedNode, dispatchAddr, spec)
 			if err != nil {
-				writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("cluster dispatch failed: %v", err))
+				relayPeerRejection(w, placedNode, err)
 				return
 			}
 			out["placed_by"] = placedBy
@@ -591,12 +709,20 @@ func clusteredCreateHandler(db *sql.DB, vmManager *core_vm.VMManager, storagePat
 			writeJSON(w, http.StatusCreated, out)
 			return
 		}
-		// Local placement.
+		// Local placement: this node builds the disk, so it resolves the image.
+		if err := resolveSpecImage(storagePath, &spec); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), vmCreateTimeout())
 		defer cancel()
 		vmID, state, err := createVMLocal(ctx, db, vmManager, spec)
+		if errors.Is(err, errUnknownNetwork) || errors.Is(err, errInvalidImage) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to create VM: %v", err))
+			writeInternalError(w, "failed to create VM", err)
 			return
 		}
 		writeJSON(w, http.StatusCreated, map[string]interface{}{
@@ -608,23 +734,65 @@ func clusteredCreateHandler(db *sql.DB, vmManager *core_vm.VMManager, storagePat
 	}
 }
 
+// fabricNodeView is one node on the authenticated inventory routes
+// (/cluster, /cluster/nodes). Peer addresses and per-node VM counts expose the
+// fabric's internal topology and other tenants' footprint, so only admins see
+// them; every caller sees capacity, architecture and reachability.
+type fabricNodeView struct {
+	NodeID         string       `json:"node_id"`
+	Addr           string       `json:"addr,omitempty"`
+	Arch           string       `json:"arch"`
+	Cores          int          `json:"cores"`
+	MemTotalMB     int64        `json:"mem_total_mb"`
+	MemAllocatedMB int64        `json:"mem_allocated_mb"`
+	StorageTotalGB int64        `json:"storage_total_gb"`
+	StorageFreeGB  int64        `json:"storage_free_gb"`
+	VMCount        *int         `json:"vm_count,omitempty"`
+	Reachable      bool         `json:"reachable"`
+	Link           *linkProfile `json:"link,omitempty"`
+}
+
+func fabricNodeViews(nodes []nodeProfile, admin bool) []fabricNodeView {
+	out := make([]fabricNodeView, len(nodes))
+	for i, n := range nodes {
+		v := fabricNodeView{
+			NodeID: n.NodeID, Arch: n.Arch, Cores: n.Cores,
+			MemTotalMB: n.MemTotalMB, MemAllocatedMB: n.MemAllocatedMB,
+			StorageTotalGB: n.StorageTotalGB, StorageFreeGB: n.StorageFreeGB,
+			Reachable: n.Reachable, Link: n.Link,
+		}
+		if admin {
+			count := n.VMCount
+			v.Addr, v.VMCount = n.Addr, &count
+		}
+		out[i] = v
+	}
+	return out
+}
+
 // registerClusterRoutes wires the cluster inventory + placement RPCs. /api/cluster
 // is on the authed apiRouter; the /internal/* endpoints are node-to-node (shared
 // secret), off the JWT router.
 func registerClusterRoutes(root, apiRouter *mux.Router, db *sql.DB, vmManager *core_vm.VMManager, storagePath string) {
+	// GET /api/images (+ the /internal/images peer RPC): the boot images a
+	// create may name, per node.
+	registerImageRoutes(root, apiRouter, vmManager, storagePath)
+
 	// GET /api/cluster -- aggregate inventory across all nodes (per-node + sum).
 	apiRouter.HandleFunc("/cluster", func(w http.ResponseWriter, r *http.Request) {
-		nodes := allNodeCapacities(vmManager, storagePath)
+		nodes := inventoryNodeCapacities(vmManager, storagePath)
+		admin := hasAnyRole(r.Context(), "admin", "super-admin")
 		agg := struct {
 			Cores          int   `json:"cores"`
 			MemTotalMB     int64 `json:"mem_total_mb"`
 			MemAllocatedMB int64 `json:"mem_allocated_mb"`
 			StorageTotalGB int64 `json:"storage_total_gb"`
 			StorageFreeGB  int64 `json:"storage_free_gb"`
-			VMCount        int   `json:"vm_count"`
+			VMCount        *int  `json:"vm_count,omitempty"` // admins only
 			NodesReachable int   `json:"nodes_reachable"`
 			NodesTotal     int   `json:"nodes_total"`
 		}{NodesTotal: len(nodes)}
+		vmCount := 0
 		for _, n := range nodes {
 			if !n.Reachable {
 				continue
@@ -635,10 +803,17 @@ func registerClusterRoutes(root, apiRouter *mux.Router, db *sql.DB, vmManager *c
 			agg.MemAllocatedMB += n.MemAllocatedMB
 			agg.StorageTotalGB += n.StorageTotalGB
 			agg.StorageFreeGB += n.StorageFreeGB
-			agg.VMCount += n.VMCount
+			vmCount += n.VMCount
+		}
+		if admin {
+			agg.VMCount = &vmCount
+		}
+		profiles := make([]nodeProfile, len(nodes))
+		for i, n := range nodes {
+			profiles[i] = nodeProfile{NodeCapacity: n}
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"nodes":     nodes,
+			"nodes":     fabricNodeViews(profiles, admin),
 			"aggregate": agg,
 			"note":      "aggregate is the SUM of independent nodes' capacity, usable in parallel via placement -- not a single shared pool a VM can span",
 		})
@@ -673,12 +848,23 @@ func registerClusterRoutes(root, apiRouter *mux.Router, db *sql.DB, vmManager *c
 			writeJSONError(w, http.StatusBadRequest, "name is required")
 			return
 		}
+		// A peer names an image the same way a client does; this node builds
+		// the disk, so it resolves the name in its own images directory.
+		if err := resolveSpecImage(storagePath, &spec); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		extendWriteDeadline(w, vmCreateTimeout())
 		ctx, cancel := context.WithTimeout(r.Context(), vmCreateTimeout())
 		defer cancel()
+		spec.orgVia = "a create dispatched by a fabric peer"
 		vmID, state, err := createVMLocal(ctx, db, vmManager, spec)
+		if errors.Is(err, errUnknownNetwork) || errors.Is(err, errInvalidImage) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to create VM: %v", err))
+			writeInternalError(w, "failed to create VM", err)
 			return
 		}
 		// A dispatched fabric job is recorded HERE too, so the node actually
@@ -686,11 +872,7 @@ func registerClusterRoutes(root, apiRouter *mux.Router, db *sql.DB, vmManager *c
 		// can mark it cancelled locally). Best-effort: the submitter keeps the
 		// authoritative row, so a failure here only costs local visibility.
 		if jobID, _ := spec.Tags["fabric_job_id"].(string); jobID != "" && db != nil {
-			if _, jerr := db.ExecContext(ctx, `
-				INSERT INTO fabric_jobs (id, vm_id, node_id, command, status, placed_by, organization_id, created_at, updated_at)
-				VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::uuid, NOW(), NOW())
-				ON CONFLICT (id) DO NOTHING
-			`, jobID, vmID, selfNodeID(), spec.Command, jobStatusRunning, "dispatched", orgLabelForVM(spec.OrganizationID)); jerr != nil {
+			if _, jerr := db.ExecContext(ctx, sqlRecordDispatchedJob, jobID, vmID, selfNodeID(), spec.Command, jobStatusRunning, "dispatched", orgLabelForVM(spec.OrganizationID)); jerr != nil {
 				log.Printf("fabric job row for dispatched %s not recorded: %v", logSafe(jobID), jerr)
 			}
 		}
@@ -743,3 +925,10 @@ func clusterProbeHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, probeReceipt{BytesReceived: received, ElapsedNS: elapsed.Nanoseconds()})
 }
+
+// sqlRecordDispatchedJob records a fabric job dispatched to this node; a
+// repeated dispatch of the same job id is a no-op.
+const sqlRecordDispatchedJob = `
+	INSERT INTO fabric_jobs (id, vm_id, node_id, command, status, placed_by, organization_id, created_at, updated_at)
+	VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, '')::uuid, NOW(), NOW())
+	ON CONFLICT (id) DO NOTHING`

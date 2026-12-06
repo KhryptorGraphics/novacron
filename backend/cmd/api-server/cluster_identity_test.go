@@ -175,9 +175,11 @@ func TestClusterIdentityModelCrossNodeForeignOwner(t *testing.T) {
 	t.Setenv("NOVACRON_NODE_ID", "node-b-test")
 	managerB := newStubVMManager(t)
 	defer managerB.Stop()
-	registerMigratedDest(sqlB, managerB, vmID, core_vm.VMConfig{
+	if err := registerMigratedDest(sqlB, managerB, vmID, core_vm.VMConfig{
 		ID: vmID, Name: "identity-test-vm", Type: core_vm.VMTypeKVM, MemoryMB: 128, VCPUs: 1, OwnerID: ownerID,
-	}, "node-b-test", "")
+	}, "node-b-test", "", "migration"); err != nil {
+		t.Fatalf("registerMigratedDest on node B: %v", err)
+	}
 
 	var nodeIDB, ownerIDB sql.NullString
 	var requestedOwnerB sql.NullString

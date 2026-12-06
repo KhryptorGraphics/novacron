@@ -7,6 +7,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/golang-migrate/migrate/v4"
@@ -39,7 +43,7 @@ func main() {
 
 	// Handle create migration command
 	if *create != "" {
-		if err := createMigration(*create); err != nil {
+		if err := createMigration("migrations", *create); err != nil {
 			log.Fatal("Failed to create migration:", err)
 		}
 		return
@@ -100,10 +104,8 @@ func main() {
 		}
 		fmt.Printf("Current version: %d, Dirty: %v\n", v, dirty)
 		return
-	case "drop":
-		err = m.Drop()
 	default:
-		log.Fatal("Invalid direction. Use: up, down, force, version, or drop")
+		log.Fatal("Invalid direction. Use: up, down, force or version (drop: scripts/migrate.sh drop)")
 	}
 
 	if err != nil && err != migrate.ErrNoChange {
@@ -117,23 +119,64 @@ func main() {
 	}
 }
 
-func createMigration(name string) error {
-	timestamp := time.Now().Format("20060102150405")
-	upFile := fmt.Sprintf("migrations/%s_%s.up.sql", timestamp, name)
-	downFile := fmt.Sprintf("migrations/%s_%s.down.sql", timestamp, name)
-
-	// Create up migration file
-	upContent := fmt.Sprintf("-- Migration: %s\n-- Created: %s\n-- Direction: UP\n\n", name, time.Now().Format(time.RFC3339))
-	if err := os.WriteFile(upFile, []byte(upContent), 0644); err != nil {
-		return fmt.Errorf("failed to create up migration: %w", err)
+// createMigration writes the next numbered pair NNNNNN_name.{up,down}.sql in
+// dir, numbering after the highest existing version so the new pair sorts
+// last for golang-migrate.
+func createMigration(dir, name string) error {
+	if !migrationNameRE.MatchString(name) {
+		return fmt.Errorf("name %q: use lower-case letters, digits and underscores", name)
 	}
-
-	// Create down migration file
-	downContent := fmt.Sprintf("-- Migration: %s\n-- Created: %s\n-- Direction: DOWN\n\n", name, time.Now().Format(time.RFC3339))
-	if err := os.WriteFile(downFile, []byte(downContent), 0644); err != nil {
-		return fmt.Errorf("failed to create down migration: %w", err)
+	next, err := nextMigrationVersion(dir)
+	if err != nil {
+		return err
 	}
-
-	fmt.Printf("Created migration files:\n  %s\n  %s\n", upFile, downFile)
+	created := time.Now().Format("2006-01-02")
+	var paths []string
+	for _, direction := range []string{"up", "down"} {
+		path := filepath.Join(dir, fmt.Sprintf("%06d_%s.%s.sql", next, name, direction))
+		content := fmt.Sprintf("-- Migration: %s\n-- Created: %s\n-- Direction: %s\n-- Description: \n\n",
+			name, created, strings.ToUpper(direction))
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err != nil {
+			return fmt.Errorf("create %s: %w", path, err)
+		}
+		_, werr := f.WriteString(content)
+		if cerr := f.Close(); werr == nil {
+			werr = cerr
+		}
+		if werr != nil {
+			return fmt.Errorf("write %s: %w", path, werr)
+		}
+		paths = append(paths, path)
+	}
+	fmt.Printf("Created migration files:\n  %s\n  %s\n", paths[0], paths[1])
 	return nil
+}
+
+var (
+	migrationNameRE = regexp.MustCompile(`^[a-z0-9_]+$`)
+	migrationFileRE = regexp.MustCompile(`^(\d+)_.+\.(?:up|down)\.sql$`)
+)
+
+// nextMigrationVersion returns one more than the highest version in dir.
+func nextMigrationVersion(dir string) (int, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, fmt.Errorf("read %s: %w", dir, err)
+	}
+	highest := 0
+	for _, e := range entries {
+		m := migrationFileRE.FindStringSubmatch(e.Name())
+		if m == nil {
+			continue
+		}
+		v, err := strconv.Atoi(m[1])
+		if err != nil {
+			continue
+		}
+		if v > highest {
+			highest = v
+		}
+	}
+	return highest + 1, nil
 }

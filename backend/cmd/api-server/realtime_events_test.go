@@ -155,7 +155,10 @@ func TestRealtimeVMListenerPublishesVMStatusAndErrorAlert(t *testing.T) {
 	defer ws.Shutdown()
 
 	router := mux.NewRouter()
-	router.HandleFunc("/ws/alerts", ws.HandleAlertsWebSocket).Methods("GET")
+	// The client belongs to the VM's organization.
+	router.Handle("/ws/alerts", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws.HandleAlertsWebSocket(w, r.WithContext(context.WithValue(r.Context(), "organization_id", tenantOrgA)))
+	})).Methods("GET")
 	server := httptest.NewServer(router)
 	defer server.Close()
 
@@ -168,7 +171,7 @@ func TestRealtimeVMListenerPublishesVMStatusAndErrorAlert(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 
 	listener := newRealtimeVMListener(ws)
-	vm, err := core_vm.NewVM(core_vm.VMConfig{ID: "vm-err", Name: "vm-err", Type: core_vm.VMTypeProcess, Command: "/bin/true"})
+	vm, err := core_vm.NewVM(core_vm.VMConfig{ID: "vm-err", Name: "vm-err", Type: core_vm.VMTypeProcess, Command: "/bin/true", OrganizationID: tenantOrgA})
 	if err != nil {
 		t.Fatalf("NewVM: %v", err)
 	}

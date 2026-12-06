@@ -81,7 +81,7 @@ func TestOrgScopeDeleteDeniesCrossOrg(t *testing.T) {
 	router, authMgr := newOrgScopeRouter(t, db)
 
 	req := httptest.NewRequest(http.MethodDelete, "/api/vms/"+vmID, nil)
-	req.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgB, "viewer"))
+	req.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgB, "operator"))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
@@ -196,6 +196,7 @@ func TestOrgScopeTwoOrgCreateReadDeleteRoundTrip(t *testing.T) {
 	// --- CREATE as org A user ---
 	// The INSERT uses a scalar subquery for organization_id; sqlmock matches
 	// it inside ExpectExec, not as a separate ExpectQuery.
+	expectLearnOrg(mock, orgA)
 	mock.ExpectExec(`INSERT INTO vms`).
 		WithArgs(
 			sqlmock.AnyArg(), // id
@@ -212,11 +213,12 @@ func TestOrgScopeTwoOrgCreateReadDeleteRoundTrip(t *testing.T) {
 			sqlmock.AnyArg(), // metadata
 			sqlmock.AnyArg(), // network_id
 		).WillReturnResult(sqlmock.NewResult(1, 1))
+	expectLearnOrgCommit(mock, orgA)
 
 	createReq := httptest.NewRequest(http.MethodPost, "/api/vms",
 		strings.NewReader(`{"name":"roundtrip-vm","memory_mb":512,"disk_size_gb":1}`))
 	createReq.Header.Set("Content-Type", "application/json")
-	createReq.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-a", orgA, "viewer"))
+	createReq.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-a", orgA, "operator"))
 	createRec := httptest.NewRecorder()
 	router.ServeHTTP(createRec, createReq)
 	if createRec.Code != http.StatusCreated {
@@ -226,8 +228,8 @@ func TestOrgScopeTwoOrgCreateReadDeleteRoundTrip(t *testing.T) {
 	// --- READ as org A: must succeed and return orgA stamp ---
 	mock.ExpectQuery(`SELECT id, name, state, node_id, organization_id, cpu_cores, memory_mb, disk_gb, created_at, updated_at\s+FROM vms WHERE id = \$1`).
 		WithArgs(vmID).WillReturnRows(sqlmock.NewRows([]string{
-			"id", "name", "state", "node_id", "organization_id", "cpu_cores", "memory_mb", "disk_gb", "created_at", "updated_at",
-		}).AddRow(vmID, "roundtrip-vm", "stopped", "node-a", orgA, 1, 512, 1, time.Now().UTC(), time.Now().UTC()))
+		"id", "name", "state", "node_id", "organization_id", "cpu_cores", "memory_mb", "disk_gb", "created_at", "updated_at",
+	}).AddRow(vmID, "roundtrip-vm", "stopped", "node-a", orgA, 1, 512, 1, time.Now().UTC(), time.Now().UTC()))
 
 	readA := httptest.NewRequest(http.MethodGet, "/api/vms/"+vmID, nil)
 	readA.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-a", orgA, "viewer"))
@@ -250,8 +252,8 @@ func TestOrgScopeTwoOrgCreateReadDeleteRoundTrip(t *testing.T) {
 	// orgVisible(scopeOrg=orgB, rowOrg=orgA) returns false → 404.
 	mock.ExpectQuery(`SELECT id, name, state, node_id, organization_id, cpu_cores, memory_mb, disk_gb, created_at, updated_at\s+FROM vms WHERE id = \$1`).
 		WithArgs(vmID).WillReturnRows(sqlmock.NewRows([]string{
-			"id", "name", "state", "node_id", "organization_id", "cpu_cores", "memory_mb", "disk_gb", "created_at", "updated_at",
-		}).AddRow(vmID, "roundtrip-vm", "stopped", "node-a", orgA, 1, 512, 1, time.Now().UTC(), time.Now().UTC()))
+		"id", "name", "state", "node_id", "organization_id", "cpu_cores", "memory_mb", "disk_gb", "created_at", "updated_at",
+	}).AddRow(vmID, "roundtrip-vm", "stopped", "node-a", orgA, 1, 512, 1, time.Now().UTC(), time.Now().UTC()))
 
 	readB := httptest.NewRequest(http.MethodGet, "/api/vms/"+vmID, nil)
 	readB.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-b", orgB, "viewer"))
@@ -266,7 +268,7 @@ func TestOrgScopeTwoOrgCreateReadDeleteRoundTrip(t *testing.T) {
 		WithArgs(vmID, orgB).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 
 	delB := httptest.NewRequest(http.MethodDelete, "/api/vms/"+vmID, nil)
-	delB.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-b", orgB, "viewer"))
+	delB.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-b", orgB, "operator"))
 	delBRec := httptest.NewRecorder()
 	router.ServeHTTP(delBRec, delB)
 	if delBRec.Code != http.StatusNotFound {
@@ -280,7 +282,7 @@ func TestOrgScopeTwoOrgCreateReadDeleteRoundTrip(t *testing.T) {
 		WithArgs(vmID, orgA).WillReturnResult(sqlmock.NewResult(1, 1))
 
 	delA := httptest.NewRequest(http.MethodDelete, "/api/vms/"+vmID, nil)
-	delA.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-a", orgA, "viewer"))
+	delA.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-a", orgA, "operator"))
 	delARec := httptest.NewRecorder()
 	router.ServeHTTP(delARec, delA)
 	if delARec.Code != http.StatusOK {

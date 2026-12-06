@@ -42,10 +42,26 @@ const (
 		 AND s.expires_at > NOW()
 		WHERE u.id = $1
 	`
+	// sqlCreateSession inserts the new session and, in the same statement,
+	// revokes the user's oldest live sessions so at most $6
+	// (AUTH_MAX_SESSIONS_PER_USER) stay live: the CTEs read the snapshot from
+	// before the insert, so the newest $6-1 existing sessions are kept.
+	// idx_sessions_user_active (000017) serves the lookup.
 	sqlCreateSession = `
-		INSERT INTO sessions (user_id, refresh_token_hash, ip_address, user_agent, expires_at, created_at, last_accessed_at)
-		VALUES ($1, $2, NULLIF($3, '')::inet, NULLIF($4, ''), $5, NOW(), NOW())
-		RETURNING id, created_at, expires_at, last_accessed_at
+		WITH created AS (
+			INSERT INTO sessions (user_id, refresh_token_hash, ip_address, user_agent, expires_at, created_at, last_accessed_at)
+			VALUES ($1, $2, NULLIF($3, '')::inet, NULLIF($4, ''), $5, NOW(), NOW())
+			RETURNING id, created_at, expires_at, last_accessed_at
+		), evicted AS (
+			UPDATE sessions SET revoked_at = NOW()
+			WHERE id IN (
+				SELECT id FROM sessions
+				WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()
+				ORDER BY created_at DESC, id DESC
+				OFFSET $6::int - 1
+			)
+		)
+		SELECT id, created_at, expires_at, last_accessed_at FROM created
 	`
 	sqlFetchSession = `
 		SELECT id, user_id, created_at, expires_at, last_accessed_at
@@ -95,6 +111,11 @@ const (
 	// sessionSweepInterval is how often expired session rows are deleted.
 	sessionSweepInterval = time.Hour
 )
+
+// maxSessionsPerUser caps a user's live sessions (AUTH_MAX_SESSIONS_PER_USER,
+// 1..1000, default 5); main sets it from the loaded config. A new session
+// revokes the oldest live ones beyond the cap.
+var maxSessionsPerUser = 5
 
 // trustedProxiesFromEnv parses NOVACRON_TRUSTED_PROXIES once per route
 // registration (the same variable the login rate limiter reads).
@@ -214,7 +235,7 @@ func createSession(ctx context.Context, db *sql.DB, userID, clientIP, userAgent 
 
 	meta := sessionMeta{UserID: userID}
 	var lastAccessed sql.NullTime
-	err = db.QueryRowContext(ctx, sqlCreateSession, userID, refreshHash, clientIP, truncateUserAgent(userAgent), refreshExpiresAt).
+	err = db.QueryRowContext(ctx, sqlCreateSession, userID, refreshHash, clientIP, truncateUserAgent(userAgent), refreshExpiresAt, maxSessionsPerUser).
 		Scan(&meta.ID, &meta.CreatedAt, &meta.ExpiresAt, &lastAccessed)
 	if err != nil {
 		return sessionMeta{}, "", fmt.Errorf("create session: %w", err)
@@ -492,7 +513,7 @@ type SessionResponse struct {
 
 // meResponsePayload mirrors CurrentUserResponse in frontend/src/lib/auth.ts.
 type meResponsePayload struct {
-	User            map[string]interface{} `json:"user"`
+	User            map[string]interface{}  `json:"user"`
 	Admission       AdmissionResponse       `json:"admission"`
 	Memberships     []AdmissionResponse     `json:"memberships"`
 	SelectedCluster *ClusterSummaryResponse `json:"selectedCluster,omitempty"`
@@ -544,11 +565,13 @@ func sessionResponse(sess sessionMeta, selectedClusterID string) SessionResponse
 	}
 }
 
-func buildMeResponsePayload(user *auth.User, sess sessionMeta, vmManager *core_vm.VMManager, twoFactorService *auth.TwoFactorService) meResponsePayload {
+// buildMeResponsePayload takes the user's 2FA state from the caller: login
+// already read it to decide on the second factor, so it is not looked up twice.
+func buildMeResponsePayload(user *auth.User, sess sessionMeta, vmManager *core_vm.VMManager, twoFactorEnabled bool) meResponsePayload {
 	clusterSummary := localClusterSummary(vmManager)
 	membership := buildLocalMembership(user, clusterSummary)
 	userPayload := frontendUser(user)
-	userPayload["two_factor_enabled"] = userHasEnabledTwoFactor(twoFactorService, user.ID)
+	userPayload["two_factor_enabled"] = twoFactorEnabled
 	return meResponsePayload{
 		User:            userPayload,
 		Admission:       membership,
@@ -559,8 +582,9 @@ func buildMeResponsePayload(user *auth.User, sess sessionMeta, vmManager *core_v
 }
 
 // issueAuthResponse creates the session row plus access token for user and
-// writes the frontend AuthResponse. Used by login and 2FA verify-login.
-func issueAuthResponse(w http.ResponseWriter, r *http.Request, authManager *auth.SimpleAuthManager, db *sql.DB, vmManager *core_vm.VMManager, twoFactorService *auth.TwoFactorService, trustedProxies []netip.Prefix, user *auth.User, remainingBackupCodes *int) {
+// writes the frontend AuthResponse. Used by login and 2FA verify-login, which
+// both already know whether the user has 2FA enabled.
+func issueAuthResponse(w http.ResponseWriter, r *http.Request, authManager *auth.SimpleAuthManager, db *sql.DB, vmManager *core_vm.VMManager, twoFactorEnabled bool, trustedProxies []netip.Prefix, user *auth.User, remainingBackupCodes *int) {
 	sess, refreshRaw, err := createSession(r.Context(), db, user.ID, netutil.ClientIPString(r, trustedProxies), r.UserAgent())
 	if err != nil {
 		log.Printf("login: session for user %s not created: %v", user.ID, err)
@@ -577,7 +601,7 @@ func issueAuthResponse(w http.ResponseWriter, r *http.Request, authManager *auth
 		RefreshToken:         refreshRaw,
 		ExpiresAt:            time.Now().UTC().Add(accessTokenTTL).Format(time.RFC3339),
 		RemainingBackupCodes: remainingBackupCodes,
-		meResponsePayload:    buildMeResponsePayload(user, sess, vmManager, twoFactorService),
+		meResponsePayload:    buildMeResponsePayload(user, sess, vmManager, twoFactorEnabled),
 	})
 }
 
@@ -643,7 +667,7 @@ func meHandler(authManager *auth.SimpleAuthManager, db *sql.DB, vmManager *core_
 			return
 		}
 		touchSessionLastAccessed(r.Context(), db, sess.ID)
-		writeJSON(w, http.StatusOK, buildMeResponsePayload(user, sess, vmManager, twoFactorService))
+		writeJSON(w, http.StatusOK, buildMeResponsePayload(user, sess, vmManager, userHasEnabledTwoFactor(twoFactorService, user.ID)))
 	})
 }
 
@@ -680,7 +704,7 @@ func refreshHandler(authManager *auth.SimpleAuthManager, db *sql.DB, vmManager *
 			Token:             accessToken,
 			RefreshToken:      rotated.NewRefreshToken,
 			ExpiresAt:         time.Now().UTC().Add(accessTokenTTL).Format(time.RFC3339),
-			meResponsePayload: buildMeResponsePayload(rotated.User, rotated.Meta, vmManager, twoFactorService),
+			meResponsePayload: buildMeResponsePayload(rotated.User, rotated.Meta, vmManager, userHasEnabledTwoFactor(twoFactorService, rotated.User.ID)),
 		})
 	})
 }
@@ -804,6 +828,6 @@ func selectClusterHandler(authManager *auth.SimpleAuthManager, db *sql.DB, vmMan
 			return
 		}
 		touchSessionLastAccessed(r.Context(), db, sess.ID)
-		writeJSON(w, http.StatusOK, buildMeResponsePayload(user, sess, vmManager, twoFactorService))
+		writeJSON(w, http.StatusOK, buildMeResponsePayload(user, sess, vmManager, userHasEnabledTwoFactor(twoFactorService, user.ID)))
 	})
 }

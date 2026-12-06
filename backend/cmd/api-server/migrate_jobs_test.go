@@ -66,7 +66,8 @@ func jobStatusRouter(store *migrateJobStore, db *sql.DB, run migrateRunner) *mux
 
 func requestWithOrg(req *http.Request, orgID string) *http.Request {
 	ctx := context.WithValue(req.Context(), "organization_id", orgID)
-	ctx = context.WithValue(ctx, "role", "user")
+	// operator: allowed to move guests, but org-scoped (not admin).
+	ctx = context.WithValue(ctx, "role", "operator")
 	return req.WithContext(ctx)
 }
 
@@ -115,8 +116,8 @@ func TestMigrateAsyncHandlerCompletes(t *testing.T) {
 	router := jobStatusRouter(store, nil, run)
 
 	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, mustJSONRequest(t, http.MethodPost, "/vms/vm-async/migrate/async",
-		map[string]string{"target_node": "node-b", "migration_type": "live"}))
+	router.ServeHTTP(rec, adminCtx(mustJSONRequest(t, http.MethodPost, "/vms/vm-async/migrate/async",
+		map[string]string{"target_node": "node-b", "migration_type": "live"})))
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("async POST: expected 202, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -163,8 +164,8 @@ func TestMigrateAsyncHandlerFails(t *testing.T) {
 	router := jobStatusRouter(store, nil, run)
 
 	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, mustJSONRequest(t, http.MethodPost, "/vms/vm-x/migrate/async",
-		map[string]string{"target_node": "node-b"}))
+	router.ServeHTTP(rec, adminCtx(mustJSONRequest(t, http.MethodPost, "/vms/vm-x/migrate/async",
+		map[string]string{"target_node": "node-b"})))
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("async POST: expected 202, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -194,7 +195,7 @@ func TestMigrateAsyncHandlerRejectsMissingTarget(t *testing.T) {
 	router := jobStatusRouter(store, nil, run)
 
 	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, mustJSONRequest(t, http.MethodPost, "/vms/vm-x/migrate/async", map[string]string{}))
+	router.ServeHTTP(rec, adminCtx(mustJSONRequest(t, http.MethodPost, "/vms/vm-x/migrate/async", map[string]string{})))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("missing target_node: expected 400, got %d (%s)", rec.Code, rec.Body.String())
 	}

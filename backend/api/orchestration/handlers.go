@@ -1,6 +1,4 @@
-
 package orchestration
-
 
 import (
 	"encoding/json"
@@ -9,22 +7,22 @@ import (
 	"time"
 
 	"github.com/gorilla/mux"
-	"github.com/sirupsen/logrus"
 	"github.com/khryptorgraphics/novacron/backend/core/orchestration"
 	"github.com/khryptorgraphics/novacron/backend/core/orchestration/autoscaling"
 	"github.com/khryptorgraphics/novacron/backend/core/orchestration/healing"
-	"github.com/khryptorgraphics/novacron/backend/core/orchestration/policy"
 	"github.com/khryptorgraphics/novacron/backend/core/orchestration/placement"
+	"github.com/khryptorgraphics/novacron/backend/core/orchestration/policy"
+	"github.com/sirupsen/logrus"
 )
 
 // OrchestrationAPI provides HTTP handlers for orchestration endpoints
 type OrchestrationAPI struct {
-	logger          *logrus.Logger
-	engine          orchestration.OrchestrationEngine
-	autoScaler      autoscaling.AutoScaler
+	logger            *logrus.Logger
+	engine            orchestration.OrchestrationEngine
+	autoScaler        autoscaling.AutoScaler
 	healingController healing.HealingController
-	policyEngine    policy.PolicyEngine
-	placementEngine placement.PlacementEngine
+	policyEngine      policy.PolicyEngine
+	placementEngine   placement.PlacementEngine
 }
 
 // NewOrchestrationAPI creates a new orchestration API handler
@@ -37,12 +35,12 @@ func NewOrchestrationAPI(
 	placementEngine placement.PlacementEngine,
 ) *OrchestrationAPI {
 	return &OrchestrationAPI{
-		logger:          logger,
-		engine:          engine,
-		autoScaler:      autoScaler,
+		logger:            logger,
+		engine:            engine,
+		autoScaler:        autoScaler,
 		healingController: healingController,
-		policyEngine:    policyEngine,
-		placementEngine: placementEngine,
+		policyEngine:      policyEngine,
+		placementEngine:   placementEngine,
 	}
 }
 
@@ -123,6 +121,7 @@ func (api *OrchestrationAPI) GetPlacementDecision(w http.ResponseWriter, r *http
 	// For now, return a mock response
 	api.writeErrorResponse(w, http.StatusNotImplemented, "Not implemented", nil)
 }
+
 // Auto-scaling Handlers
 
 // GetAutoScalingStatus returns the status of the auto-scaler
@@ -596,8 +595,8 @@ func (api *OrchestrationAPI) writeErrorResponse(w http.ResponseWriter, status in
 	}).Error("API error response")
 
 	response := map[string]interface{}{
-		"error":   message,
-		"status":  status,
+		"error":     message,
+		"status":    status,
 		"timestamp": time.Now().Format(time.RFC3339),
 	}
 

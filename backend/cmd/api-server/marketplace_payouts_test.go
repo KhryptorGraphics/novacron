@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"testing"
 	"time"
 
@@ -82,13 +83,25 @@ func TestMarketplacePayoutPayRules(t *testing.T) {
 		code, _ := mpCall(t, h, http.MethodPost, "/api/marketplace/payouts/"+mpPayout+"/pay", body)
 		return code
 	}
-	t.Run("not accrued", func(t *testing.T) {
+	t.Run("already paid", func(t *testing.T) {
 		db, mock, _ := sqlmock.New()
 		defer db.Close()
 		expectPayoutLock(mock, "paid", "")
 		mock.ExpectRollback()
 		if code := pay(t, newMarketplaceRouter(t, db, "admin", mpUserA), `{"reference":"wire-1"}`); code != http.StatusConflict {
 			t.Fatalf("pay of a paid payout = %d, want 409", code)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("expectations: %v", err)
+		}
+	})
+	t.Run("paying cannot be settled by hand", func(t *testing.T) {
+		db, mock, _ := sqlmock.New()
+		defer db.Close()
+		expectPayoutLock(mock, "paying", "acct_1")
+		mock.ExpectRollback()
+		if code := pay(t, newMarketplaceRouter(t, db, "admin", mpUserA), `{"reference":"wire-1"}`); code != http.StatusConflict {
+			t.Fatalf("manual pay of a paying payout = %d, want 409", code)
 		}
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Fatalf("expectations: %v", err)
@@ -103,6 +116,22 @@ func TestMarketplacePayoutPayRules(t *testing.T) {
 			t.Fatalf("manual pay without reference = %d, want 400", code)
 		}
 	})
+	t.Run("manual pay settles an accrued payout", func(t *testing.T) {
+		db, mock, _ := sqlmock.New()
+		defer db.Close()
+		expectPayoutLock(mock, "accrued", "")
+		mock.ExpectExec(regexp.QuoteMeta(sqlSettlePayout)).
+			WithArgs(mpPayout, "manual", "wire-1", "accrued").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+		expectPayoutRow(mock, "paid", "manual", "wire-1")
+		code, body := mpCall(t, newMarketplaceRouter(t, db, "admin", mpUserA), http.MethodPost, "/api/marketplace/payouts/"+mpPayout+"/pay", `{"reference":"wire-1"}`)
+		if code != http.StatusOK || body["status"] != "paid" {
+			t.Fatalf("manual pay = %d %v", code, body)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("expectations: %v", err)
+		}
+	})
 	t.Run("unknown payout", func(t *testing.T) {
 		db, _, _ := sqlmock.New()
 		defer db.Close()
@@ -113,22 +142,40 @@ func TestMarketplacePayoutPayRules(t *testing.T) {
 	})
 }
 
-// TestMarketplacePayoutPaysThroughStripe: with Stripe configured and a
-// connected account, pay transfers net_cents and records the transfer id.
-func TestMarketplacePayoutPaysThroughStripe(t *testing.T) {
-	var form map[string]string
-	stripe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func expectPayoutRow(mock sqlmock.Sqlmock, status, provider, reference string) {
+	now := time.Now()
+	mock.ExpectQuery("FROM marketplace_payouts p").WithArgs(mpPayout).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "op", "name", "g", "f", "n", "s", "pp", "pr", "c", "p"}).
+			AddRow(mpPayout, mpOrgB, "Acme", int64(1000), int64(120), int64(880), status, provider, reference, now, now))
+}
+
+// stripeTransferServer is a fake Stripe /v1/transfers that asserts the bearer
+// and records each request's form and Idempotency-Key.
+func stripeTransferServer(t *testing.T, forms *[]map[string]string, keys *[]string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/transfers" || r.Header.Get("Authorization") != "Bearer sk_test_1" {
 			http.Error(w, `{"error":{"message":"bad request"}}`, http.StatusBadRequest)
 			return
 		}
 		_ = r.ParseForm()
-		form = map[string]string{}
+		form := map[string]string{}
 		for k := range r.PostForm {
 			form[k] = r.PostForm.Get(k)
 		}
+		*forms = append(*forms, form)
+		*keys = append(*keys, r.Header.Get("Idempotency-Key"))
 		_, _ = w.Write([]byte(`{"id":"tr_123"}`))
 	}))
+}
+
+// TestMarketplacePayoutPaysThroughStripe: with Stripe configured and a
+// connected account, pay commits 'paying' BEFORE the transfer, sends the
+// transfer with the payout's Idempotency-Key, then records the transfer id.
+func TestMarketplacePayoutPaysThroughStripe(t *testing.T) {
+	var forms []map[string]string
+	var keys []string
+	stripe := stripeTransferServer(t, &forms, &keys)
 	defer stripe.Close()
 	t.Setenv("STRIPE_SECRET_KEY", "sk_test_1")
 	t.Setenv("STRIPE_API_BASE", stripe.URL)
@@ -139,20 +186,48 @@ func TestMarketplacePayoutPaysThroughStripe(t *testing.T) {
 	}
 	defer db.Close()
 	expectPayoutLock(mock, "accrued", "acct_1")
-	mock.ExpectExec("UPDATE marketplace_payouts SET status = 'paid'").
-		WithArgs(mpPayout, "stripe", "tr_123").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta(sqlMarkPayoutPaying)).WithArgs(mpPayout).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
-	now := time.Now()
-	mock.ExpectQuery("FROM marketplace_payouts p").WithArgs(mpPayout).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "op", "name", "g", "f", "n", "s", "pp", "pr", "c", "p"}).
-			AddRow(mpPayout, mpOrgB, "Acme", int64(1000), int64(120), int64(880), "paid", "stripe", "tr_123", now, now))
+	mock.ExpectExec(regexp.QuoteMeta(sqlSettlePayout)).
+		WithArgs(mpPayout, "stripe", "tr_123", "paying").WillReturnResult(sqlmock.NewResult(0, 1))
+	expectPayoutRow(mock, "paid", "stripe", "tr_123")
 
 	code, body := mpCall(t, newMarketplaceRouter(t, db, "admin", mpUserA), http.MethodPost, "/api/marketplace/payouts/"+mpPayout+"/pay", "")
 	if code != http.StatusOK || body["payment_reference"] != "tr_123" || body["status"] != "paid" {
 		t.Fatalf("stripe pay = %d %v", code, body)
 	}
+	if len(forms) != 1 {
+		t.Fatalf("transfers sent = %d, want 1", len(forms))
+	}
+	form := forms[0]
 	if form["amount"] != "880" || form["destination"] != "acct_1" || form["transfer_group"] != mpPayout || form["currency"] != "usd" {
 		t.Fatalf("transfer form = %v", form)
+	}
+	if keys[0] != "payout-"+mpPayout {
+		t.Fatalf("Idempotency-Key = %q, want payout-%s", keys[0], mpPayout)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("expectations: %v", err)
+	}
+}
+
+// TestMarketplacePayoutStripeFailureStaysPaying: a failed transfer leaves the
+// payout 'paying' (nothing is rolled back to 'accrued') and answers 502.
+func TestMarketplacePayoutStripeFailureStaysPaying(t *testing.T) {
+	stripe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"message":"insufficient funds"}}`, http.StatusBadRequest)
+	}))
+	defer stripe.Close()
+	t.Setenv("STRIPE_SECRET_KEY", "sk_test_1")
+	t.Setenv("STRIPE_API_BASE", stripe.URL)
+	db, mock, _ := sqlmock.New()
+	defer db.Close()
+	expectPayoutLock(mock, "accrued", "acct_1")
+	mock.ExpectExec(regexp.QuoteMeta(sqlMarkPayoutPaying)).WithArgs(mpPayout).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	code, _ := mpCall(t, newMarketplaceRouter(t, db, "admin", mpUserA), http.MethodPost, "/api/marketplace/payouts/"+mpPayout+"/pay", "")
+	if code != http.StatusBadGateway {
+		t.Fatalf("failed transfer = %d, want 502", code)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("expectations: %v", err)

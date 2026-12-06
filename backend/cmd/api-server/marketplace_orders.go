@@ -12,6 +12,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -26,8 +27,8 @@ import (
 var createOrderVM = createAndStartJobVM
 
 // orderVMStatus reports the driver-truth state of an order's guest on its
-// node. A package variable so tests can fake the fabric.
-var orderVMStatus = func(vmManager *core_vm.VMManager, nodeID, vmID string) (remoteVMStatus, error) {
+// node, bounded by ctx. A package variable so tests can fake the fabric.
+var orderVMStatus = func(ctx context.Context, vmManager *core_vm.VMManager, nodeID, vmID string) (remoteVMStatus, error) {
 	if nodeID == selfNodeID() {
 		return localVMStatus(vmManager, vmID), nil
 	}
@@ -35,7 +36,7 @@ var orderVMStatus = func(vmManager *core_vm.VMManager, nodeID, vmID string) (rem
 	if addr == "" {
 		return remoteVMStatus{}, fmt.Errorf("no address for node %s", nodeID)
 	}
-	return fetchRemoteJobStatus(addr, vmID)
+	return fetchRemoteJobStatus(ctx, nodeID, addr, vmID)
 }
 
 // orderVMControl stops, starts or deletes an order's guest on its node. A
@@ -70,11 +71,11 @@ var orderVMControl = func(ctx context.Context, db *sql.DB, vmManager *core_vm.VM
 	}
 	switch action {
 	case "stop":
-		return cancelRemoteJob(addr, vmID)
+		return cancelRemoteJob(nodeID, addr, vmID)
 	case "start":
-		return startRemoteJob(addr, vmID)
+		return startRemoteJob(nodeID, addr, vmID)
 	case "delete":
-		return deleteRemoteJob(addr, vmID)
+		return deleteRemoteJob(nodeID, addr, vmID)
 	}
 	return fmt.Errorf("unknown action %q", action)
 }
@@ -109,6 +110,9 @@ type marketplaceOrder struct {
 	StartedAt           *time.Time `json:"started_at"`
 	EndedAt             *time.Time `json:"ended_at"`
 	VMState             string     `json:"vm_state"`
+	// VMStateStale is set when the guest's node was not asked (known down,
+	// or the list's refresh budget ran out): status is the stored one.
+	VMStateStale bool `json:"vm_state_stale,omitempty"`
 
 	operatorOrg string
 }
@@ -153,15 +157,16 @@ func (m *marketplace) loadOrder(ctx context.Context, id string) (marketplaceOrde
 
 // refreshOrder reconciles an active order with its guest: a guest its node no
 // longer has ends the order as completed; an unreachable node leaves the
-// order unchanged and reports vm_state "unreachable".
-func (m *marketplace) refreshOrder(ctx context.Context, o *marketplaceOrder) {
+// order unchanged and reports vm_state "unreachable". fetchCtx bounds the call
+// to the guest's node; ctx bounds the order update.
+func (m *marketplace) refreshOrder(ctx, fetchCtx context.Context, o *marketplaceOrder) error {
 	if o.Status != "active" || o.VMID == "" {
-		return
+		return nil
 	}
-	st, err := orderVMStatus(m.vmManager, o.NodeID, o.VMID)
+	st, err := orderVMStatus(fetchCtx, m.vmManager, o.NodeID, o.VMID)
 	if err != nil {
-		o.VMState = "unreachable"
-		return
+		o.VMState, o.VMStateStale = "unreachable", true
+		return err
 	}
 	o.VMState = st.State
 	if st.State == "unknown" && st.Error == "vm not found on this node" {
@@ -173,6 +178,36 @@ func (m *marketplace) refreshOrder(ctx context.Context, o *marketplaceOrder) {
 			o.Status, o.EndedAt = "completed", &ended
 		}
 	}
+	return nil
+}
+
+// refreshOrders refreshes the active orders through refreshFromNodes: within
+// peerRefreshBudget, at most peerRefreshPerNode calls per node, nodes known
+// down not asked. Orders not refreshed keep their stored state with
+// vm_state_stale set.
+func (m *marketplace) refreshOrders(ctx context.Context, orders []marketplaceOrder) {
+	var active []*marketplaceOrder
+	var nodeOf []string
+	for i := range orders {
+		if orders[i].Status == "active" && orders[i].VMID != "" {
+			active = append(active, &orders[i])
+			nodeOf = append(nodeOf, orders[i].NodeID)
+		}
+	}
+	var peers map[string]string
+	if m.vmManager != nil {
+		peers = m.vmManager.MigrationPeers()
+	}
+	refreshFromNodes(ctx, peers, nodeOf,
+		func(fetchCtx context.Context, i int) error { return m.refreshOrder(ctx, fetchCtx, active[i]) },
+		func(i int) { active[i].VMState, active[i].VMStateStale = "unreachable", true })
+}
+
+// refreshOne refreshes one order within the same budget as a list.
+func (m *marketplace) refreshOne(ctx context.Context, o *marketplaceOrder) {
+	one := []marketplaceOrder{*o}
+	m.refreshOrders(ctx, one)
+	*o = one[0]
 }
 
 func (m *marketplace) registerOrderRoutes(r *mux.Router) {
@@ -212,6 +247,11 @@ func (m *marketplace) createOrder(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "name (1 to 64 characters), vcpus, memory_mb and disk_size_gb (> 0) are required")
 		return
 	}
+	// The image is a file name in the offer node's images directory.
+	if in.Image != "" && !validImageName(in.Image) {
+		writeJSONError(w, http.StatusBadRequest, errInvalidImage.Error())
+		return
+	}
 	ctx := r.Context()
 
 	// 1. The offer is listed (active offer of an active operator).
@@ -232,7 +272,7 @@ func (m *marketplace) createOrder(w http.ResponseWriter, r *http.Request) {
 	}
 	// 3. The offer's node is up, 4. and has room right now.
 	var node *nodeProfile
-	for _, p := range marketplaceNodeProfiles(m.db, m.vmManager, m.storagePath) {
+	for _, p := range marketplaceNodeProfiles(m.db, m.vmManager, m.storagePath, true) {
 		if p.NodeID == offer.NodeID {
 			pp := p
 			node = &pp
@@ -246,6 +286,19 @@ func (m *marketplace) createOrder(w http.ResponseWriter, r *http.Request) {
 	if node.memAvailMB() < int64(in.MemoryMB) || node.StorageFreeGB < int64(in.DiskSizeGB) {
 		writeJSONError(w, http.StatusConflict, "offer node has no capacity")
 		return
+	}
+
+	// The offer node builds the disk: when that is this node, resolve the
+	// image here (before the order exists); a peer resolves it on dispatch.
+	spec := clusterCreateSpec{
+		Name: in.Name, VCPUs: in.VCPUs, MemoryMB: in.MemoryMB, DiskSizeGB: in.DiskSizeGB, Image: in.Image,
+		OwnerID: userID, OrganizationID: buyerOrg,
+	}
+	if node.Addr == "" || node.NodeID == selfNodeID() {
+		if err := resolveSpecImage(m.storagePath, &spec); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 
 	// The price snapshot is copied from the offer row inside the INSERT, so a
@@ -267,11 +320,8 @@ func (m *marketplace) createOrder(w http.ResponseWriter, r *http.Request) {
 
 	extendWriteDeadline(w, vmCreateTimeout())
 	createCtx, cancel := context.WithTimeout(ctx, vmCreateTimeout())
-	vmID, cerr := createOrderVM(createCtx, m.db, m.vmManager, node.NodeCapacity, clusterCreateSpec{
-		Name: in.Name, VCPUs: in.VCPUs, MemoryMB: in.MemoryMB, DiskSizeGB: in.DiskSizeGB, Image: in.Image,
-		OwnerID: userID, OrganizationID: buyerOrg,
-		Tags: map[string]interface{}{"marketplace_order_id": orderID},
-	})
+	spec.Tags = map[string]interface{}{"marketplace_order_id": orderID}
+	vmID, cerr := createOrderVM(createCtx, m.db, m.vmManager, node.NodeCapacity, spec)
 	cancel()
 
 	// Bookkeeping outlives a client that hung up mid-create.
@@ -281,7 +331,13 @@ func (m *marketplace) createOrder(w http.ResponseWriter, r *http.Request) {
 		_, _ = m.db.ExecContext(bctx,
 			`UPDATE marketplace_orders SET status = 'failed', error = $2, ended_at = NOW() WHERE id = $1`,
 			orderID, cerr.Error())
-		writeJSONError(w, http.StatusBadGateway, "order guest could not be created: "+cerr.Error())
+		log.Printf("marketplace: order %s guest create failed: %s", orderID, logSafe(cerr.Error()))
+		var perr *peerRejection
+		if errors.As(cerr, &perr) && perr.Status >= 400 && perr.Status < 500 && perr.Status != http.StatusForbidden && perr.Message != "" {
+			writeJSONError(w, perr.Status, perr.Message+"; the order is marked failed")
+			return
+		}
+		writeJSONError(w, http.StatusBadGateway, "order guest could not be created; the order is marked failed")
 		return
 	}
 	if _, err := m.db.ExecContext(bctx, `
@@ -295,7 +351,7 @@ func (m *marketplace) createOrder(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "order read failed")
 		return
 	}
-	m.refreshOrder(bctx, &o)
+	m.refreshOne(bctx, &o)
 	writeJSON(w, http.StatusCreated, o)
 }
 
@@ -324,7 +380,12 @@ func (m *marketplace) listOrders(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, `role must be "buyer" or "operator"`)
 		return
 	}
-	query += ` ORDER BY o.created_at DESC`
+	limit, offset, ok := marketplacePage(w, r)
+	if !ok {
+		return
+	}
+	query += fmt.Sprintf(` ORDER BY o.created_at DESC, o.id LIMIT $%d OFFSET $%d`, len(args)+1, len(args)+2)
+	args = append(args, limit+1, offset)
 	rows, err := m.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "order query failed")
@@ -341,10 +402,12 @@ func (m *marketplace) listOrders(w http.ResponseWriter, r *http.Request) {
 		orders = append(orders, o)
 	}
 	rows.Close()
-	for i := range orders {
-		m.refreshOrder(ctx, &orders[i])
+	hasMore := len(orders) > limit
+	if hasMore {
+		orders = orders[:limit]
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"orders": orders})
+	m.refreshOrders(ctx, orders)
+	writeJSON(w, http.StatusOK, pageBody("orders", orders, limit, offset, hasMore))
 }
 
 // orderFor loads an order and the caller's relation to it. ok=false has been
@@ -382,7 +445,7 @@ func (m *marketplace) getOrder(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	m.refreshOrder(r.Context(), &o)
+	m.refreshOne(r.Context(), &o)
 	writeJSON(w, http.StatusOK, o)
 }
 
@@ -418,10 +481,11 @@ func (m *marketplace) orderAction(action string) http.HandlerFunc {
 		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 		defer cancel()
 		if err := orderVMControl(ctx, m.db, m.vmManager, o.NodeID, o.VMID, action); err != nil {
-			writeJSONError(w, http.StatusBadGateway, action+" failed: "+err.Error())
+			log.Printf("marketplace: order %s %s failed: %s", o.ID, action, logSafe(err.Error()))
+			writeJSONError(w, http.StatusBadGateway, action+" failed on the order's node")
 			return
 		}
-		m.refreshOrder(ctx, &o)
+		m.refreshOne(ctx, &o)
 		writeJSON(w, http.StatusOK, o)
 	}
 }
@@ -435,7 +499,8 @@ func (m *marketplace) cancelOrder(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	if err := orderVMControl(ctx, m.db, m.vmManager, o.NodeID, o.VMID, "delete"); err != nil {
-		writeJSONError(w, http.StatusBadGateway, "cancel failed: "+err.Error())
+		log.Printf("marketplace: order %s cancel failed: %s", o.ID, logSafe(err.Error()))
+		writeJSONError(w, http.StatusBadGateway, "cancel failed on the order's node")
 		return
 	}
 	bctx, bcancel := context.WithTimeout(context.Background(), 10*time.Second)

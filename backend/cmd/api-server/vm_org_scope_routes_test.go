@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -34,7 +35,7 @@ func TestOrgScopePowerRoutesHideCrossOrgAndPreserveSameOrg(t *testing.T) {
 	mock.ExpectQuery(`SELECT EXISTS \(SELECT 1 FROM vms WHERE id = \$1 AND organization_id = \$2\)`).
 		WithArgs(vmID, orgB).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	crossOrg := httptest.NewRequest(http.MethodPost, "/api/vms/"+vmID+"/start", nil)
-	crossOrg.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgB, "viewer"))
+	crossOrg.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgB, "operator"))
 	crossRec := httptest.NewRecorder()
 	router.ServeHTTP(crossRec, crossOrg)
 	if crossRec.Code != http.StatusNotFound {
@@ -50,7 +51,7 @@ func TestOrgScopePowerRoutesHideCrossOrgAndPreserveSameOrg(t *testing.T) {
 	mock.ExpectExec(`UPDATE vms SET state = \$2, updated_at = NOW\(\) WHERE id = \$1 AND organization_id = \$3`).
 		WithArgs(vmID, "running", orgA).WillReturnResult(sqlmock.NewResult(0, 1))
 	sameOrg := httptest.NewRequest(http.MethodPost, "/api/vms/"+vmID+"/start", nil)
-	sameOrg.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgA, "viewer"))
+	sameOrg.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgA, "operator"))
 	sameRec := httptest.NewRecorder()
 	router.ServeHTTP(sameRec, sameOrg)
 	if sameRec.Code != http.StatusOK || !strings.Contains(sameRec.Body.String(), `"state":"running"`) {
@@ -88,7 +89,13 @@ func TestOrgScopeMetricsAndInterfacesHideCrossOrgVM(t *testing.T) {
 			mock.ExpectQuery(`SELECT EXISTS \(SELECT 1 FROM vms WHERE id = \$1 AND organization_id = \$2\)`).
 				WithArgs(vmID, orgB).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 			req := httptest.NewRequest(route.method, route.path, strings.NewReader(string(route.body)))
-			req.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgB, "viewer"))
+			// Mutations need the operator role; operator is still not admin,
+			// so the cross-org VM stays hidden behind the org scope.
+			role := "viewer"
+			if route.method != http.MethodGet {
+				role = "operator"
+			}
+			req.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgB, role))
 			rec := httptest.NewRecorder()
 			router.ServeHTTP(rec, req)
 			if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), `"error":"vm not found"`) {
@@ -109,12 +116,10 @@ func TestOrgScopeMonitoringVMListExcludesOtherOrganizations(t *testing.T) {
 	defer db.Close()
 
 	orgB := "22222222-2222-2222-2222-222222222222"
-	mock.ExpectQuery(`SELECT id, name, state, organization_id FROM vms WHERE organization_id = \$1 ORDER BY created_at DESC`).
-		WithArgs(orgB).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "state", "organization_id"}).
-			AddRow("vm-b", "tenant-b-vm", "running", orgB))
-	mock.ExpectQuery(`SELECT cpu_usage, memory_usage FROM vm_metrics\s+WHERE vm_id = \$1 ORDER BY timestamp DESC LIMIT 1`).
-		WithArgs("vm-b").WillReturnRows(sqlmock.NewRows([]string{"cpu_usage", "memory_usage"}))
+	mock.ExpectQuery(regexp.QuoteMeta(sqlMonitoringVMsOrg)).
+		WithArgs(orgB, vmListDefaultLimit+1, 0).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "state", "cpu_usage", "memory_percent"}).
+			AddRow("vm-b", "tenant-b-vm", "running", nil, nil))
 	router, authMgr := newOrgScopeRouter(t, db)
 	req := httptest.NewRequest(http.MethodGet, "/api/monitoring/vms", nil)
 	req.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgB, "viewer"))
@@ -140,8 +145,8 @@ func TestOrgScopeMetricsReturnsNoContentWhenNoSampleExists(t *testing.T) {
 	router, authMgr := newOrgScopeRouter(t, db)
 	mock.ExpectQuery(`SELECT EXISTS \(SELECT 1 FROM vms WHERE id = \$1 AND organization_id = \$2\)`).
 		WithArgs(vmID, orgID).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
-	mock.ExpectQuery(`SELECT COALESCE\(cpu_usage, 0\), COALESCE\(memory_usage, 0\)\s+FROM vm_metrics WHERE vm_id = \$1\s+ORDER BY timestamp DESC\s+LIMIT 1`).
-		WithArgs(vmID).WillReturnRows(sqlmock.NewRows([]string{"cpu_usage", "memory_usage"}))
+	mock.ExpectQuery(`SELECT COALESCE\(cpu_usage, 0\), COALESCE\(memory_percent, 0\)\s+FROM vm_metrics WHERE vm_id = \$1\s+ORDER BY timestamp DESC\s+LIMIT 1`).
+		WithArgs(vmID).WillReturnRows(sqlmock.NewRows([]string{"cpu_usage", "memory_percent"}))
 	req := httptest.NewRequest(http.MethodGet, "/api/vms/"+vmID+"/metrics", nil)
 	req.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgID, "viewer"))
 	rec := httptest.NewRecorder()

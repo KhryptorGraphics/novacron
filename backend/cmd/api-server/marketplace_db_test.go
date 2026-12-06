@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -376,8 +377,12 @@ func TestMarketplaceDBPayoutsEarningsStats(t *testing.T) {
 	}
 
 	code, body := mpCall(t, seller, http.MethodGet, "/api/marketplace/payouts", "")
-	if list, _ := body["payouts"].([]interface{}); code != http.StatusOK || len(list) != 1 {
+	if list, _ := body["payouts"].([]interface{}); code != http.StatusOK || len(list) != 1 || body["has_more"] != false || body["limit"] != float64(marketplaceDefaultLimit) {
 		t.Fatalf("operator payouts = %d %v", code, body)
+	}
+	code, body = mpCall(t, admin, http.MethodGet, "/api/marketplace/payouts?limit=1&offset=1", "")
+	if list, _ := body["payouts"].([]interface{}); code != http.StatusOK || len(list) != 0 || body["has_more"] != false {
+		t.Fatalf("admin payouts past the only one = %d %v", code, body)
 	}
 	code, body = mpCall(t, newMarketplaceRouter(t, db, "operator", mpUserA), http.MethodGet, "/api/marketplace/payouts", "")
 	if list, _ := body["payouts"].([]interface{}); code != http.StatusOK || len(list) != 0 {
@@ -466,5 +471,63 @@ func TestMarketplaceDBVMDeleteRemovesRow(t *testing.T) {
 	}
 	if code := del(stray); code != http.StatusInternalServerError || rows(stray) != 1 {
 		t.Fatalf("refused vm-delete = %d, rows left %d; want 500 and the row kept", code, rows(stray))
+	}
+}
+
+// TestMarketplaceDBListPaging: the operator and order lists page with
+// limit/offset on a real database (LIMIT/OFFSET parameters, stable order) and
+// report has_more; an out-of-range limit is a 400.
+func TestMarketplaceDBListPaging(t *testing.T) {
+	db := seedMarketplaceDB(t)
+	offerID := seedListedOffer(t, db, "")
+	if _, err := db.Exec(`INSERT INTO marketplace_operators (organization_id, display_name) VALUES ($1, 'Alpha Compute')`, mpOrgA); err != nil {
+		t.Fatalf("seed operator A: %v", err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := db.Exec(`
+			INSERT INTO marketplace_orders (offer_id, buyer_organization_id, name, vcpus, memory_mb, disk_gb,
+				usd_per_vcpu_hour, usd_per_gb_egress, usd_per_migration, take_rate, status, created_at)
+			VALUES ($1, $2, $3, 1, 256, 1, 1, 0, 0, 0.12, 'completed', NOW() - make_interval(mins => $4))`,
+			offerID, mpOrgA, fmt.Sprintf("order-%d", i), i); err != nil {
+			t.Fatalf("seed order: %v", err)
+		}
+	}
+	admin := newMarketplaceRouter(t, db, "admin", mpUserA)
+	buyer := newMarketplaceRouter(t, db, "operator", mpUserA)
+
+	code, page := mpCall(t, admin, http.MethodGet, "/api/marketplace/operators?limit=1", "")
+	ops, _ := page["operators"].([]interface{})
+	if code != http.StatusOK || len(ops) != 1 || page["has_more"] != true || page["limit"] != float64(1) {
+		t.Fatalf("operators page 1 = %d %v", code, page)
+	}
+	code, page = mpCall(t, admin, http.MethodGet, "/api/marketplace/operators?limit=1&offset=1", "")
+	ops2, _ := page["operators"].([]interface{})
+	if code != http.StatusOK || len(ops2) != 1 || page["has_more"] != false ||
+		ops2[0].(map[string]interface{})["organization_id"] == ops[0].(map[string]interface{})["organization_id"] {
+		t.Fatalf("operators page 2 = %d %v", code, page)
+	}
+
+	seen := map[string]bool{}
+	for offset := 0; offset < 3; offset += 2 {
+		code, page = mpCall(t, buyer, http.MethodGet, fmt.Sprintf("/api/marketplace/orders?limit=2&offset=%d", offset), "")
+		orders, _ := page["orders"].([]interface{})
+		if code != http.StatusOK {
+			t.Fatalf("orders offset %d = %d %v", offset, code, page)
+		}
+		for _, o := range orders {
+			seen[o.(map[string]interface{})["name"].(string)] = true
+		}
+		if want := offset == 0; page["has_more"] != want {
+			t.Fatalf("orders offset %d has_more = %v", offset, page["has_more"])
+		}
+	}
+	if len(seen) != 3 {
+		t.Fatalf("paging returned %d distinct orders, want 3: %v", len(seen), seen)
+	}
+	if code, _ := mpCall(t, buyer, http.MethodGet, "/api/marketplace/orders?limit=501", ""); code != http.StatusBadRequest {
+		t.Fatalf("limit=501 = %d, want 400", code)
+	}
+	if code, _ := mpCall(t, buyer, http.MethodGet, "/api/marketplace/offers?limit=0", ""); code != http.StatusBadRequest {
+		t.Fatalf("offers limit=0 = %d, want 400", code)
 	}
 }

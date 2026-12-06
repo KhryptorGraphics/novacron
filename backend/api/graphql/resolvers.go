@@ -51,18 +51,18 @@ func (r *Resolver) Volumes(ctx context.Context, args struct{ Pagination *Paginat
 		return nil, err
 	}
 
-	// Apply pagination if provided.
-	if args.Pagination != nil {
-		start := args.Pagination.Page * args.Pagination.PageSize
-		end := start + args.Pagination.PageSize
-
-		if start > len(volumes) {
+	// Apply pagination if provided: Page is 1-based, PageSize 1..maxPageSize.
+	// The page index is compared against the page count before multiplying,
+	// so no page value can overflow into a negative slice bound.
+	if p := args.Pagination; p != nil {
+		if p.Page < 1 || p.PageSize < 1 || p.PageSize > maxPageSize {
+			return nil, fmt.Errorf("pagination needs page >= 1 and pageSize between 1 and %d", maxPageSize)
+		}
+		if p.Page-1 >= (len(volumes)+p.PageSize-1)/p.PageSize {
 			return []*StorageVolume{}, nil
 		}
-		if end > len(volumes) {
-			end = len(volumes)
-		}
-
+		start := (p.Page - 1) * p.PageSize
+		end := min(start+p.PageSize, len(volumes))
 		volumes = volumes[start:end]
 	}
 
@@ -79,6 +79,9 @@ func (r *Resolver) CreateVolume(ctx context.Context, args struct{ Input CreateVo
 	store, err := r.requireVolumeStore()
 	if err != nil {
 		return nil, err
+	}
+	if args.Input.Size < 1 || args.Input.Size > maxVolumeSizeGiB {
+		return nil, fmt.Errorf("volume size must be between 1 and %d GiB", maxVolumeSizeGiB)
 	}
 
 	tier, err := normalizeStorageTier(args.Input.Tier)

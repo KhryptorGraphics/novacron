@@ -108,24 +108,31 @@ func TestResolverVolumesPagination(t *testing.T) {
 		}
 	}
 
-	firstPage, err := resolver.Volumes(ctx, struct{ Pagination *PaginationInput }{
-		Pagination: &PaginationInput{Page: 0, PageSize: 2},
-	})
-	if err != nil {
-		t.Fatalf("list first page: %v", err)
+	page := func(p PaginationInput) ([]*StorageVolume, error) {
+		return resolver.Volumes(ctx, struct{ Pagination *PaginationInput }{Pagination: &p})
 	}
-	if len(firstPage) != 2 {
-		t.Fatalf("expected first page length 2, got %d", len(firstPage))
+	firstPage, err := page(PaginationInput{Page: 1, PageSize: 2})
+	if err != nil || len(firstPage) != 2 {
+		t.Fatalf("first page: %d volumes, err %v; want 2", len(firstPage), err)
 	}
-
-	emptyPage, err := resolver.Volumes(ctx, struct{ Pagination *PaginationInput }{
-		Pagination: &PaginationInput{Page: 2, PageSize: 2},
-	})
-	if err != nil {
-		t.Fatalf("list empty page: %v", err)
+	lastPage, err := page(PaginationInput{Page: 2, PageSize: 2})
+	if err != nil || len(lastPage) != 1 {
+		t.Fatalf("last page: %d volumes, err %v; want 1", len(lastPage), err)
 	}
-	if len(emptyPage) != 0 {
-		t.Fatalf("expected empty page, got %d results", len(emptyPage))
+	emptyPage, err := page(PaginationInput{Page: 3, PageSize: 2})
+	if err != nil || len(emptyPage) != 0 {
+		t.Fatalf("page past the end: %d volumes, err %v; want 0", len(emptyPage), err)
+	}
+	// (1<<62)*3 overflows int: the old start index wrapped negative and the
+	// slice expression panicked.
+	huge, err := page(PaginationInput{Page: 1 << 62, PageSize: 3})
+	if err != nil || len(huge) != 0 {
+		t.Fatalf("huge page: %d volumes, err %v; want an empty page", len(huge), err)
+	}
+	for _, bad := range []PaginationInput{{Page: 0, PageSize: 2}, {Page: -1, PageSize: 2}, {Page: 1, PageSize: 0}, {Page: 1, PageSize: maxPageSize + 1}} {
+		if _, err := page(bad); err == nil {
+			t.Fatalf("pagination %+v accepted", bad)
+		}
 	}
 }
 

@@ -22,6 +22,7 @@ type StorageVolume {
   updatedAt: Time!
 }
 
+"Pages are numbered from 1 (default 1, at most 1000000); pageSize defaults to 50 and is at most 100."
 input PaginationInput {
   page: Int
   pageSize: Int

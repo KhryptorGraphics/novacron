@@ -591,7 +591,7 @@ func TestBeatOnceUsesPeerCredential(t *testing.T) {
 				}
 				_ = json.NewEncoder(w).Encode(map[string]interface{}{
 					"bytes_received": len(body),
-					"elapsed_ns":    int64(time.Millisecond),
+					"elapsed_ns":     int64(time.Millisecond),
 				})
 			default:
 				w.WriteHeader(http.StatusMethodNotAllowed)

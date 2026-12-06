@@ -1,815 +1,3296 @@
 openapi: 3.0.3
 info:
-  title: NovaCron VM Management API
-  description: Distributed virtual machine management platform API
+  title: NovaCron API
   version: 1.0.0
-  contact:
-    name: NovaCron Team
-    email: support@novacron.io
+  description: The canonical NovaCron control plane (`backend/cmd/api-server`). Paths are full request paths on the API origin.
+    This document is checked against the live router by `backend/cmd/api-server/route_inventory_test.go`; `docs/CANONICAL_CONTRACT_MATRIX.md`
+    also lists the compat aliases.
   license:
-    name: Apache 2.0
-    url: https://www.apache.org/licenses/LICENSE-2.0
-
+    name: MIT
+    url: https://opensource.org/licenses/MIT
 servers:
-  - url: http://localhost:8090/api/v1
-    description: Development server
-  - url: https://api.novacron.io/v1
-    description: Production server
-
-security:
-  - bearerAuth: []
-
+- url: http://localhost:8090
+  description: Local development server (API_PORT)
 tags:
-  - name: VMs
-    description: Virtual machine management
-  - name: Migration
-    description: VM migration operations
-  - name: Storage
-    description: Storage management
-  - name: Network
-    description: Network configuration
-  - name: Monitoring
-    description: Metrics and monitoring
-  - name: Auth
-    description: Authentication and authorization
-  - name: Backup
-    description: Backup and recovery
-
+- name: Admin
+- name: Auth
+- name: Backups
+- name: Billing
+- name: Compute
+- name: Fabric
+- name: GraphQL
+- name: Internal
+- name: Marketplace
+- name: Monitoring
+- name: Network
+- name: Orchestration
+- name: Security
+- name: System
+- name: VMs
+- name: WebSocket
 paths:
-  /auth/login:
+  /api/admin/security/audit/events:
+    get:
+      tags:
+      - Security
+      summary: Audit events
+      operationId: GET_api_admin_security_audit_events
+      description: 'Alias of `/api/security/audit/events`.
+
+
+        Access: Role admin or super-admin.'
+      security: &id001
+      - bearerAuth: []
+  /api/admin/security/audit/export:
+    get:
+      tags:
+      - Security
+      summary: Export audit events
+      operationId: GET_api_admin_security_audit_export
+      description: 'Alias of `/api/security/audit/export`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/admin/security/audit/statistics:
+    get:
+      tags:
+      - Security
+      summary: Audit statistics
+      operationId: GET_api_admin_security_audit_statistics
+      description: 'Alias of `/api/security/audit/statistics`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/admin/security/cluster/{clusterId}/state:
+    get:
+      tags:
+      - Security
+      summary: Cluster security state
+      operationId: GET_api_admin_security_cluster_clusterId_state
+      description: 'Alias of `/api/security/cluster/{clusterId}/state`.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: clusterId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/admin/security/compliance:
+    get:
+      tags:
+      - Security
+      summary: Compliance report
+      operationId: GET_api_admin_security_compliance
+      description: 'Alias of `/api/security/compliance`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/admin/security/compliance/check:
     post:
       tags:
-        - Auth
-      summary: Authenticate user
-      security: []
+      - Security
+      summary: Re-run compliance checks
+      operationId: POST_api_admin_security_compliance_check
+      description: 'Alias of `/api/security/compliance/check`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/admin/security/compliance/export:
+    get:
+      tags:
+      - Security
+      summary: Export compliance report
+      operationId: GET_api_admin_security_compliance_export
+      description: 'Alias of `/api/security/compliance/export`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/admin/security/events:
+    get:
+      tags:
+      - Security
+      summary: Security events
+      operationId: GET_api_admin_security_events
+      description: 'Alias of `/api/security/events`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/admin/security/events/{eventId}/acknowledge:
+    post:
+      tags:
+      - Security
+      summary: Acknowledge a security event
+      operationId: POST_api_admin_security_events_eventId_acknowledge
+      description: 'Alias of `/api/security/events/{eventId}/acknowledge`.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: eventId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/admin/security/incidents:
+    get:
+      tags:
+      - Security
+      summary: List incidents
+      operationId: GET_api_admin_security_incidents
+      description: 'Alias of `/api/security/incidents`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+    post:
+      tags:
+      - Security
+      summary: Open a manual incident
+      operationId: POST_api_admin_security_incidents
+      description: 'Alias of `/api/security/incidents`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/admin/security/rbac/permissions:
+    get:
+      tags:
+      - Security
+      summary: List permissions
+      operationId: GET_api_admin_security_rbac_permissions
+      description: 'Alias of `/api/security/rbac/permissions`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/admin/security/rbac/roles:
+    get:
+      tags:
+      - Security
+      summary: List roles
+      operationId: GET_api_admin_security_rbac_roles
+      description: 'Alias of `/api/security/rbac/roles`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+    post:
+      tags:
+      - Security
+      summary: Create a role
+      operationId: POST_api_admin_security_rbac_roles
+      description: 'Alias of `/api/security/rbac/roles`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/admin/security/rbac/roles/{roleId}:
+    put:
+      tags:
+      - Security
+      summary: Update a role
+      operationId: PUT_api_admin_security_rbac_roles_roleId
+      description: 'Alias of `/api/security/rbac/roles/{roleId}`.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: roleId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+    delete:
+      tags:
+      - Security
+      summary: Delete a role
+      operationId: DELETE_api_admin_security_rbac_roles_roleId
+      description: 'Alias of `/api/security/rbac/roles/{roleId}`.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: roleId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/admin/security/rbac/user/{userId}/permissions:
+    get:
+      tags:
+      - Security
+      summary: A user's permissions
+      operationId: GET_api_admin_security_rbac_user_userId_permissions
+      description: 'Alias of `/api/security/rbac/user/{userId}/permissions`.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: userId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/admin/security/rbac/user/{userId}/roles:
+    get:
+      tags:
+      - Security
+      summary: A user's roles
+      operationId: GET_api_admin_security_rbac_user_userId_roles
+      description: 'Alias of `/api/security/rbac/user/{userId}/roles`.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: userId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+    post:
+      tags:
+      - Security
+      summary: Assign a user's roles
+      operationId: POST_api_admin_security_rbac_user_userId_roles
+      description: 'Alias of `/api/security/rbac/user/{userId}/roles`.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: userId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/admin/security/scan:
+    post:
+      tags:
+      - Security
+      summary: Start a security scan
+      operationId: POST_api_admin_security_scan
+      description: 'Alias of `/api/security/scan`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/admin/security/scan/{scanId}:
+    get:
+      tags:
+      - Security
+      summary: Scan result
+      operationId: GET_api_admin_security_scan_scanId
+      description: 'Alias of `/api/security/scan/{scanId}`.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: scanId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/admin/security/threats:
+    get:
+      tags:
+      - Security
+      summary: Threats
+      operationId: GET_api_admin_security_threats
+      description: 'Alias of `/api/security/threats`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/admin/security/vulnerabilities:
+    get:
+      tags:
+      - Security
+      summary: Vulnerabilities
+      operationId: GET_api_admin_security_vulnerabilities
+      description: 'Alias of `/api/security/vulnerabilities`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/admin/users:
+    get:
+      tags:
+      - Admin
+      summary: List users
+      operationId: GET_api_admin_users
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+    post:
+      tags:
+      - Admin
+      summary: Create a user
+      operationId: POST_api_admin_users
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/admin/users/{id}:
+    put:
+      tags:
+      - Admin
+      summary: Update a user
+      operationId: PUT_api_admin_users_id
+      description: 'Role must be a known role (`super-admin` alias accepted).
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+    delete:
+      tags:
+      - Admin
+      summary: Delete a user
+      operationId: DELETE_api_admin_users_id
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/admin/users/{id}/roles:
+    post:
+      tags:
+      - Admin
+      summary: Assign roles
+      operationId: POST_api_admin_users_id_roles
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/auth/2fa/backup-codes:
+    get:
+      tags:
+      - Auth
+      summary: List backup codes
+      operationId: GET_api_auth_2fa_backup_codes
+      description: 'The caller''s unused backup codes.
+
+
+        Access: Any authenticated account.'
+      security: &id002
+      - bearerAuth: []
+    post:
+      tags:
+      - Auth
+      summary: Regenerate backup codes
+      operationId: POST_api_auth_2fa_backup_codes
+      description: 'Replaces the caller''s backup codes.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/auth/2fa/disable:
+    post:
+      tags:
+      - Auth
+      summary: Disable 2FA
+      operationId: POST_api_auth_2fa_disable
+      description: 'Disables 2FA for the caller.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/auth/2fa/enable:
+    post:
+      tags:
+      - Auth
+      summary: Enable 2FA
+      operationId: POST_api_auth_2fa_enable
+      description: 'Enables 2FA after a valid code.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/auth/2fa/qr:
+    get:
+      tags:
+      - Auth
+      summary: 2FA QR code
+      operationId: GET_api_auth_2fa_qr
+      description: 'QR code for the pending TOTP secret.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/auth/2fa/setup:
+    post:
+      tags:
+      - Auth
+      summary: Start 2FA enrollment
+      operationId: POST_api_auth_2fa_setup
+      description: 'Creates a TOTP secret for the caller.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/auth/2fa/status:
+    get:
+      tags:
+      - Auth
+      summary: 2FA status
+      operationId: GET_api_auth_2fa_status
+      description: 'Whether 2FA is enabled for the caller.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/auth/2fa/verify:
+    post:
+      tags:
+      - Auth
+      summary: Verify a TOTP code
+      operationId: POST_api_auth_2fa_verify
+      description: 'Checks a code against the caller''s secret.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/auth/2fa/verify-login:
+    post:
+      tags:
+      - Auth
+      summary: Complete a 2FA login
+      operationId: POST_api_auth_2fa_verify_login
+      description: 'Body `{temp_token, code}` from the pending challenge; returns the same `AuthResponse` as login. Pending-2FA
+        tokens are refused by every other authenticated route (401 for a wrong or mismatched token).
+
+
+        Access: No credential.'
+      security: &id003 []
+  /api/auth/check-email:
+    get:
+      tags:
+      - Auth
+      summary: Email availability
+      operationId: GET_api_auth_check_email
+      description: '`?email=`; answers whether the address is free.
+
+
+        Access: No credential.'
+      security: *id003
+  /api/auth/forgot-password:
+    post:
+      tags:
+      - Auth
+      summary: Request a password reset
+      operationId: POST_api_auth_forgot_password
+      description: 'Issues a single-use `password_reset` token (SHA-256 in `auth_tokens`) and emails a link; always a generic
+        success. 503 when SMTP is unconfigured.
+
+
+        Access: No credential.'
+      security: *id003
+  /api/auth/login:
+    post:
+      tags:
+      - Auth
+      summary: Log in
+      operationId: POST_api_auth_login
+      description: 'Returns the frontend `AuthResponse`: `token` (HS256 access token with a `sid` session claim), `refreshToken`
+        (opaque; only its SHA-256 is stored), `expiresAt`, `user`, `admission`, `memberships`, `selectedCluster`, `session`.
+        Rate-limited per client (`NOVACRON_LOGIN_RATE_LIMIT`). A 2FA account gets a pending challenge instead. Each new session
+        revokes the user''s oldest live sessions beyond `AUTH_MAX_SESSIONS_PER_USER` (default 5, 1..1000).
+
+
+        Access: No credential.'
+      security: *id003
       requestBody:
         required: true
         content:
           application/json:
             schema:
               $ref: '#/components/schemas/LoginRequest'
-      responses:
-        '200':
-          description: Successful authentication
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthResponse'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-
-  /auth/refresh:
+  /api/auth/logout:
     post:
       tags:
-        - Auth
-      summary: Refresh access token
-      security: []
+      - Auth
+      summary: Log out
+      operationId: POST_api_auth_logout
+      description: 'Revokes the session named by `{refreshToken}`, falling back to the bearer token''s `sid`, so logout works
+        with an expired access token.
+
+
+        Access: No credential.'
+      security: *id003
+  /api/auth/me:
+    get:
+      tags:
+      - Auth
+      summary: Current user
+      operationId: GET_api_auth_me
+      description: 'User, memberships, selected cluster and session; needs a token with a live `sid` session.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/auth/refresh:
+    post:
+      tags:
+      - Auth
+      summary: Rotate the refresh token
+      operationId: POST_api_auth_refresh
+      description: 'Body `{refreshToken}`. Compare-and-swap rotation; reusing a rotated token revokes the session. Inactive
+        users or credentials changed after the session started answer 401.
+
+
+        Access: No credential.'
+      security: *id003
+  /api/auth/register:
+    post:
+      tags:
+      - Auth
+      summary: Register an account
+      operationId: POST_api_auth_register
+      description: 'Creates a `user` account in the default organization. Off unless `NOVACRON_ALLOW_REGISTRATION` is set
+        (403 `registration is disabled`); rate-limited per client.
+
+
+        Access: No credential.'
+      security: *id003
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/RefreshRequest'
-      responses:
-        '200':
-          description: Token refreshed
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthResponse'
-
-  /vms:
-    get:
-      tags:
-        - VMs
-      summary: List virtual machines
-      parameters:
-        - $ref: '#/components/parameters/PageParam'
-        - $ref: '#/components/parameters/LimitParam'
-        - name: status
-          in: query
-          schema:
-            $ref: '#/components/schemas/VMStatus'
-        - name: hypervisor_id
-          in: query
-          schema:
-            type: string
-            format: uuid
-      responses:
-        '200':
-          description: List of VMs
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  data:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/VM'
-                  pagination:
-                    $ref: '#/components/schemas/Pagination'
-    
+              $ref: '#/components/schemas/RegisterRequest'
+  /api/auth/resend-verification:
     post:
       tags:
-        - VMs
-      summary: Create virtual machine
+      - Auth
+      summary: Resend the verification email
+      operationId: POST_api_auth_resend_verification
+      description: 'Always `{"success":true}`; 503 when SMTP is unconfigured.
+
+
+        Access: No credential.'
+      security: *id003
+  /api/auth/reset-password:
+    post:
+      tags:
+      - Auth
+      summary: Reset the password
+      operationId: POST_api_auth_reset_password
+      description: 'Consumes a live `password_reset` token: rotates the hash, revokes sessions, marks the token used.
+
+
+        Access: No credential.'
+      security: *id003
+  /api/auth/sessions:
+    get:
+      tags:
+      - Auth
+      summary: List sessions
+      operationId: GET_api_auth_sessions
+      description: 'The caller''s unrevoked, unexpired sessions.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/auth/verify-email:
+    post:
+      tags:
+      - Auth
+      summary: Verify the email address
+      operationId: POST_api_auth_verify_email
+      description: 'Consumes a live `email_verification` token: `email_verified = TRUE`, `pending` users become `active`.
+
+
+        Access: No credential.'
+      security: *id003
+  /api/billing/invoices:
+    get:
+      tags:
+      - Billing
+      summary: List invoices
+      operationId: GET_api_billing_invoices
+      description: 'The caller''s organization''s invoices (admins: all, or `?org_id=`), newest first, `?status=`. Paged:
+        `?limit=` (default 50, max 500; out of range 400) and `?offset=`; the answer adds `limit`, `offset`, `has_more`.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 500
+          default: 50
+      - name: offset
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+  /api/billing/invoices/generate:
+    post:
+      tags:
+      - Billing
+      summary: Generate invoices
+      operationId: POST_api_billing_invoices_generate
+      description: 'Body `{org_id?, period_start?, period_end?}`; empty period = previous UTC month, empty org = every org
+        with usage. Collects peers first; idempotent per (org, period).
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/billing/invoices/{id}:
+    get:
+      tags:
+      - Billing
+      summary: Get an invoice
+      operationId: GET_api_billing_invoices_id
+      description: 'Org-scoped (404 otherwise), with priced `lines`.
+
+
+        Access: Any authenticated account.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+  /api/billing/invoices/{id}/mark-paid:
+    post:
+      tags:
+      - Billing
+      summary: Mark an invoice paid
+      operationId: POST_api_billing_invoices_id_mark_paid
+      description: 'Body `{reference}` (required); 409 unless open.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/billing/invoices/{id}/pay:
+    post:
+      tags:
+      - Billing
+      summary: Pay an invoice
+      operationId: POST_api_billing_invoices_id_pay
+      description: 'Org-scoped. Stripe checkout session URL; 503 when no gateway is configured, 409 unless open, 502 `payment
+        gateway error`.
+
+
+        Access: Any authenticated account.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+  /api/billing/invoices/{id}/void:
+    post:
+      tags:
+      - Billing
+      summary: Void an invoice
+      operationId: POST_api_billing_invoices_id_void
+      description: '409 unless open.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/billing/usage:
+    get:
+      tags:
+      - Billing
+      summary: Usage events
+      operationId: GET_api_billing_usage
+      description: 'Raw measured events for the caller''s organization (admins: all, or `?org_id=`). Paged: `?limit=` (default
+        100, max 1000; out of range 400) and `?offset=`; the answer adds `limit`, `offset`, `has_more`.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 100
+      - name: offset
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+  /api/billing/usage/collect:
+    post:
+      tags:
+      - Billing
+      summary: Collect peer usage
+      operationId: POST_api_billing_usage_collect
+      description: 'Pulls every peer''s locally produced events (idempotent via `origin_node_id`/`origin_event_id`); per-peer
+        `{imported, error}`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/billing/usage/summary:
+    get:
+      tags:
+      - Billing
+      summary: Usage summary
+      operationId: GET_api_billing_usage_summary
+      description: 'Aggregates and estimated cost over a window.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/cluster:
+    get:
+      tags:
+      - Fabric
+      summary: Fabric inventory
+      operationId: GET_api_cluster
+      description: 'Per-node capacity plus an aggregate (the SUM of independent nodes, not one pool). Admins also get each
+        node''s `addr` and `vm_count` and the aggregate `vm_count`.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/cluster/admissions:
+    get:
+      tags:
+      - Auth
+      summary: Cluster admissions
+      operationId: GET_api_cluster_admissions
+      description: 'The caller''s admissions (the local fabric is the single admitted cluster).
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/cluster/admissions/select:
+    post:
+      tags:
+      - Auth
+      summary: Select a cluster
+      operationId: POST_api_cluster_admissions_select
+      description: 'Selects the admitted cluster for the session.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/cluster/links:
+    get:
+      tags:
+      - Fabric
+      summary: Fabric links
+      operationId: GET_api_cluster_links
+      description: 'Directional throughput and measurement ages per peer; `addr` for admins only.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/cluster/nodes:
+    get:
+      tags:
+      - Fabric
+      summary: Fabric nodes with link profiles
+      operationId: GET_api_cluster_nodes
+      description: 'Capacity, reachability and measured link profile (RTT, inbound/outbound throughput, staleness) per node;
+        `addr` and `vm_count` for admins only.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/compute/jobs:
+    get:
+      tags:
+      - Compute
+      summary: List fabric jobs
+      operationId: GET_api_compute_jobs
+      description: 'Org-scoped. Each job''s `status` comes from its executing node, asked once per job within a 3 s budget:
+        concurrently per node (at most 4 calls per node), skipping a peer the heartbeat holds as unreachable and the rest
+        of a node''s jobs after its first failed call; a job not answered (or whose node is not registered) keeps its stored
+        `status` with `status_stale: true`.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+    post:
+      tags:
+      - Compute
+      summary: Submit a fabric job
+      operationId: POST_api_compute_jobs
+      description: 'Native command run by the process driver on the placed node (sandboxed with `NOVACRON_PROCESS_SANDBOX=bwrap`).
+        Admins only, and only from trusted operator hosts. 503 when no node fits or a pinned node is unreachable; other failures
+        are a 500 with a request id.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/CreateVMRequest'
-      responses:
-        '201':
-          description: VM created
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/VM'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '409':
-          $ref: '#/components/responses/Conflict'
-
-  /vms/{vm_id}:
+              $ref: '#/components/schemas/JobSubmit'
+  /api/compute/jobs/{id}:
     get:
       tags:
-        - VMs
-      summary: Get VM details
+      - Compute
+      summary: Get a fabric job
+      operationId: GET_api_compute_jobs_id
+      description: 'Org-scoped; live status from the executing node, log tails, and `exit_reason` when the process driver
+        ended the job (e.g. a memory limit).
+
+
+        Access: Any authenticated account.'
       parameters:
-        - $ref: '#/components/parameters/VMIDParam'
-      responses:
-        '200':
-          description: VM details
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/VM'
-        '404':
-          $ref: '#/components/responses/NotFound'
-    
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+  /api/compute/jobs/{id}/cancel:
+    post:
+      tags:
+      - Compute
+      summary: Cancel a fabric job
+      operationId: POST_api_compute_jobs_id_cancel
+      description: 'Org-scoped; 502 when the executing node cannot stop it.
+
+
+        Access: Any authenticated account.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+  /api/compute/work-units:
+    post:
+      tags:
+      - Compute
+      summary: Submit a work unit
+      operationId: POST_api_compute_work_units
+      description: 'Content-addressed inputs, checkpoint/retry; body includes `limits: {memory_mb, cpus, pids}` (process-driver
+        resource limits). Admins only, trusted operator hosts.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkUnitSubmit'
+  /api/compute/work-units/artifacts:
+    post:
+      tags:
+      - Compute
+      summary: Upload a work-unit artifact
+      operationId: POST_api_compute_work_units_artifacts
+      description: 'Stores an input by SHA-256.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/compute/work-units/{id}:
+    get:
+      tags:
+      - Compute
+      summary: Get a work unit
+      operationId: GET_api_compute_work_units_id
+      description: 'Org-scoped; attempts, checkpoint state, logs and `exit_reason`.
+
+
+        Access: Any authenticated account.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+  /api/compute/work-units/{id}/retry:
+    post:
+      tags:
+      - Compute
+      summary: Retry a work unit
+      operationId: POST_api_compute_work_units_id_retry
+      description: 'Restarts from the checkpoint; 409 when attempts are exhausted or it still runs.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/images:
+    get:
+      tags:
+      - Fabric
+      summary: Boot images of a node
+      operationId: GET_api_images
+      description: '`?node_id=` (default this node; a peer must be registered, else 404): `{node_id, images:[{name, size_bytes,
+        format}]}` from that node''s images directory (`<storage>/images`); `format` is `qcow2` or `raw` by magic. A peer
+        is asked over `/internal/images`; 502 when it does not answer.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/info:
+    get:
+      tags:
+      - System
+      summary: Service metadata
+      operationId: GET_api_info
+      description: 'Version and `auth.providers` (`["password"]`); the frontend shows provider buttons only for advertised
+        providers.
+
+
+        Access: No credential.'
+      security: *id003
+  /api/marketplace/admin/stats:
+    get:
+      tags:
+      - Marketplace
+      summary: Marketplace statistics
+      operationId: GET_api_marketplace_admin_stats
+      description: '`gmv_cents`, `fee_cents`, `operators`, `active_offers`, order counts by status.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/marketplace/earnings:
+    get:
+      tags:
+      - Marketplace
+      summary: My earnings
+      operationId: GET_api_marketplace_earnings
+      description: 'Net `pending_cents`, `accrued_cents`, `paid_cents`, `by_offer[]`, `monthly[]` (last 12 months).
+
+
+        Access: Role operator, admin or super-admin.'
+      security: &id004
+      - bearerAuth: []
+  /api/marketplace/nodes:
+    get:
+      tags:
+      - Marketplace
+      summary: Marketplace nodes
+      operationId: GET_api_marketplace_nodes
+      description: 'Admins: every fabric node with its operator or null; others: nodes assigned to their organization.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/marketplace/nodes/{node_id}:
     put:
       tags:
-        - VMs
-      summary: Update VM configuration
+      - Marketplace
+      summary: Assign a node
+      operationId: PUT_api_marketplace_nodes_node_id
+      description: 'Body `{operator_organization_id}` (400 unknown operator); empty releases (409 while a non-retired offer
+        uses the node or a retired one has order history).
+
+
+        Access: Role admin or super-admin.'
       parameters:
-        - $ref: '#/components/parameters/VMIDParam'
+      - name: node_id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/marketplace/offers:
+    get:
+      tags:
+      - Marketplace
+      summary: Browse offers
+      operationId: GET_api_marketplace_offers
+      description: 'Active offers of active operators (`?mine=1`: the caller''s own in any status); filters `q, arch, min_vcpus,
+        min_memory_mb, max_price, tag`; `sort=price|rating|capacity`. Paged: `?limit=` (default 50, max 500; out of range
+        400) and `?offset=`; the answer adds `limit`, `offset`, `has_more`.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+      parameters:
+      - &id005
+        name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 500
+          default: 50
+      - &id006
+        name: offset
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+    post:
+      tags:
+      - Marketplace
+      summary: Create an offer
+      operationId: POST_api_marketplace_offers
+      description: 'Registered, active operator; `node_id` must be assigned to the caller''s organization (403). Created as
+        draft.
+
+
+        Access: Role operator, admin or super-admin.'
+      security: *id004
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/UpdateVMRequest'
-      responses:
-        '200':
-          description: VM updated
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/VM'
-        '404':
-          $ref: '#/components/responses/NotFound'
-    
+              $ref: '#/components/schemas/OfferInput'
+  /api/marketplace/offers/{id}:
+    get:
+      tags:
+      - Marketplace
+      summary: Get an offer
+      operationId: GET_api_marketplace_offers_id
+      description: 'With the newest 50 `reviews`; unlisted offers only to their operator and admins.
+
+
+        Access: Any authenticated account.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+    put:
+      tags:
+      - Marketplace
+      summary: Update an offer
+      operationId: PUT_api_marketplace_offers_id
+      description: 'Owning organization; existing orders keep their price snapshot.
+
+
+        Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OfferInput'
+  /api/marketplace/offers/{id}/status:
+    post:
+      tags:
+      - Marketplace
+      summary: Change an offer's status
+      operationId: POST_api_marketplace_offers_id_status
+      description: 'Owner: draft->active, active<->paused, any->retired (else 409); admins may only pause another operator''s
+        offer (403).
+
+
+        Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+  /api/marketplace/operators:
+    get:
+      tags:
+      - Marketplace
+      summary: List operators
+      operationId: GET_api_marketplace_operators
+      description: '`{"operators":[...]}` newest first. Paged: `?limit=` (default 50, max 500; out of range 400) and `?offset=`;
+        the answer adds `limit`, `offset`, `has_more`.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+      parameters:
+      - *id005
+      - *id006
+    post:
+      tags:
+      - Marketplace
+      summary: Register as an operator
+      operationId: POST_api_marketplace_operators
+      description: 'Registers the caller''s organization (`display_name` 3..80 required, `description`, `contact_email`, `stripe_account_id`
+        `acct_...`); 409 if already registered.
+
+
+        Access: Role operator, admin or super-admin.'
+      security: *id004
+  /api/marketplace/operators/me:
+    get:
+      tags:
+      - Marketplace
+      summary: My operator profile
+      operationId: GET_api_marketplace_operators_me
+      description: '404 when not registered.
+
+
+        Access: Role operator, admin or super-admin.'
+      security: *id004
+    put:
+      tags:
+      - Marketplace
+      summary: Update my operator profile
+      operationId: PUT_api_marketplace_operators_me
+      description: '404 when not registered.
+
+
+        Access: Role operator, admin or super-admin.'
+      security: *id004
+  /api/marketplace/operators/{org_id}/status:
+    put:
+      tags:
+      - Marketplace
+      summary: Suspend or reinstate an operator
+      operationId: PUT_api_marketplace_operators_org_id_status
+      description: 'Body `{"status":"active"|"suspended"}`; suspension hides its offers and blocks new orders.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: org_id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/marketplace/orders:
+    post:
+      tags:
+      - Marketplace
+      summary: Order capacity
+      operationId: POST_api_marketplace_orders
+      description: 'Body `{offer_id, name, vcpus, memory_mb, disk_size_gb, image?}`; `image` follows the VM image rule (400
+        before the order exists). Creates a KVM guest on the offer''s node with a price and take-rate snapshot: 404 unlisted
+        offer, 400 over maxima, 503 node unreachable, 409 no capacity, 502 create failed (order marked failed; a peer''s 4xx
+        is relayed).
+
+
+        Access: Role operator, admin or super-admin.'
+      security: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrderCreate'
+    get:
+      tags:
+      - Marketplace
+      summary: List orders
+      operationId: GET_api_marketplace_orders
+      description: '`?role=buyer` (default) or `operator`; admins without a role see all. Active orders are refreshed against
+        their guest (`vm_state`) within a 3 s budget: concurrently per node (at most 4 calls per node), skipping a peer the
+        heartbeat holds as unreachable and the rest of a node''s orders after its first failed call; an order not refreshed
+        keeps its stored `status` with `vm_state: "unreachable"` and `vm_state_stale: true`. Paged: `?limit=` (default 50,
+        max 500; out of range 400) and `?offset=`; the answer adds `limit`, `offset`, `has_more`.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+      parameters:
+      - *id005
+      - *id006
+  /api/marketplace/orders/{id}:
+    get:
+      tags:
+      - Marketplace
+      summary: Get an order
+      operationId: GET_api_marketplace_orders_id
+      description: 'Buyer organization, the offer''s operator or an admin; refreshed `vm_state` (same budget and `vm_state_stale`
+        as the list).
+
+
+        Access: Any authenticated account.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+  /api/marketplace/orders/{id}/cancel:
+    post:
+      tags:
+      - Marketplace
+      summary: Cancel an order
+      operationId: POST_api_marketplace_orders_id_cancel
+      description: 'Deletes the guest and its row, then marks the order cancelled; 409 unless active.
+
+
+        Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+  /api/marketplace/orders/{id}/review:
+    post:
+      tags:
+      - Marketplace
+      summary: Review an order
+      operationId: POST_api_marketplace_orders_id_review
+      description: 'Buyer organization; `rating` 1..5, `comment` <= 2000; the order must have started and ended (409); one
+        review per order (409).
+
+
+        Access: Any authenticated account.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+  /api/marketplace/orders/{id}/start:
+    post:
+      tags:
+      - Marketplace
+      summary: Start an order's guest
+      operationId: POST_api_marketplace_orders_id_start
+      description: 'Buyer organization or admin; 409 unless active.
+
+
+        Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+  /api/marketplace/orders/{id}/stop:
+    post:
+      tags:
+      - Marketplace
+      summary: Stop an order's guest
+      operationId: POST_api_marketplace_orders_id_stop
+      description: 'Buyer organization or admin; 409 unless active; 502 when the node does not answer.
+
+
+        Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+  /api/marketplace/payouts:
+    get:
+      tags:
+      - Marketplace
+      summary: List payouts
+      operationId: GET_api_marketplace_payouts
+      description: 'Operators: their own; admins: all. Paged: `?limit=` (default 50, max 500; out of range 400) and `?offset=`;
+        the answer adds `limit`, `offset`, `has_more`.
+
+
+        Access: Role operator, admin or super-admin.'
+      security: *id004
+      parameters:
+      - *id005
+      - *id006
+  /api/marketplace/payouts/generate:
+    post:
+      tags:
+      - Marketplace
+      summary: Generate payouts
+      operationId: POST_api_marketplace_payouts_generate
+      description: 'One accrued payout per operator from marketplace lines of paid invoices not yet paid out.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/marketplace/payouts/{id}/pay:
+    post:
+      tags:
+      - Marketplace
+      summary: Pay a payout
+      operationId: POST_api_marketplace_payouts_id_pay
+      description: '409 unless accrued. Stripe transfer when configured and the operator has a Stripe account, else body `{reference}`
+        (400 without it) and provider `manual`.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/nodes/{id}:
+    get:
+      tags:
+      - Fabric
+      summary: Node detail
+      operationId: GET_api_nodes_id
+      description: '`{node_id, drain_state, vm_count}`; 404 for an unknown node.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/nodes/{id}/drain:
+    post:
+      tags:
+      - Fabric
+      summary: Drain a node
+      operationId: POST_api_nodes_id_drain
+      description: 'Moves every drainable VM off the node through the transfer machinery (median-bandwidth peer first, same-architecture
+        peers only); 202 with `migration_ids` and counts; 409 when already draining.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/orchestration/autoscaling/status:
+    get:
+      tags:
+      - Orchestration
+      summary: Autoscaling status
+      operationId: GET_api_orchestration_autoscaling_status
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/orchestration/autoscaling/targets:
+    get:
+      tags:
+      - Orchestration
+      summary: List autoscaling targets
+      operationId: GET_api_orchestration_autoscaling_targets
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+    post:
+      tags:
+      - Orchestration
+      summary: Create an autoscaling target
+      operationId: POST_api_orchestration_autoscaling_targets
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/orchestration/autoscaling/targets/{id}:
+    get:
+      tags:
+      - Orchestration
+      summary: Get an autoscaling target
+      operationId: GET_api_orchestration_autoscaling_targets_id
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+    put:
+      tags:
+      - Orchestration
+      summary: Update an autoscaling target
+      operationId: PUT_api_orchestration_autoscaling_targets_id
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
     delete:
       tags:
-        - VMs
-      summary: Delete VM
+      - Orchestration
+      summary: Delete an autoscaling target
+      operationId: DELETE_api_orchestration_autoscaling_targets_id
+      description: 'Access: Role admin or super-admin.'
       parameters:
-        - $ref: '#/components/parameters/VMIDParam'
-      responses:
-        '204':
-          description: VM deleted
-        '404':
-          $ref: '#/components/responses/NotFound'
-
-  /vms/{vm_id}/start:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/orchestration/autoscaling/targets/{id}/decision:
+    get:
+      tags:
+      - Orchestration
+      summary: Autoscaling decision
+      operationId: GET_api_orchestration_autoscaling_targets_id_decision
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/orchestration/autoscaling/targets/{id}/prediction:
+    get:
+      tags:
+      - Orchestration
+      summary: Autoscaling prediction
+      operationId: GET_api_orchestration_autoscaling_targets_id_prediction
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/orchestration/healing/status:
+    get:
+      tags:
+      - Orchestration
+      summary: Healing status
+      operationId: GET_api_orchestration_healing_status
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/orchestration/healing/targets:
+    get:
+      tags:
+      - Orchestration
+      summary: List healing targets
+      operationId: GET_api_orchestration_healing_targets
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
     post:
       tags:
-        - VMs
-      summary: Start VM
+      - Orchestration
+      summary: Create a healing target
+      operationId: POST_api_orchestration_healing_targets
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/orchestration/healing/targets/{id}:
+    get:
+      tags:
+      - Orchestration
+      summary: Get a healing target
+      operationId: GET_api_orchestration_healing_targets_id
+      description: 'Access: Role admin or super-admin.'
       parameters:
-        - $ref: '#/components/parameters/VMIDParam'
-      responses:
-        '200':
-          description: VM started
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/VMOperation'
-        '409':
-          $ref: '#/components/responses/Conflict'
-
-  /vms/{vm_id}/stop:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+    put:
+      tags:
+      - Orchestration
+      summary: Update a healing target
+      operationId: PUT_api_orchestration_healing_targets_id
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+    delete:
+      tags:
+      - Orchestration
+      summary: Delete a healing target
+      operationId: DELETE_api_orchestration_healing_targets_id
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/orchestration/healing/targets/{id}/heal:
     post:
       tags:
-        - VMs
-      summary: Stop VM
+      - Orchestration
+      summary: Heal a target now
+      operationId: POST_api_orchestration_healing_targets_id_heal
+      description: 'Healing restarts VM targets through the restart supervisor or queues a fabric transfer; service/node/cluster
+        targets, scaling and failover answer an explicit unsupported error.
+
+
+        Access: Role admin or super-admin.'
       parameters:
-        - $ref: '#/components/parameters/VMIDParam'
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/orchestration/healing/targets/{id}/health:
+    get:
+      tags:
+      - Orchestration
+      summary: Target health
+      operationId: GET_api_orchestration_healing_targets_id_health
+      description: 'Healing restarts VM targets through the restart supervisor or queues a fabric transfer; service/node/cluster
+        targets, scaling and failover answer an explicit unsupported error.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/orchestration/healing/targets/{id}/history:
+    get:
+      tags:
+      - Orchestration
+      summary: Healing history
+      operationId: GET_api_orchestration_healing_targets_id_history
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/orchestration/placement:
+    post:
+      tags:
+      - Orchestration
+      summary: Request a placement
+      operationId: POST_api_orchestration_placement
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/orchestration/placement/{id}:
+    get:
+      tags:
+      - Orchestration
+      summary: Get a placement
+      operationId: GET_api_orchestration_placement_id
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/orchestration/policies:
+    get:
+      tags:
+      - Orchestration
+      summary: List policies
+      operationId: GET_api_orchestration_policies
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+    post:
+      tags:
+      - Orchestration
+      summary: Create a policy
+      operationId: POST_api_orchestration_policies
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/orchestration/policies/evaluate-all:
+    post:
+      tags:
+      - Orchestration
+      summary: Evaluate all policies
+      operationId: POST_api_orchestration_policies_evaluate_all
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/orchestration/policies/{id}:
+    get:
+      tags:
+      - Orchestration
+      summary: Get a policy
+      operationId: GET_api_orchestration_policies_id
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+    put:
+      tags:
+      - Orchestration
+      summary: Update a policy
+      operationId: PUT_api_orchestration_policies_id
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+    delete:
+      tags:
+      - Orchestration
+      summary: Delete a policy
+      operationId: DELETE_api_orchestration_policies_id
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/orchestration/policies/{id}/evaluate:
+    post:
+      tags:
+      - Orchestration
+      summary: Evaluate a policy
+      operationId: POST_api_orchestration_policies_id_evaluate
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/orchestration/policies/{id}/validate:
+    post:
+      tags:
+      - Orchestration
+      summary: Validate a policy
+      operationId: POST_api_orchestration_policies_id_validate
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/orchestration/status:
+    get:
+      tags:
+      - Orchestration
+      summary: Orchestration status
+      operationId: GET_api_orchestration_status
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/security/audit/events:
+    get:
+      tags:
+      - Security
+      summary: Audit events
+      operationId: GET_api_security_audit_events
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/security/audit/export:
+    get:
+      tags:
+      - Security
+      summary: Export audit events
+      operationId: GET_api_security_audit_export
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/security/audit/statistics:
+    get:
+      tags:
+      - Security
+      summary: Audit statistics
+      operationId: GET_api_security_audit_statistics
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/security/cluster/{clusterId}/state:
+    get:
+      tags:
+      - Security
+      summary: Cluster security state
+      operationId: GET_api_security_cluster_clusterId_state
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: clusterId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/security/compliance:
+    get:
+      tags:
+      - Security
+      summary: Compliance report
+      operationId: GET_api_security_compliance
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/security/compliance/check:
+    post:
+      tags:
+      - Security
+      summary: Re-run compliance checks
+      operationId: POST_api_security_compliance_check
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/security/compliance/export:
+    get:
+      tags:
+      - Security
+      summary: Export compliance report
+      operationId: GET_api_security_compliance_export
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/security/events:
+    get:
+      tags:
+      - Security
+      summary: Security events
+      operationId: GET_api_security_events
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/security/events/{eventId}/acknowledge:
+    post:
+      tags:
+      - Security
+      summary: Acknowledge a security event
+      operationId: POST_api_security_events_eventId_acknowledge
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: eventId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/security/incidents:
+    get:
+      tags:
+      - Security
+      summary: List incidents
+      operationId: GET_api_security_incidents
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+    post:
+      tags:
+      - Security
+      summary: Open a manual incident
+      operationId: POST_api_security_incidents
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/security/rbac/permissions:
+    get:
+      tags:
+      - Security
+      summary: List permissions
+      operationId: GET_api_security_rbac_permissions
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/security/rbac/roles:
+    get:
+      tags:
+      - Security
+      summary: List roles
+      operationId: GET_api_security_rbac_roles
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+    post:
+      tags:
+      - Security
+      summary: Create a role
+      operationId: POST_api_security_rbac_roles
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/security/rbac/roles/{roleId}:
+    put:
+      tags:
+      - Security
+      summary: Update a role
+      operationId: PUT_api_security_rbac_roles_roleId
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: roleId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+    delete:
+      tags:
+      - Security
+      summary: Delete a role
+      operationId: DELETE_api_security_rbac_roles_roleId
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: roleId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/security/rbac/user/{userId}/permissions:
+    get:
+      tags:
+      - Security
+      summary: A user's permissions
+      operationId: GET_api_security_rbac_user_userId_permissions
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: userId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/security/rbac/user/{userId}/roles:
+    get:
+      tags:
+      - Security
+      summary: A user's roles
+      operationId: GET_api_security_rbac_user_userId_roles
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: userId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+    post:
+      tags:
+      - Security
+      summary: Assign a user's roles
+      operationId: POST_api_security_rbac_user_userId_roles
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: userId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/security/scan:
+    post:
+      tags:
+      - Security
+      summary: Start a security scan
+      operationId: POST_api_security_scan
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/security/scan/{scanId}:
+    get:
+      tags:
+      - Security
+      summary: Scan result
+      operationId: GET_api_security_scan_scanId
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: scanId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/security/threats:
+    get:
+      tags:
+      - Security
+      summary: Threats
+      operationId: GET_api_security_threats
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/security/vulnerabilities:
+    get:
+      tags:
+      - Security
+      summary: Vulnerabilities
+      operationId: GET_api_security_vulnerabilities
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /api/transfers:
+    get:
+      tags:
+      - Fabric
+      summary: List transfers
+      operationId: GET_api_transfers
+      description: 'Admission-controlled migrations with the measured link budget and compression decision; org-scoped.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+    post:
+      tags:
+      - Fabric
+      summary: Admit a transfer
+      operationId: POST_api_transfers
+      description: 'Body `{kind:"migration", vm_id, target_node, bytes_estimated?, migration_type?, compression_override?}`;
+        org-scoped VM (404 outside it); same-architecture gate (422). 202 with the transfer.
+
+
+        Access: Role operator, admin or super-admin.'
+      security: *id004
       requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransferCreate'
+  /api/transfers/{id}:
+    get:
+      tags:
+      - Fabric
+      summary: Get a transfer
+      operationId: GET_api_transfers_id
+      description: 'Org-scoped.
+
+
+        Access: Any authenticated account.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+  /api/v1/backups:
+    get:
+      tags:
+      - Backups
+      summary: List backups
+      operationId: GET_api_v1_backups
+      description: 'Org-scoped, newest first; admins see all and the file `path`.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/v1/backups/import:
+    post:
+      tags:
+      - Backups
+      summary: Import backup files
+      operationId: POST_api_v1_backups_import
+      description: 'Re-registers backup files from their `<id>.json` sidecars in this node''s backup directory after verifying
+        SHA-256; answers `{imported, skipped, rejected}` with reasons; idempotent.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/v1/backups/{id}:
+    get:
+      tags:
+      - Backups
+      summary: Get a backup
+      operationId: GET_api_v1_backups_id
+      description: 'Org-scoped (404 outside it).
+
+
+        Access: Any authenticated account.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+    delete:
+      tags:
+      - Backups
+      summary: Delete a backup
+      operationId: DELETE_api_v1_backups_id
+      description: 'Removes the file and the row; 409 while running or when the backup lives on another node.
+
+
+        Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+  /api/v1/backups/{id}/restore:
+    post:
+      tags:
+      - Backups
+      summary: Restore a backup
+      operationId: POST_api_v1_backups_id_restore
+      description: 'Body `{name, node_id?}` (`name` required). Empty or this node''s `node_id`: the backup must be held here
+        and is restored locally. A registered peer''s `node_id`: that peer fetches the file over `/internal/backups/{id}/file`,
+        verifies size and SHA-256 and builds the VM (cross-node restore). 400 unknown node; 409 unless completed, when the
+        file is missing, or when the holder is not registered on the target; 502 `peer node <id> unreachable`, or transfer/verification
+        or peer create failure (`restore on node <id> failed (peer answered <status>): <message>`, the peer''s message with
+        addresses redacted; a peer 4xx keeps its status); 503 no node credential. 201 with the VM.
+
+
+        Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BackupRestore'
+  /api/v1/migrate/jobs/{job_id}:
+    get:
+      tags:
+      - VMs
+      summary: Migration job status
+      operationId: GET_api_v1_migrate_jobs_job_id
+      description: 'Org-scoped job record (persisted; survives restarts).
+
+
+        Access: Any authenticated account.'
+      parameters:
+      - name: job_id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+  /api/v1/monitoring/alerts:
+    get:
+      tags:
+      - Monitoring
+      summary: Recent alerts
+      operationId: GET_api_v1_monitoring_alerts
+      description: 'The in-process alert store (VM errors, healing events, host CPU/memory/disk threshold alerts): the same
+        events pushed on `/api/ws/alerts`; each carries `id` and `acknowledged`.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/v1/monitoring/alerts/{id}/acknowledge:
+    post:
+      tags:
+      - Monitoring
+      summary: Acknowledge an alert
+      operationId: POST_api_v1_monitoring_alerts_id_acknowledge
+      description: 'Sets `acknowledged`, `acknowledged_by`, `acknowledged_at` (a repeat keeps the first); 404 when the alert
+        is no longer held.
+
+
+        Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+  /api/v1/monitoring/metrics:
+    get:
+      tags:
+      - Monitoring
+      summary: Host metrics
+      operationId: GET_api_v1_monitoring_metrics
+      description: 'This node''s CPU, memory, disk, network and load sample used by the routed dashboard.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/v1/monitoring/vms:
+    get:
+      tags:
+      - Monitoring
+      summary: VM monitoring summary
+      operationId: GET_api_v1_monitoring_vms
+      description: '`{"vms":[...], "limit", "offset", "has_more"}`: org-scoped VMs with their latest sample (`cpuUsage`,
+        `memoryUsage` omitted when unmeasured), newest first. Paged like `GET /api/v1/vms`.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 100
+      - name: offset
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
+  /api/v1/networks:
+    get:
+      tags:
+      - Network
+      summary: List networks
+      operationId: GET_api_v1_networks
+      description: 'Catalog networks (NovaCron-managed host bridges of this node, migration `000018`); `vm_count` is org-scoped
+        for non-admins.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+    post:
+      tags:
+      - Network
+      summary: Create a network
+      operationId: POST_api_v1_networks
+      description: 'Body `{name, cidr, gateway?, vlan_id?, mtu?}`; inserts the row and provisions the bridge (`ncbr-<id prefix>`,
+        optional 802.1Q port on `NOVACRON_NETWORK_UPLINK`, qemu-bridge-helper ACL) in one transaction. 409 on a duplicate
+        name, overlapping CIDR or host conflict.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/v1/networks/{id}:
+    get:
+      tags:
+      - Network
+      summary: Get a network
+      operationId: GET_api_v1_networks_id
+      description: 'Access: Any authenticated account.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+    delete:
+      tags:
+      - Network
+      summary: Delete a network
+      operationId: DELETE_api_v1_networks_id
+      description: 'Refused with 409 (`vm_ids`) while a VM uses it; otherwise removes the bridge and the row together.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+    patch:
+      tags:
+      - Network
+      summary: Share or unshare a network
+      operationId: PATCH_api_v1_networks_id
+      description: 'Body `{"shared": bool}`. Making a network private is refused with 409 (`vm_ids`) while VMs of other organizations
+        use it. Networks that existed before `000024` belong to the default organization and are not shared.
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security:
+      - bearerAuth: []
+      requestBody:
+        required: true
         content:
           application/json:
             schema:
               type: object
+              required:
+              - shared
               properties:
-                force:
+                shared:
                   type: boolean
-                  default: false
       responses:
         '200':
-          description: VM stopped
+          description: Success.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/VMOperation'
-
-  /vms/{vm_id}/migrate:
-    post:
-      tags:
-        - Migration
-      summary: Migrate VM to another host
-      parameters:
-        - $ref: '#/components/parameters/VMIDParam'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/MigrateVMRequest'
-      responses:
-        '202':
-          description: Migration started
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Migration'
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
         '409':
-          $ref: '#/components/responses/Conflict'
-
-  /migrations/{migration_id}:
+          $ref: '#/components/responses/Error'
+  /api/v1/vms:
     get:
       tags:
-        - Migration
-      summary: Get migration status
-      parameters:
-        - name: migration_id
-          in: path
-          required: true
-          schema:
-            type: string
-            format: uuid
-      responses:
-        '200':
-          description: Migration status
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Migration'
+      - VMs
+      summary: List VMs
+      operationId: GET_api_v1_vms
+      description: '`{"vms":[...], "limit", "offset", "has_more"}`: VMs of the caller''s organization (admins: all), newest
+        first. Paged: `?limit=` (default 100, max 1000; out of range 400) and `?offset=`.
 
-  /vms/{vm_id}/snapshots:
-    get:
-      tags:
-        - Backup
-      summary: List VM snapshots
+
+        Access: Any authenticated account.'
+      security: *id002
       parameters:
-        - $ref: '#/components/parameters/VMIDParam'
-      responses:
-        '200':
-          description: List of snapshots
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Snapshot'
-    
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 100
+      - name: offset
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+          default: 0
     post:
       tags:
-        - Backup
-      summary: Create VM snapshot
-      parameters:
-        - $ref: '#/components/parameters/VMIDParam'
+      - VMs
+      summary: Create a VM
+      operationId: POST_api_v1_vms
+      description: 'Body `name` (required), `vcpus` (1..256), `cpu_shares`, `memory_mb`, `disk_size_gb`, `image`, `tags`,
+        `node_id` (`""`/`auto`/`cluster` = best-fit placement across the fabric; a peer id dispatches there), `network_id`
+        (forces local placement), `organization_id` (admins only; others must match their claim, else 403). `image` is the
+        FILE NAME of a boot image in the creating node''s images directory (`<storage>/images`, see `GET /api/images`): anything
+        else (a path, `..`, a QEMU protocol string, a symlink, a directory) answers 400 `image must be the name of a file
+        in the node''s image directory`; empty = blank disk. 201 with the VM, `placed_on`, `placed_by`.
+
+
+        Access: Role operator, admin or super-admin.'
+      security: *id004
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/CreateSnapshotRequest'
-      responses:
-        '201':
-          description: Snapshot created
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Snapshot'
-
-  /storage/volumes:
+              $ref: '#/components/schemas/VMCreate'
+  /api/v1/vms/{id}:
     get:
       tags:
-        - Storage
-      summary: List storage volumes
-      responses:
-        '200':
-          description: List of volumes
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/StorageVolume'
-    
+      - VMs
+      summary: Get a VM
+      operationId: GET_api_v1_vms_id
+      description: 'Org-scoped detail including `vcpus`.
+
+
+        Access: Any authenticated account.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+    delete:
+      tags:
+      - VMs
+      summary: Delete a VM
+      operationId: DELETE_api_v1_vms_id
+      description: 'Deletes the guest, then its row; a driver failure keeps the row (500).
+
+
+        Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+  /api/v1/vms/{id}/backups:
     post:
       tags:
-        - Storage
-      summary: Create storage volume
+      - Backups
+      summary: Back up a VM
+      operationId: POST_api_v1_vms_id_backups
+      description: 'KVM guests on this node only (400 for process VMs, 409 `vm is not on this node`, 409 `vm has no disk image`,
+        409 while another backup of the VM runs). 202 `{backup_id, status:"running"}`.
+
+
+        Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+    get:
+      tags:
+      - Backups
+      summary: List a VM's backups
+      operationId: GET_api_v1_vms_id_backups
+      description: '`{"backups":[...]}` newest first, org-scoped.
+
+
+        Access: Any authenticated account.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+  /api/v1/vms/{id}/metrics:
+    get:
+      tags:
+      - VMs
+      summary: VM metrics
+      operationId: GET_api_v1_vms_id_metrics
+      description: 'Latest `vm_metrics` sample (`cpu_usage`, `memory_percent`); 204 when no sample exists.
+
+
+        Access: Any authenticated account.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+  /api/v1/vms/{id}/migrate:
+    post:
+      tags:
+      - VMs
+      summary: Migrate a VM (synchronous)
+      operationId: POST_api_v1_vms_id_migrate
+      description: 'Body `{target_node, migration_type?, target_addr?}`. `uri` is never accepted (400 `uri is not accepted;
+        the migration URI is chosen by the server`). `target_node` must be a registered fabric peer other than this node (400
+        otherwise). `target_addr` must equal the registered address of a fabric peer (400 otherwise, before any outbound request).
+        Same-architecture gate: 422 `migration_arch_mismatch`; an unknown target architecture adds a `warnings` entry. On
+        success the source row is removed once the destination reports the VM registered (`/internal/migrate/registration`,
+        up to 60 s); otherwise 502 `migration completed but the destination did not confirm the VM registration; the source
+        VM row was kept`. The destination learns an organization it has not seen (a row with the same id) in the transaction
+        that registers the VM.
+
+
+        Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/CreateVolumeRequest'
-      responses:
-        '201':
-          description: Volume created
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/StorageVolume'
+              $ref: '#/components/schemas/MigrateRequest'
+  /api/v1/vms/{id}/migrate/async:
+    post:
+      tags:
+      - VMs
+      summary: Migrate a VM (job)
+      operationId: POST_api_v1_vms_id_migrate_async
+      description: 'Same body, refusals and registration check as the synchronous route; answers 202 `{job_id}`. A job''s
+        `error` has peer addresses redacted.
 
-  /metrics:
+
+        Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MigrateRequest'
+  /api/v1/vms/{id}/pause:
+    post:
+      tags:
+      - VMs
+      summary: Pause a VM
+      operationId: POST_api_v1_vms_id_pause
+      description: 'Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+  /api/v1/vms/{id}/restart:
+    post:
+      tags:
+      - VMs
+      summary: Restart a VM
+      operationId: POST_api_v1_vms_id_restart
+      description: 'Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+  /api/v1/vms/{id}/resume:
+    post:
+      tags:
+      - VMs
+      summary: Resume a VM
+      operationId: POST_api_v1_vms_id_resume
+      description: 'Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+  /api/v1/vms/{id}/start:
+    post:
+      tags:
+      - VMs
+      summary: Start a VM
+      operationId: POST_api_v1_vms_id_start
+      description: 'Drives the VM manager and persists the resulting state.
+
+
+        Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+  /api/v1/vms/{id}/stop:
+    post:
+      tags:
+      - VMs
+      summary: Stop a VM
+      operationId: POST_api_v1_vms_id_stop
+      description: 'Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+  /api/v1/vms/{vm_id}/interfaces:
     get:
       tags:
-        - Monitoring
-      summary: Get system metrics
+      - Network
+      summary: List VM interfaces
+      operationId: GET_api_v1_vms_vm_id_interfaces
+      description: 'Access: Any authenticated account.'
       parameters:
-        - name: resource_type
-          in: query
-          schema:
-            type: string
-            enum: [vm, hypervisor, storage, network]
-        - name: resource_id
-          in: query
-          schema:
-            type: string
-            format: uuid
-        - name: metric_name
-          in: query
-          schema:
-            type: string
-        - name: start_time
-          in: query
-          schema:
-            type: string
-            format: date-time
-        - name: end_time
-          in: query
-          schema:
-            type: string
-            format: date-time
-      responses:
-        '200':
-          description: Metrics data
-          content:
-            application/json:
-              schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/Metric'
+      - name: vm_id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+    post:
+      tags:
+      - Network
+      summary: Attach an interface
+      operationId: POST_api_v1_vms_vm_id_interfaces
+      description: 'Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: vm_id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+  /api/v1/vms/{vm_id}/interfaces/{id}:
+    get:
+      tags:
+      - Network
+      summary: Get an interface
+      operationId: GET_api_v1_vms_vm_id_interfaces_id
+      description: 'Access: Any authenticated account.'
+      parameters:
+      - name: vm_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id002
+    put:
+      tags:
+      - Network
+      summary: Update an interface
+      operationId: PUT_api_v1_vms_vm_id_interfaces_id
+      description: 'Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: vm_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+    delete:
+      tags:
+      - Network
+      summary: Detach an interface
+      operationId: DELETE_api_v1_vms_vm_id_interfaces_id
+      description: 'Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: vm_id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+  /api/ws/alerts:
+    get:
+      tags:
+      - WebSocket
+      summary: Alert stream
+      operationId: GET_api_ws_alerts
+      description: '`{type, data, timestamp}`: `security_alert` (VM errors, healing, node unreachable/reachable, autoscaler)
+        or `vm_status`. Slow clients are disconnected.
 
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/ws/console/{vmId}:
+    get:
+      tags:
+      - WebSocket
+      summary: VM console
+      operationId: GET_api_ws_console_vmId
+      description: 'Console channel of a VM.
+
+
+        Access: Role operator, admin or super-admin.'
+      parameters:
+      - name: vmId
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id004
+  /api/ws/logs:
+    get:
+      tags:
+      - WebSocket
+      summary: Log stream
+      operationId: GET_api_ws_logs
+      description: 'api-server log entries at or above `LOG_STREAM_LEVEL`; filters `?level=`, `?components=`, `?vm_id=`. Best
+        effort.
+
+
+        Access: Role admin or super-admin.'
+      security: *id001
+  /api/ws/logs/{source}:
+    get:
+      tags:
+      - WebSocket
+      summary: Source-scoped log stream
+      operationId: GET_api_ws_logs_source
+      description: 'Access: Role admin or super-admin.'
+      parameters:
+      - name: source
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/ws/metrics:
+    get:
+      tags:
+      - WebSocket
+      summary: Metrics stream
+      operationId: GET_api_ws_metrics
+      description: '`{type:"metric", source, metrics, timestamp}` per client at `?interval=` (1-300 s), filtered by `?sources=`.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/ws/security/events:
+    get:
+      tags:
+      - WebSocket
+      summary: Security event stream
+      operationId: GET_api_ws_security_events
+      description: 'Access: Role admin or super-admin.'
+      security: *id001
+  /graphql:
+    post:
+      tags:
+      - GraphQL
+      summary: GraphQL
+      operationId: POST_graphql
+      description: 'Storage-backed volume operations only: `volumes`, `createVolume`, `changeVolumeTier`.
+
+
+        Access: Any authenticated account.'
+      security: *id002
   /health:
     get:
       tags:
-        - Monitoring
+      - System
       summary: Health check
-      security: []
-      responses:
-        '200':
-          description: System healthy
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HealthStatus'
+      operationId: GET_health
+      description: 'Backward-compatible health: database ping plus storage check; 200 healthy, 503 otherwise.
 
+
+        Access: No credential.'
+      security: *id003
+  /internal/backups/restore:
+    post:
+      tags:
+      - Internal
+      summary: Restore a peer's backup here
+      operationId: POST_internal_backups_restore
+      description: 'The holder asks this node to restore: it streams the file, verifies size and SHA-256, creates the VM and
+        removes the copy.
+
+
+        Access: Node-to-node credential (X-Migration-Secret).'
+      security: &id007
+      - nodeCredential: []
+  /internal/backups/{id}/file:
+    get:
+      tags:
+      - Internal
+      summary: Stream a backup file
+      operationId: GET_internal_backups_id_file
+      description: 'Streams a completed backup held here.
+
+
+        Access: Node-to-node credential (X-Migration-Secret).'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id007
+  /internal/billing/usage:
+    get:
+      tags:
+      - Internal
+      summary: Local usage events
+      operationId: GET_internal_billing_usage
+      description: '`?after=&limit=` (capped 5000).
+
+
+        Access: Node-to-node credential (X-Migration-Secret).'
+      security: *id007
+  /internal/cluster/capacity:
+    get:
+      tags:
+      - Internal
+      summary: Node capacity
+      operationId: GET_internal_cluster_capacity
+      description: 'Capacity, architecture and VM count of this node.
+
+
+        Access: Node-to-node credential (X-Migration-Secret).'
+      security: *id007
+  /internal/cluster/join:
+    post:
+      tags:
+      - Internal
+      summary: Join the fabric
+      operationId: POST_internal_cluster_join
+      description: 'Signed join; the seed calls the joiner back with the joiner''s credential before registering it.
+
+
+        Access: Signed message; no bearer token.'
+      security: &id008 []
+  /internal/cluster/leave:
+    post:
+      tags:
+      - Internal
+      summary: Leave the fabric
+      operationId: POST_internal_cluster_leave
+      description: 'Access: Node-to-node credential (X-Migration-Secret).'
+      security: *id007
+  /internal/cluster/probe:
+    get:
+      tags:
+      - Internal
+      summary: Inbound link probe
+      operationId: GET_internal_cluster_probe
+      description: 'Streams up to `?bytes=` of incompressible payload.
+
+
+        Access: Node-to-node credential (X-Migration-Secret).'
+      security: *id007
+    post:
+      tags:
+      - Internal
+      summary: Outbound link probe
+      operationId: POST_internal_cluster_probe
+      description: 'Receives a payload and reports the receive time.
+
+
+        Access: Node-to-node credential (X-Migration-Secret).'
+      security: *id007
+  /internal/fabric/vm-delete:
+    post:
+      tags:
+      - Internal
+      summary: Delete a fabric VM
+      operationId: POST_internal_fabric_vm_delete
+      description: 'Deletes the guest and this node''s row.
+
+
+        Access: Node-to-node credential (X-Migration-Secret).'
+      security: *id007
+  /internal/fabric/vm-logs/{id}:
+    get:
+      tags:
+      - Internal
+      summary: Fabric VM logs
+      operationId: GET_internal_fabric_vm_logs_id
+      description: 'Access: Node-to-node credential (X-Migration-Secret).'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id007
+  /internal/fabric/vm-start:
+    post:
+      tags:
+      - Internal
+      summary: Start a fabric VM
+      operationId: POST_internal_fabric_vm_start
+      description: 'Access: Node-to-node credential (X-Migration-Secret).'
+      security: *id007
+  /internal/fabric/vm-status/{id}:
+    get:
+      tags:
+      - Internal
+      summary: Fabric VM status
+      operationId: GET_internal_fabric_vm_status_id
+      description: '`{state, exit_code?, exit_reason?, error?}`.
+
+
+        Access: Node-to-node credential (X-Migration-Secret).'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id007
+  /internal/fabric/vm-stop:
+    post:
+      tags:
+      - Internal
+      summary: Stop a fabric VM
+      operationId: POST_internal_fabric_vm_stop
+      description: 'Access: Node-to-node credential (X-Migration-Secret).'
+      security: *id007
+  /internal/fabric/work-units/artifacts/{hash}:
+    head:
+      tags:
+      - Internal
+      summary: Artifact present?
+      operationId: HEAD_internal_fabric_work_units_artifacts_hash
+      description: 'Access: Node-to-node credential (X-Migration-Secret).'
+      parameters:
+      - name: hash
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id007
+    put:
+      tags:
+      - Internal
+      summary: Store an artifact
+      operationId: PUT_internal_fabric_work_units_artifacts_hash
+      description: 'Access: Node-to-node credential (X-Migration-Secret).'
+      parameters:
+      - name: hash
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id007
+  /internal/fabric/work-units/prepare:
+    post:
+      tags:
+      - Internal
+      summary: Prepare a work unit
+      operationId: POST_internal_fabric_work_units_prepare
+      description: 'Access: Node-to-node credential (X-Migration-Secret).'
+      security: *id007
+  /internal/fabric/work-units/{id}/checkpoint:
+    get:
+      tags:
+      - Internal
+      summary: Work-unit checkpoint
+      operationId: GET_internal_fabric_work_units_id_checkpoint
+      description: 'Access: Node-to-node credential (X-Migration-Secret).'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id007
+  /internal/images:
+    get:
+      tags:
+      - Internal
+      summary: Image list for a peer
+      operationId: GET_internal_images
+      description: 'Access: Node-to-node credential (X-Migration-Secret).'
+      security: *id007
+  /internal/migrate/abort:
+    post:
+      tags:
+      - Internal
+      summary: Abort an incoming migration
+      operationId: POST_internal_migrate_abort
+      description: 'Access: Node-to-node credential (X-Migration-Secret).'
+      security: *id007
+  /internal/migrate/incoming:
+    post:
+      tags:
+      - Internal
+      summary: Prepare an incoming migration
+      operationId: POST_internal_migrate_incoming
+      description: 'Access: Node-to-node credential (X-Migration-Secret).'
+      security: *id007
+  /internal/migrate/registration:
+    get:
+      tags:
+      - Internal
+      summary: Registration outcome of an incoming migration
+      operationId: GET_internal_migrate_registration
+      description: '`?vm_id=`: `{vm_id, status: pending|registered|failed, error?}`; without a recorded outcome a row this
+        node owns answers `registered`, else 404 `unknown`. The source polls it before retiring its row.
+
+
+        Access: Node-to-node credential (X-Migration-Secret).'
+      security: *id007
+      parameters:
+      - name: vm_id
+        in: query
+        required: true
+        schema:
+          type: string
+  /internal/vms/create:
+    post:
+      tags:
+      - Internal
+      summary: Create a VM for a peer
+      operationId: POST_internal_vms_create
+      description: 'Placement dispatch; the `image` name is resolved in THIS node''s images directory (400 otherwise).
+
+
+        Access: Node-to-node credential (X-Migration-Secret).'
+      security: *id007
+  /livez:
+    get:
+      tags:
+      - System
+      summary: Liveness probe
+      operationId: GET_livez
+      description: '200 while the process serves requests.
+
+
+        Access: No credential.'
+      security: *id003
+  /readyz:
+    get:
+      tags:
+      - System
+      summary: Readiness probe
+      operationId: GET_readyz
+      description: '200 once startup finished, the server is not draining and the database answers; 503 otherwise.
+
+
+        Access: No credential.'
+      security: *id003
+  /webhooks/stripe:
+    post:
+      tags:
+      - Billing
+      summary: Stripe webhook
+      operationId: POST_webhooks_stripe
+      description: 'No JWT. `Stripe-Signature` verified (5 minute tolerance); 503 without `STRIPE_WEBHOOK_SECRET`, 400 on
+        a bad signature. A paid `checkout.session.completed` marks the open invoice paid.
+
+
+        Access: Signed message; no bearer token.'
+      security: *id008
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
       bearerFormat: JWT
-
-  parameters:
-    VMIDParam:
-      name: vm_id
-      in: path
-      required: true
-      schema:
-        type: string
-        format: uuid
-    
-    PageParam:
-      name: page
-      in: query
-      schema:
-        type: integer
-        minimum: 1
-        default: 1
-    
-    LimitParam:
-      name: limit
-      in: query
-      schema:
-        type: integer
-        minimum: 1
-        maximum: 100
-        default: 20
-
+    nodeCredential:
+      type: apiKey
+      in: header
+      name: X-Migration-Secret
+      description: The receiving node's NOVACRON_NODE_SECRETS credential (or NOVACRON_MIGRATION_SECRET).
+  responses:
+    Error:
+      description: Error.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
   schemas:
-    VMStatus:
-      type: string
-      enum:
-        - running
-        - stopped
-        - suspended
-        - migrating
-        - error
-
-    VM:
+    Error:
       type: object
       required:
-        - id
-        - name
-        - status
+      - error
       properties:
-        id:
+        error:
           type: string
-          format: uuid
-        name:
+          description: Human-readable reason. 500 answers carry a fixed sentence; the cause is logged with the request id.
+        request_id:
           type: string
-        status:
-          $ref: '#/components/schemas/VMStatus'
-        hypervisor_id:
-          type: string
-          format: uuid
-        resources:
-          type: object
-          properties:
-            cpu:
-              type: integer
-            memory:
-              type: integer
-              description: Memory in MB
-            disk:
-              type: integer
-              description: Disk in GB
-        ip_address:
-          type: string
-          format: ipv4
-        mac_address:
-          type: string
-        metadata:
-          type: object
-          additionalProperties: true
-        created_at:
-          type: string
-          format: date-time
-        updated_at:
-          type: string
-          format: date-time
-
-    CreateVMRequest:
-      type: object
-      required:
-        - name
-        - resources
-      properties:
-        name:
-          type: string
-        hypervisor_id:
-          type: string
-          format: uuid
-        resources:
-          type: object
-          required:
-            - cpu
-            - memory
-            - disk
-          properties:
-            cpu:
-              type: integer
-              minimum: 1
-            memory:
-              type: integer
-              minimum: 512
-            disk:
-              type: integer
-              minimum: 10
-        network:
-          type: object
-          properties:
-            type:
-              type: string
-              enum: [bridge, nat, host, internal]
-            vlan_id:
-              type: integer
-        metadata:
-          type: object
-
-    UpdateVMRequest:
-      type: object
-      properties:
-        name:
-          type: string
-        resources:
-          type: object
-          properties:
-            cpu:
-              type: integer
-            memory:
-              type: integer
-        metadata:
-          type: object
-
-    MigrateVMRequest:
-      type: object
-      required:
-        - target_host
-      properties:
-        target_host:
-          type: string
-          format: uuid
-        live:
-          type: boolean
-          default: true
-        priority:
-          type: string
-          enum: [low, normal, high]
-          default: normal
-
-    Migration:
-      type: object
-      properties:
-        id:
-          type: string
-          format: uuid
-        vm_id:
-          type: string
-          format: uuid
-        source_host:
-          type: string
-          format: uuid
-        target_host:
-          type: string
-          format: uuid
-        status:
-          type: string
-          enum: [pending, preparing, transferring, completing, completed, failed, cancelled]
-        progress:
-          type: integer
-          minimum: 0
-          maximum: 100
-        error_message:
-          type: string
-        started_at:
-          type: string
-          format: date-time
-        completed_at:
-          type: string
-          format: date-time
-
-    VMOperation:
-      type: object
-      properties:
-        operation:
-          type: string
-        status:
-          type: string
-        message:
-          type: string
-        timestamp:
-          type: string
-          format: date-time
-
-    Snapshot:
-      type: object
-      properties:
-        id:
-          type: string
-          format: uuid
-        vm_id:
-          type: string
-          format: uuid
-        name:
-          type: string
-        description:
-          type: string
-        size_bytes:
-          type: integer
-          format: int64
-        status:
-          type: string
-          enum: [creating, available, deleting, error]
-        created_at:
-          type: string
-          format: date-time
-
-    CreateSnapshotRequest:
-      type: object
-      required:
-        - name
-      properties:
-        name:
-          type: string
-        description:
-          type: string
-
-    StorageVolume:
-      type: object
-      properties:
-        id:
-          type: string
-          format: uuid
-        name:
-          type: string
-        size_gb:
-          type: integer
-        type:
-          type: string
-          enum: [ssd, hdd, network]
-        status:
-          type: string
-          enum: [available, attached, error]
-        vm_id:
-          type: string
-          format: uuid
-        hypervisor_id:
-          type: string
-          format: uuid
-
-    CreateVolumeRequest:
-      type: object
-      required:
-        - name
-        - size_gb
-        - type
-      properties:
-        name:
-          type: string
-        size_gb:
-          type: integer
-          minimum: 1
-        type:
-          type: string
-          enum: [ssd, hdd, network]
-
-    Metric:
-      type: object
-      properties:
-        resource_type:
-          type: string
-        resource_id:
-          type: string
-          format: uuid
-        metric_name:
-          type: string
-        metric_value:
-          type: number
-        labels:
-          type: object
-          additionalProperties: true
-        timestamp:
-          type: string
-          format: date-time
-
-    HealthStatus:
-      type: object
-      properties:
-        status:
-          type: string
-          enum: [healthy, degraded, unhealthy]
-        version:
-          type: string
-        uptime:
-          type: integer
-        services:
-          type: object
-          additionalProperties:
-            type: object
-            properties:
-              status:
-                type: string
-              message:
-                type: string
-
+          description: Present on 500 answers; matches the X-Request-ID response header and the server log.
     LoginRequest:
       type: object
       required:
-        - email
-        - password
+      - password
       properties:
+        email:
+          type: string
+          format: email
+        username:
+          type: string
+        password:
+          type: string
+          format: password
+    RegisterRequest:
+      type: object
+      required:
+      - email
+      - password
+      properties:
+        username:
+          type: string
         email:
           type: string
           format: email
         password:
           type: string
-
-    RefreshRequest:
+          format: password
+        firstName:
+          type: string
+        lastName:
+          type: string
+    VMCreate:
       type: object
       required:
-        - refresh_token
+      - name
       properties:
-        refresh_token:
+        name:
           type: string
-
-    AuthResponse:
-      type: object
-      properties:
-        access_token:
+        node_id:
           type: string
-        refresh_token:
-          type: string
-        expires_in:
+          description: '"", "auto" or "cluster" = best-fit placement; a peer id dispatches there.'
+        vcpus:
           type: integer
-        user:
+          minimum: 1
+          maximum: 256
+        cpu_shares:
+          type: integer
+        memory_mb:
+          type: integer
+        disk_size_gb:
+          type: integer
+        image:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$
+          description: File name of a boot image in the creating node's images directory (GET /api/images). Empty = blank
+            disk.
+        network_id:
+          type: string
+          format: uuid
+        organization_id:
+          type: string
+          format: uuid
+          description: Admins only.
+        tags:
           type: object
-          properties:
-            id:
-              type: string
-            email:
-              type: string
-            name:
-              type: string
-            roles:
-              type: array
-              items:
-                type: string
-
-    Pagination:
+          additionalProperties: true
+    MigrateRequest:
       type: object
+      required:
+      - target_node
       properties:
-        page:
-          type: integer
-        limit:
-          type: integer
-        total:
-          type: integer
-        total_pages:
-          type: integer
-
-    Error:
-      type: object
-      properties:
-        error:
-          type: object
-          properties:
-            code:
-              type: string
-            message:
-              type: string
-            details:
-              type: object
-        request_id:
+        target_node:
           type: string
-
-  responses:
-    BadRequest:
-      description: Bad request
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/Error'
-    
-    Unauthorized:
-      description: Unauthorized
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/Error'
-    
-    Forbidden:
-      description: Forbidden
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/Error'
-    
-    NotFound:
-      description: Not found
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/Error'
-    
-    Conflict:
-      description: Conflict
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/Error'
-    
-    InternalError:
-      description: Internal server error
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/Error'
+        migration_type:
+          type: string
+          enum:
+          - live
+          - offline
+          - block
+        target_addr:
+          type: string
+          description: host:port; must equal the registered address of a fabric peer.
+      description: 'A `uri` field is refused with 400: the QEMU migration URI is chosen by the server.'
+    TransferCreate:
+      type: object
+      required:
+      - kind
+      - vm_id
+      - target_node
+      properties:
+        kind:
+          type: string
+          enum:
+          - migration
+        vm_id:
+          type: string
+          format: uuid
+        target_node:
+          type: string
+        bytes_estimated:
+          type: integer
+          format: int64
+        migration_type:
+          type: string
+        compression_override:
+          type: string
+    ProcessLimits:
+      type: object
+      properties:
+        memory_mb:
+          type: integer
+        cpus:
+          type: number
+        pids:
+          type: integer
+    JobSubmit:
+      type: object
+      required:
+      - command
+      properties:
+        name:
+          type: string
+        command:
+          type: string
+        args:
+          type: array
+          items:
+            type: string
+        env:
+          type: object
+          additionalProperties:
+            type: string
+        node_id:
+          type: string
+        memory_mb:
+          type: integer
+        vcpus:
+          type: integer
+        bytes_to_move:
+          type: integer
+        inputs_node_id:
+          type: string
+    WorkUnitSubmit:
+      type: object
+      required:
+      - command
+      properties:
+        name:
+          type: string
+        command:
+          type: string
+        args:
+          type: array
+          items:
+            type: string
+        artifact_hashes:
+          type: array
+          items:
+            type: string
+            pattern: ^[0-9a-f]{64}$
+        attempt_limit:
+          type: integer
+        node_id:
+          type: string
+        inputs_node_id:
+          type: string
+        env:
+          type: object
+          additionalProperties:
+            type: string
+        memory_mb:
+          type: integer
+        vcpus:
+          type: integer
+        limits:
+          $ref: '#/components/schemas/ProcessLimits'
+    BackupRestore:
+      type: object
+      required:
+      - name
+      properties:
+        name:
+          type: string
+        node_id:
+          type: string
+          description: Registered peer for a cross-node restore; empty = this node.
+    OfferInput:
+      type: object
+      properties:
+        node_id:
+          type: string
+        title:
+          type: string
+          minLength: 3
+          maxLength: 120
+        description:
+          type: string
+        tags:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            pattern: ^[a-z0-9-]{1,24}$
+        usd_per_vcpu_hour:
+          type: number
+          minimum: 0
+        usd_per_gb_egress:
+          type: number
+          minimum: 0
+        usd_per_migration:
+          type: number
+          minimum: 0
+        max_vcpus:
+          type: integer
+          minimum: 1
+        max_memory_mb:
+          type: integer
+          minimum: 1
+        max_disk_gb:
+          type: integer
+          minimum: 1
+    OrderCreate:
+      type: object
+      required:
+      - offer_id
+      - name
+      - vcpus
+      - memory_mb
+      - disk_size_gb
+      properties:
+        offer_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+        vcpus:
+          type: integer
+          minimum: 1
+        memory_mb:
+          type: integer
+          minimum: 1
+        disk_size_gb:
+          type: integer
+          minimum: 1
+        image:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$

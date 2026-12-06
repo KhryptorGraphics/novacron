@@ -108,7 +108,7 @@ func TestCheckMigrationArch(t *testing.T) {
 	mgr.RegisterMigrationPeer("peer-down", "127.0.0.1:1") // nothing listens: connection refused
 
 	t.Run("foreign arch is refused with both sides named", func(t *testing.T) {
-		warning, refusal := checkMigrationArch(mgr, "peer-foreign", "")
+		warning, refusal := checkMigrationArch(mgr.MigrationPeers(), "peer-foreign", "")
 		if refusal == nil || warning != "" {
 			t.Fatalf("want refusal, got warning=%q refusal=%v", warning, refusal)
 		}
@@ -118,13 +118,13 @@ func TestCheckMigrationArch(t *testing.T) {
 		}
 	})
 	t.Run("same arch under an alias spelling passes silently", func(t *testing.T) {
-		if warning, refusal := checkMigrationArch(mgr, "peer-same", ""); refusal != nil || warning != "" {
+		if warning, refusal := checkMigrationArch(mgr.MigrationPeers(), "peer-same", ""); refusal != nil || warning != "" {
 			t.Fatalf("same arch must pass cleanly, got warning=%q refusal=%v", warning, refusal)
 		}
 	})
 	for _, name := range []string{"peer-legacy", "peer-down", "not-a-peer"} {
 		t.Run("unknown arch is allowed with a warning: "+name, func(t *testing.T) {
-			warning, refusal := checkMigrationArch(mgr, name, "")
+			warning, refusal := checkMigrationArch(mgr.MigrationPeers(), name, "")
 			if refusal != nil {
 				t.Fatalf("unknown arch must not block, got %v", refusal)
 			}
@@ -135,14 +135,17 @@ func TestCheckMigrationArch(t *testing.T) {
 	}
 	t.Run("explicit probe address wins over the registered one", func(t *testing.T) {
 		// peer-same is registered same-arch, but the guest is being sent to a
-		// foreign-arch host at an explicit address.
-		_, refusal := checkMigrationArch(mgr, "peer-same", archPeer(t, "peer-same", foreignArch(), 4096))
+		// foreign-arch host at an explicit (registered) address.
+		other := archPeer(t, "peer-other", foreignArch(), 4096)
+		mgr.RegisterMigrationPeer("peer-other", other)
+		defer mgr.UnregisterMigrationPeer("peer-other")
+		_, refusal := checkMigrationArch(mgr.MigrationPeers(), "peer-same", other)
 		if refusal == nil {
 			t.Fatal("explicit foreign-arch address must be refused")
 		}
 	})
 	t.Run("migrating to self is never refused", func(t *testing.T) {
-		if warning, refusal := checkMigrationArch(mgr, "self-node", ""); refusal != nil || warning != "" {
+		if warning, refusal := checkMigrationArch(mgr.MigrationPeers(), "self-node", ""); refusal != nil || warning != "" {
 			t.Fatalf("self target: warning=%q refusal=%v", warning, refusal)
 		}
 	})
@@ -294,7 +297,7 @@ func postTransferRequest(t *testing.T, vmID, targetNode string, mgr *core_vm.VMM
 	req := httptest.NewRequest(http.MethodPost, "/api/transfers", bytes.NewReader(marshalBody(t, map[string]interface{}{
 		"kind": "migration", "vm_id": vmID, "target_node": targetNode,
 	})))
-	req.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgA, "viewer"))
+	req.Header.Set("Authorization", "Bearer "+orgScopeToken(t, authMgr, "u-user", orgA, "operator"))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	return rec
@@ -409,7 +412,7 @@ func TestDrainSkipsCrossArchPeers(t *testing.T) {
 	}
 	drain := func(router *mux.Router) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
-		router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/nodes/"+nodeID+"/drain", nil))
+		router.ServeHTTP(rec, nodeAdminRequest(http.MethodPost, "/nodes/"+nodeID+"/drain"))
 		return rec
 	}
 

@@ -44,8 +44,9 @@ func recoverMiddleware(next http.Handler) http.Handler {
 				panic(rec)
 			}
 			logger.Error("panic recovered in HTTP handler",
+				"request_id", requestIDFrom(r.Context()),
 				"method", r.Method,
-				"path", r.URL.Path,
+				"path", logSafe(r.URL.Path),
 				"panic", rec,
 				"stack", string(debug.Stack()),
 			)
@@ -284,6 +285,7 @@ const writeDeadlineSlack = 15 * time.Second
 // (and any wrapper without a deadline setter) returns http.ErrNotSupported.
 func extendWriteDeadline(w http.ResponseWriter, work time.Duration) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(work + writeDeadlineSlack))
+	extendRequestDeadline(w, work+writeDeadlineSlack)
 }
 
 // logLineBreaks flattens CR and LF for logSafe.

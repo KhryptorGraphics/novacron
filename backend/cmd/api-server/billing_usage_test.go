@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/gorilla/mux"
@@ -150,6 +152,7 @@ func TestCreateVMLocalStampsOrganization(t *testing.T) {
 			}
 			defer db.Close()
 
+			expectLearnOrg(mock, tc.wantArg)
 			mock.ExpectExec("INSERT INTO vms").
 				WithArgs(sqlmock.AnyArg(), "org-vm", "stopped", 1, 512, 1,
 					sqlmock.AnyArg(), // os_type
@@ -161,6 +164,7 @@ func TestCreateVMLocalStampsOrganization(t *testing.T) {
 					"",               // network_id (none requested)
 				).
 				WillReturnResult(sqlmock.NewResult(1, 1))
+			expectLearnOrgCommit(mock, tc.wantArg)
 
 			vmID, state, err := createVMLocal(t.Context(), db, nil, clusterCreateSpec{
 				Name: "org-vm", MemoryMB: 512, DiskSizeGB: 1, OrganizationID: tc.specOrg,
@@ -212,6 +216,7 @@ func TestClusterCreateStampsCallerOrganization(t *testing.T) {
 
 			// The org argument must land in the organization_id slot (11th) --
 			// the owner columns right before it stay empty for this token.
+			expectLearnOrg(mock, tc.wantArg)
 			mock.ExpectExec("INSERT INTO vms").
 				WithArgs(sqlmock.AnyArg(), "org-create", "stopped", 1, 512, 1,
 					sqlmock.AnyArg(), // os_type
@@ -223,6 +228,7 @@ func TestClusterCreateStampsCallerOrganization(t *testing.T) {
 					"",               // network_id (none requested)
 				).
 				WillReturnResult(sqlmock.NewResult(1, 1))
+			expectLearnOrgCommit(mock, tc.wantArg)
 
 			req := httptest.NewRequest(http.MethodPost, "/api/vms",
 				strings.NewReader(`{"name":"org-create","memory_mb":512,"disk_size_gb":1}`))
@@ -253,4 +259,82 @@ func absDiff(a, b float64) float64 {
 		return a - b
 	}
 	return b - a
+}
+
+// expectLearnOrg queues the transaction createVMLocal opens for a UUID org:
+// the organization row is learned (ON CONFLICT DO NOTHING) before the VM row.
+// No org means no transaction.
+func expectLearnOrg(mock sqlmock.Sqlmock, org string) {
+	if org == "" {
+		return
+	}
+	mock.ExpectBegin()
+	mock.ExpectExec(`INSERT INTO organizations \(id, name, slug\) VALUES \(\$1::uuid, \$2, \$3\) ON CONFLICT DO NOTHING`).
+		WithArgs(org, sqlmock.AnyArg(), "fabric-"+org).WillReturnResult(sqlmock.NewResult(0, 0))
+}
+
+func expectLearnOrgCommit(mock sqlmock.Sqlmock, org string) {
+	if org != "" {
+		mock.ExpectCommit()
+	}
+}
+
+// GET /billing/usage pages: limit+1 rows at the requested offset (default
+// 100), has_more from the extra row, out-of-range paging a 400 before any
+// query.
+func TestUsageListPaged(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	router := mux.NewRouter()
+	api := router.PathPrefix("/api").Subrouter()
+	api.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), "role", "admin")))
+		})
+	})
+	registerBillingUsageRoutes(api, db)
+
+	cols := []string{"organization_id", "user_id", "event_type", "vm_id", "job_id", "source_node_id", "target_node_id", "quantity", "unit", "metadata", "occurred_at"}
+	rows := sqlmock.NewRows(cols)
+	for range 3 {
+		rows.AddRow(defaultOrganizationID, "", "vcpu_seconds", "", "", "", "", 60.0, "vcpu_seconds", []byte(`{}`), time.Now())
+	}
+	mock.ExpectQuery(`ORDER BY occurred_at DESC, id DESC LIMIT \$3 OFFSET \$4`).
+		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), 3, 10).WillReturnRows(rows)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/billing/usage?limit=2&offset=10", nil))
+	var body struct {
+		Events  []usageEvent `json:"events"`
+		Limit   int          `json:"limit"`
+		Offset  int          `json:"offset"`
+		HasMore bool         `json:"has_more"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("%d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	if len(body.Events) != 2 || !body.HasMore || body.Limit != 2 || body.Offset != 10 {
+		t.Fatalf("page = %+v", body)
+	}
+
+	mock.ExpectQuery(`LIMIT \$3 OFFSET \$4`).WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), usageListDefaultLimit+1, 0).
+		WillReturnRows(sqlmock.NewRows(cols))
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/billing/usage", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("default page: %d %s", rec.Code, rec.Body.String())
+	}
+
+	for _, q := range []string{"limit=0", "limit=1001", "offset=-1"} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/billing/usage?"+q, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: want 400, got %d", q, rec.Code)
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -49,7 +49,7 @@ func TestReconcileVMStateOnlyTouchesOwnRows(t *testing.T) {
 	})
 
 	const (
-		ownVM = "11111111-1111-1111-1111-111111111111"
+		ownVM  = "11111111-1111-1111-1111-111111111111"
 		peerVM = "22222222-2222-2222-2222-222222222222"
 	)
 	self := selfNodeID()

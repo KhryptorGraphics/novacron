@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -27,9 +28,9 @@ import (
 // stripeConfig is the gateway surface, read from env on every call so an
 // operator can rotate keys without a restart.
 type stripeConfig struct {
-	SecretKey       string
-	WebhookSecret   string
-	APIBase         string
+	SecretKey     string
+	WebhookSecret string
+	APIBase       string
 }
 
 // loadStripeConfig reads STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET and
@@ -51,8 +52,10 @@ func loadStripeConfig() stripeConfig {
 func (c stripeConfig) enabled() bool { return c.SecretKey != "" }
 
 // createCheckoutSession creates a one-shot payment checkout session for the
-// invoice total and returns its id and hosted URL.
-func (c stripeConfig) createCheckoutSession(ctx context.Context, invoiceID, invoiceNumber string, totalCents int64, successURL, cancelURL string) (sessionID, checkoutURL string, err error) {
+// invoice total and returns its id and hosted URL. The URL is where the pay
+// route sends the payer's browser, so anything but an https URL with a host
+// is refused before it can be stored.
+func (c stripeConfig) createCheckoutSession(ctx context.Context, invoiceID, invoiceNumber, currency string, totalCents int64, successURL, cancelURL string) (sessionID, checkoutURL string, err error) {
 	form := url.Values{}
 	form.Set("mode", "payment")
 	form.Set("client_reference_id", invoiceID)
@@ -60,11 +63,11 @@ func (c stripeConfig) createCheckoutSession(ctx context.Context, invoiceID, invo
 	form.Set("success_url", successURL)
 	form.Set("cancel_url", cancelURL)
 	form.Set("line_items[0][quantity]", "1")
-	form.Set("line_items[0][price_data][currency]", "usd")
+	form.Set("line_items[0][price_data][currency]", strings.ToLower(currency))
 	form.Set("line_items[0][price_data][unit_amount]", strconv.FormatInt(totalCents, 10))
 	form.Set("line_items[0][price_data][product_data][name]", "NovaCron invoice "+invoiceNumber)
 
-	reply, err := c.post(ctx, "/v1/checkout/sessions", form)
+	reply, err := c.do(ctx, http.MethodPost, "/v1/checkout/sessions", form, "")
 	if err != nil {
 		return "", "", err
 	}
@@ -73,19 +76,48 @@ func (c stripeConfig) createCheckoutSession(ctx context.Context, invoiceID, invo
 	if id == "" || u == "" {
 		return "", "", fmt.Errorf("stripe checkout session missing id or url")
 	}
+	if !isHTTPSURL(u) {
+		return "", "", fmt.Errorf("stripe checkout session url is not https")
+	}
 	return id, u, nil
 }
 
+// checkoutSessionStatus reads a checkout session's status ("open",
+// "complete" or "expired") so the pay route can reuse a live session instead
+// of replacing the reference a payer may still complete.
+func (c stripeConfig) checkoutSessionStatus(ctx context.Context, sessionID string) (string, error) {
+	reply, err := c.do(ctx, http.MethodGet, "/v1/checkout/sessions/"+url.PathEscape(sessionID), nil, "")
+	if err != nil {
+		return "", err
+	}
+	status, _ := reply["status"].(string)
+	if status == "" {
+		return "", fmt.Errorf("stripe checkout session missing status")
+	}
+	return status, nil
+}
+
+// isHTTPSURL reports whether raw is an absolute https URL with a host.
+func isHTTPSURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Host != ""
+}
+
+// payoutIdempotencyKey is the Idempotency-Key every transfer attempt for one
+// payout carries, so a retried attempt can never create a second transfer.
+func payoutIdempotencyKey(payoutID string) string { return "payout-" + payoutID }
+
 // createTransfer moves net_cents to a connected account (the marketplace
-// payout path); returns the transfer id.
-func (c stripeConfig) createTransfer(ctx context.Context, amountCents int64, destinationAccount, transferGroup string) (transferID string, err error) {
+// payout path) and returns the transfer id. The payout id is both the
+// transfer_group and, through payoutIdempotencyKey, the Idempotency-Key.
+func (c stripeConfig) createTransfer(ctx context.Context, amountCents int64, destinationAccount, payoutID string) (transferID string, err error) {
 	form := url.Values{}
 	form.Set("amount", strconv.FormatInt(amountCents, 10))
 	form.Set("currency", "usd")
 	form.Set("destination", destinationAccount)
-	form.Set("transfer_group", transferGroup)
+	form.Set("transfer_group", payoutID)
 
-	reply, err := c.post(ctx, "/v1/transfers", form)
+	reply, err := c.do(ctx, http.MethodPost, "/v1/transfers", form, payoutIdempotencyKey(payoutID))
 	if err != nil {
 		return "", err
 	}
@@ -96,30 +128,60 @@ func (c stripeConfig) createTransfer(ctx context.Context, amountCents int64, des
 	return id, nil
 }
 
-// post sends a form-encoded request with the bearer token and decodes the
-// JSON reply. A non-2xx reply becomes an error carrying Stripe's
-// error.message when present.
-func (c stripeConfig) post(ctx context.Context, path string, form url.Values) (map[string]interface{}, error) {
+// findTransferByGroup returns the id of a transfer already made for a payout
+// (transfer_group = payout id), or "" when there is none. A payout left
+// 'paying' is checked this way before it is retried, which also covers a
+// retry after Stripe's 24 hour idempotency window.
+func (c stripeConfig) findTransferByGroup(ctx context.Context, payoutID string) (string, error) {
+	q := url.Values{}
+	q.Set("transfer_group", payoutID)
+	q.Set("limit", "1")
+	reply, err := c.do(ctx, http.MethodGet, "/v1/transfers?"+q.Encode(), nil, "")
+	if err != nil {
+		return "", err
+	}
+	data, _ := reply["data"].([]interface{})
+	if len(data) == 0 {
+		return "", nil
+	}
+	first, _ := data[0].(map[string]interface{})
+	id, _ := first["id"].(string)
+	return id, nil
+}
+
+// do sends a request with the bearer token (form-encoded for POST, with an
+// Idempotency-Key when one is given) and decodes the JSON reply. A non-2xx
+// reply becomes an error carrying Stripe's error.message when present.
+func (c stripeConfig) do(ctx context.Context, method, path string, form url.Values, idempotencyKey string) (map[string]interface{}, error) {
 	endpoint := strings.TrimSuffix(c.APIBase, "/") + path
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	var body io.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.SecretKey)
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("stripe request %s: %w", path, err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 
 	var out map[string]interface{}
-	_ = json.Unmarshal(body, &out)
+	_ = json.Unmarshal(raw, &out)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := fmt.Sprintf("stripe %s: %s", resp.Status, strings.TrimSpace(string(body)))
+		msg := fmt.Sprintf("stripe %s: %s", resp.Status, strings.TrimSpace(string(raw)))
 		if errObj, ok := out["error"].(map[string]interface{}); ok {
 			if m, ok := errObj["message"].(string); ok && m != "" {
 				msg = m
@@ -212,6 +274,8 @@ func registerStripeWebhook(root *mux.Router, db *sql.DB) {
 					ID                string `json:"id"`
 					PaymentStatus     string `json:"payment_status"`
 					ClientReferenceID string `json:"client_reference_id"`
+					AmountTotal       *int64 `json:"amount_total"`
+					Currency          string `json:"currency"`
 				} `json:"object"`
 			} `json:"data"`
 		}
@@ -221,12 +285,43 @@ func registerStripeWebhook(root *mux.Router, db *sql.DB) {
 		}
 
 		if event.Type == "checkout.session.completed" && event.Data.Object.PaymentStatus == "paid" && db != nil {
-			_, _ = db.ExecContext(r.Context(), `
-				UPDATE invoices SET status='paid', paid_at=NOW(), payment_provider='stripe', payment_reference=$2
-				WHERE id = $1 AND status = 'open'`,
-				event.Data.Object.ClientReferenceID, event.Data.Object.ID)
+			if err := applyCheckoutCompleted(r.Context(), db, event.Data.Object.ClientReferenceID,
+				event.Data.Object.ID, event.Data.Object.AmountTotal, event.Data.Object.Currency); err != nil {
+				log.Printf("billing: stripe webhook ignored session %s for invoice %s: %s",
+					logSafe(event.Data.Object.ID), logSafe(event.Data.Object.ClientReferenceID), logSafe(err.Error()))
+			}
 		}
-		// Every verified event answers 200 so Stripe stops retrying.
+		// Every verified event answers 200 so Stripe stops retrying, including
+		// one that was ignored: retrying it would never make it match.
 		writeJSON(w, http.StatusOK, map[string]interface{}{"received": true})
 	}).Methods(http.MethodPost)
+}
+
+// sqlMarkInvoicePaidByCheckout settles an invoice only when the completed
+// session is the one the pay route created for it (payment_reference) and
+// Stripe collected exactly the invoice's total in its currency. Any other
+// Checkout or Payment Link on the account can set client_reference_id, so
+// the invoice id alone proves nothing.
+const sqlMarkInvoicePaidByCheckout = `
+	UPDATE invoices SET status = 'paid', paid_at = NOW(), payment_provider = 'stripe'
+	WHERE id = $1 AND status = 'open' AND payment_reference = $2
+	  AND total_cents = $3 AND lower(currency) = lower($4)`
+
+// applyCheckoutCompleted applies a verified checkout.session.completed event.
+// It returns an error describing why the event did not settle an invoice.
+func applyCheckoutCompleted(ctx context.Context, db *sql.DB, invoiceID, sessionID string, amountTotal *int64, currency string) error {
+	if !isUUID(invoiceID) {
+		return fmt.Errorf("client_reference_id is not an invoice id")
+	}
+	if sessionID == "" || amountTotal == nil || currency == "" {
+		return fmt.Errorf("event lacks session id, amount_total or currency")
+	}
+	res, err := db.ExecContext(ctx, sqlMarkInvoicePaidByCheckout, invoiceID, sessionID, *amountTotal, currency)
+	if err != nil {
+		return fmt.Errorf("update invoice: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("no open invoice with this session, amount %d and currency %q", *amountTotal, currency)
+	}
+	return nil
 }

@@ -38,3 +38,8 @@ DROP TYPE IF EXISTS migration_type;
 DROP TYPE IF EXISTS vm_state;
 DROP TYPE IF EXISTS user_role;
 DROP TYPE IF EXISTS user_status;
+
+-- Drop the extensions the up migration created. Extensions are per database;
+-- once every migration is reverted nothing in this schema uses them.
+DROP EXTENSION IF EXISTS pgcrypto;
+DROP EXTENSION IF EXISTS "uuid-ossp";

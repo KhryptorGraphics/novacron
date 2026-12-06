@@ -45,9 +45,14 @@ func marketplaceTakeRate() float64 {
 }
 
 // marketplaceNodeProfiles is the live node inventory (capacity plus measured
-// links). A package variable so handler tests can supply a fixed fabric.
-var marketplaceNodeProfiles = func(db *sql.DB, vmManager *core_vm.VMManager, storagePath string) []nodeProfile {
-	return nodeProfiles(vmManager, storagePath, db)
+// links). wait=true (an order's capacity check) waits for a peer not observed
+// yet; browse views pass false and see it unreachable meanwhile. A package
+// variable so handler tests can supply a fixed fabric.
+var marketplaceNodeProfiles = func(db *sql.DB, vmManager *core_vm.VMManager, storagePath string, wait bool) []nodeProfile {
+	if wait {
+		return nodeProfiles(vmManager, storagePath, db)
+	}
+	return inventoryNodeProfiles(vmManager, storagePath, db)
 }
 
 // marketplace carries the dependencies every marketplace handler shares.
@@ -188,13 +193,30 @@ func (m *marketplace) loadOperator(ctx context.Context, orgID string) (marketpla
 	return op, err == nil, err
 }
 
+// Marketplace list paging: ?limit= (default 50, max 500) and ?offset=.
+const (
+	marketplaceDefaultLimit = 50
+	marketplaceMaxLimit     = 500
+)
+
+// marketplacePage reads ?limit= and ?offset= for the marketplace lists; see
+// listPage.
+func marketplacePage(w http.ResponseWriter, r *http.Request) (limit, offset int, ok bool) {
+	return listPage(w, r, marketplaceDefaultLimit, marketplaceMaxLimit)
+}
+
 func (m *marketplace) listOperators(w http.ResponseWriter, r *http.Request) {
 	if !mpIsAdmin(r.Context()) {
 		writeJSONError(w, http.StatusForbidden, "admin role required")
 		return
 	}
+	limit, offset, ok := marketplacePage(w, r)
+	if !ok {
+		return
+	}
 	rows, err := m.db.QueryContext(r.Context(),
-		`SELECT `+operatorColumns+` FROM marketplace_operators ORDER BY created_at DESC`)
+		`SELECT `+operatorColumns+` FROM marketplace_operators ORDER BY created_at DESC, organization_id LIMIT $1 OFFSET $2`,
+		limit+1, offset)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "operator query failed")
 		return
@@ -209,7 +231,11 @@ func (m *marketplace) listOperators(w http.ResponseWriter, r *http.Request) {
 		}
 		ops = append(ops, op)
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"operators": ops})
+	hasMore := len(ops) > limit
+	if hasMore {
+		ops = ops[:limit]
+	}
+	writeJSON(w, http.StatusOK, pageBody("operators", ops, limit, offset, hasMore))
 }
 
 func (m *marketplace) registerOperator(w http.ResponseWriter, r *http.Request) {
@@ -441,7 +467,7 @@ func (m *marketplace) listNodes(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "node query failed")
 		return
 	}
-	profiles := marketplaceNodeProfiles(m.db, m.vmManager, m.storagePath)
+	profiles := marketplaceNodeProfiles(m.db, m.vmManager, m.storagePath, false)
 	writeJSON(w, http.StatusOK, map[string]interface{}{"nodes": buildNodeViews(profiles, assigned, admin)})
 }
 
@@ -519,7 +545,7 @@ func (m *marketplace) assignNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var p *nodeProfile
-	for _, prof := range marketplaceNodeProfiles(m.db, m.vmManager, m.storagePath) {
+	for _, prof := range marketplaceNodeProfiles(m.db, m.vmManager, m.storagePath, false) {
 		if prof.NodeID == nodeID {
 			pp := prof
 			p = &pp
@@ -819,6 +845,10 @@ func (m *marketplace) listOffers(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	limit, offset, ok := marketplacePage(w, r)
+	if !ok {
+		return
+	}
 	query := offerSelect + ` WHERE f.status = 'active' AND op.status = 'active'`
 	args := []interface{}{}
 	if r.URL.Query().Get("mine") == "1" {
@@ -847,7 +877,7 @@ func (m *marketplace) listOffers(w http.ResponseWriter, r *http.Request) {
 	}
 	rows.Close()
 	if len(offers) > 0 {
-		attachNodes(offers, marketplaceNodeProfiles(m.db, m.vmManager, m.storagePath))
+		attachNodes(offers, marketplaceNodeProfiles(m.db, m.vmManager, m.storagePath, false))
 	}
 	out := offers[:0]
 	for _, o := range offers {
@@ -856,7 +886,17 @@ func (m *marketplace) listOffers(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	sortOffers(out, r.URL.Query().Get("sort"))
-	writeJSON(w, http.StatusOK, map[string]interface{}{"offers": out})
+	// Filters and sort need the live node data, so the page is cut after them.
+	hasMore := offset+limit < len(out)
+	if offset >= len(out) {
+		out = out[:0]
+	} else {
+		out = out[offset:]
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	writeJSON(w, http.StatusOK, pageBody("offers", out, limit, offset, hasMore))
 }
 
 // visibleOffer loads an offer the caller may see: listed offers to anyone,
@@ -908,7 +948,7 @@ func (m *marketplace) getOffer(w http.ResponseWriter, r *http.Request) {
 		reviews = append(reviews, rv)
 	}
 	one := []offerView{o}
-	attachNodes(one, marketplaceNodeProfiles(m.db, m.vmManager, m.storagePath))
+	attachNodes(one, marketplaceNodeProfiles(m.db, m.vmManager, m.storagePath, false))
 	writeJSON(w, http.StatusOK, offerDetail{offerView: one[0], Reviews: reviews})
 }
 
@@ -989,7 +1029,7 @@ func (m *marketplace) answerOffer(w http.ResponseWriter, r *http.Request, id str
 		return
 	}
 	one := []offerView{o}
-	attachNodes(one, marketplaceNodeProfiles(m.db, m.vmManager, m.storagePath))
+	attachNodes(one, marketplaceNodeProfiles(m.db, m.vmManager, m.storagePath, false))
 	writeJSON(w, status, one[0])
 }
 
@@ -1051,6 +1091,11 @@ func offerStatusMoveAllowed(from, to string) bool {
 }
 
 func (m *marketplace) setOfferStatus(w http.ResponseWriter, r *http.Request) {
+	// Role first: a viewer is refused before the body is even read.
+	if !mpIsOperator(r.Context()) {
+		writeJSONError(w, http.StatusForbidden, "operator role required")
+		return
+	}
 	id := mux.Vars(r)["id"]
 	var in struct {
 		Status string `json:"status"`
@@ -1069,10 +1114,6 @@ func (m *marketplace) setOfferStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	if !mpIsOperator(ctx) {
-		writeJSONError(w, http.StatusForbidden, "operator role required")
-		return
-	}
 	var owner, from string
 	err := m.db.QueryRowContext(ctx,
 		`SELECT operator_organization_id::text, status FROM marketplace_offers WHERE id = $1`, id).Scan(&owner, &from)

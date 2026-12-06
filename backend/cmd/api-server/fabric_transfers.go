@@ -260,7 +260,9 @@ func (s *transferStore) start(t *fabricTransfer) {
 		t.FinishedAt = &now
 		if err != nil {
 			t.Status = transferFailed
-			t.Error = err.Error()
+			// Operators read this; the migration error can name peer addresses.
+			t.Error = sanitizePeerText(err.Error())
+			log.Printf("fabric transfer %s failed: %s", t.ID, logSafe(err.Error()))
 		} else {
 			t.Status = transferCompleted
 			t.BytesMoved = t.BytesEstimated
@@ -347,17 +349,21 @@ func registerFabricTransferRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *
 				orgID = usageOrgForVM(context.Background(), db, t.VMID)
 			}
 			var startedAt time.Time
-			if t.StartedAt != nil { startedAt = *t.StartedAt }
+			if t.StartedAt != nil {
+				startedAt = *t.StartedAt
+			}
 			duration := time.Since(startedAt).Seconds()
-			if duration < 0 { duration = 0 }
+			if duration < 0 {
+				duration = 0
+			}
 			recordUsageEvent(context.Background(), db, usageEvent{
 				OrganizationID: orgID,
-				EventType: "egress_bytes",
-				VMID:       t.VMID,
-				TargetNodeID: t.TargetNode,
-				Quantity:   float64(t.BytesMoved),
-				Unit:       "bytes",
-				OccurredAt: time.Now().UTC(),
+				EventType:      "egress_bytes",
+				VMID:           t.VMID,
+				TargetNodeID:   t.TargetNode,
+				Quantity:       float64(t.BytesMoved),
+				Unit:           "bytes",
+				OccurredAt:     time.Now().UTC(),
 				Metadata: map[string]interface{}{
 					"transfer_id": t.ID, "kind": t.Kind, "compression": t.Compression,
 					"duration_s": duration, "measured_bps": t.MeasuredBps,
@@ -369,12 +375,12 @@ func registerFabricTransferRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *
 			if t.Kind == "migration" && t.Status == transferCompleted {
 				recordUsageEvent(context.Background(), db, usageEvent{
 					OrganizationID: orgID,
-					EventType: "migration",
-					VMID:       t.VMID,
-					TargetNodeID: t.TargetNode,
-					Quantity:   1,
-					Unit:       "count",
-					OccurredAt: time.Now().UTC(),
+					EventType:      "migration",
+					VMID:           t.VMID,
+					TargetNodeID:   t.TargetNode,
+					Quantity:       1,
+					Unit:           "count",
+					OccurredAt:     time.Now().UTC(),
 					Metadata: map[string]interface{}{
 						"transfer_id": t.ID, "bytes_moved": t.BytesMoved,
 						"compression": t.Compression,
@@ -385,6 +391,12 @@ func registerFabricTransferRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *
 	}
 
 	apiRouter.HandleFunc("/transfers", func(w http.ResponseWriter, r *http.Request) {
+		// Admitting a transfer moves a guest: an operator action. Reads of
+		// the transfer list stay org-scoped for every role.
+		if !hasAnyRole(r.Context(), "operator", "admin", "super-admin") {
+			writeJSONError(w, http.StatusForbidden, "insufficient permissions")
+			return
+		}
 		var req struct {
 			Kind           string `json:"kind"`
 			VMID           string `json:"vm_id"`
@@ -584,6 +596,10 @@ func migrationTransferRunner(db *sql.DB) func(context.Context, *fabricTransfer, 
 			opts["multifd_compression_level"] = "1"
 		}
 		if err := vmManager.MigrateVM(ctx, t.VMID, t.TargetNode, opts); err != nil {
+			return err
+		}
+		// Keep the source row unless the destination registered the VM.
+		if err := confirmMigratedDest(ctx, vmManager.MigrationPeers(), t.TargetNode, opts["target_addr"], t.VMID); err != nil {
 			return err
 		}
 		return retireMigratedSourceRow(ctx, db, t.VMID)

@@ -57,13 +57,15 @@ func mpCall(t *testing.T, h http.Handler, method, path, body string) (int, map[s
 func fakeFabric(t *testing.T, profiles ...nodeProfile) {
 	t.Helper()
 	prev := marketplaceNodeProfiles
-	marketplaceNodeProfiles = func(*sql.DB, *core_vm.VMManager, string) []nodeProfile { return profiles }
+	marketplaceNodeProfiles = func(*sql.DB, *core_vm.VMManager, string, bool) []nodeProfile { return profiles }
 	t.Cleanup(func() { marketplaceNodeProfiles = prev })
 }
 
 func fabricNode(id string, memTotal, memAlloc, freeGB int64, reachable bool) nodeProfile {
 	return nodeProfile{NodeCapacity: NodeCapacity{
-		NodeID: id, Arch: "amd64", Cores: 8, MemTotalMB: memTotal, MemAllocatedMB: memAlloc,
+		// A peer address: the order tests place guests on a peer, whose
+		// image directory the faked create stands in for.
+		NodeID: id, Addr: "192.0.2.10:8090", Arch: "amd64", Cores: 8, MemTotalMB: memTotal, MemAllocatedMB: memAlloc,
 		StorageTotalGB: 100, StorageFreeGB: freeGB, Reachable: reachable,
 	}}
 }

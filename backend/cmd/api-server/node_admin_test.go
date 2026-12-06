@@ -13,6 +13,46 @@ import (
 	core_vm "github.com/khryptorgraphics/novacron/backend/core/vm"
 )
 
+// nodeAdminRequest builds a request carrying the admin role requireAuth would
+// have put in the context; the node routes are admin-only.
+func nodeAdminRequest(method, path string) *http.Request {
+	req := httptest.NewRequest(method, path, nil)
+	return req.WithContext(context.WithValue(req.Context(), "role", "admin"))
+}
+
+// TestNodeAdminRoutesRequireAdmin: a viewer or operator can neither read node
+// detail nor drain a node (a drain moves every tenant's VMs); the database is
+// never touched for them.
+func TestNodeAdminRoutesRequireAdmin(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+	manager := newStubVMManager(t)
+	defer manager.Stop()
+	router := mux.NewRouter()
+	registerNodeAdminRoutesWithCoordinator(router, newDrainCoordinator(db, manager, "", nil))
+	for _, role := range []string{"viewer", "operator", ""} {
+		for _, tc := range []struct{ method, path string }{
+			{http.MethodGet, "/nodes/node-a"},
+			{http.MethodPost, "/nodes/node-a/drain"},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			if role != "" {
+				req = req.WithContext(context.WithValue(req.Context(), "role", role))
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("%s %s as %q: expected 403, got %d (%s)", tc.method, tc.path, role, rec.Code, rec.Body.String())
+			}
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("db touched for a non-admin: %v", err)
+	}
+}
 
 // TestMedianBWOrderPicksMedianFirst pins the drain queue order: the
 // median-bandwidth peer goes first, then alternating higher/lower ranks,
@@ -41,7 +81,7 @@ func TestMedianBWOrderPicksMedianFirst(t *testing.T) {
 func TestPlanDrainFallsBackAndParksUnplaced(t *testing.T) {
 	vms := []drainVM{
 		{ID: "vm-1", MemoryMB: 512},
-		{ID: "vm-2", MemoryMB: 4096}, // only "huge" fits
+		{ID: "vm-2", MemoryMB: 4096},  // only "huge" fits
 		{ID: "vm-3", MemoryMB: 99999}, // fits nowhere
 	}
 	cands := []drainCandidate{
@@ -90,9 +130,9 @@ func TestNodeDrainHandlerQueuesMigrationsAndFinishesDrained(t *testing.T) {
 		return nil
 	})
 	coord := &drainCoordinator{
-		db:          db,
-		vmManager:   manager,
-		store:       store,
+		db:           db,
+		vmManager:    manager,
+		store:        store,
 		pollInterval: time.Hour, // the async watcher must not race the sync asserts
 		candidates: func(exclude string) []drainCandidate {
 			if exclude != nodeID {
@@ -120,7 +160,7 @@ func TestNodeDrainHandlerQueuesMigrationsAndFinishesDrained(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"id", "memory_mb", "state"}).AddRow(vmID, 256, "running"))
 
 	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/nodes/"+nodeID+"/drain", nil))
+	router.ServeHTTP(rec, nodeAdminRequest(http.MethodPost, "/nodes/"+nodeID+"/drain"))
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("drain: expected 202, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -195,7 +235,7 @@ func TestNodeDrainHandlerConflictAndNotFound(t *testing.T) {
 		WithArgs("node-a").
 		WillReturnRows(sqlmock.NewRows([]string{"drain_state"}).AddRow(nodeDrainDraining))
 	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/nodes/node-a/drain", nil))
+	router.ServeHTTP(rec, nodeAdminRequest(http.MethodPost, "/nodes/node-a/drain"))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("duplicate drain: expected 409, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -205,7 +245,7 @@ func TestNodeDrainHandlerConflictAndNotFound(t *testing.T) {
 		WithArgs("ghost-node").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	rec = httptest.NewRecorder()
-	router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/nodes/ghost-node/drain", nil))
+	router.ServeHTTP(rec, nodeAdminRequest(http.MethodPost, "/nodes/ghost-node/drain"))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown node: expected 404, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -241,7 +281,7 @@ func TestNodeGetReportsDrainStateAndVMCount(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(3))
 
 	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/nodes/node-a", nil))
+	router.ServeHTTP(rec, nodeAdminRequest(http.MethodGet, "/nodes/node-a"))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("get node: expected 200, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -257,7 +297,7 @@ func TestNodeGetReportsDrainStateAndVMCount(t *testing.T) {
 		WithArgs("ghost-node").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	rec = httptest.NewRecorder()
-	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/nodes/ghost-node", nil))
+	router.ServeHTTP(rec, nodeAdminRequest(http.MethodGet, "/nodes/ghost-node"))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("get unknown node: expected 404, got %d (%s)", rec.Code, rec.Body.String())
 	}

@@ -58,10 +58,10 @@ func TestOutboundBpsEstimateUsesDirectionAndFallback(t *testing.T) {
 	stale := nodeProfile{
 		NodeCapacity: NodeCapacity{NodeID: "peer"},
 		Link: &linkProfile{
-			RTTMS:     100,
-			RTTStale:  false,
-			Inbound:   &linkDirection{ThroughputBps: 1e9},
-			Outbound:  &linkDirection{ThroughputBps: 2e9, Stale: true},
+			RTTMS:    100,
+			RTTStale: false,
+			Inbound:  &linkDirection{ThroughputBps: 1e9},
+			Outbound: &linkDirection{ThroughputBps: 2e9, Stale: true},
 		},
 	}
 	if got := outboundBpsEstimate(stale); got != 1e7 {
@@ -278,7 +278,7 @@ func TestFabricJobSubmissionUsesFreshOutboundMeasurement(t *testing.T) {
 	}
 
 	var got struct {
-		NodeID    string           `json:"node_id"`
+		NodeID    string            `json:"node_id"`
 		Placement placementDecision `json:"placement"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil {

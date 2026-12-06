@@ -144,6 +144,18 @@ func nodeCredential(nodeID string) (secret string, ok bool) {
 	return "", false
 }
 
+// setNodeCredential authenticates req to peer nodeID with nodeCredential(nodeID)
+// in X-Migration-Secret. With no credential configured for that node it
+// returns an error and the caller must not send the request (fail closed).
+func setNodeCredential(req *http.Request, nodeID string) error {
+	secret, ok := nodeCredential(nodeID)
+	if !ok {
+		return fmt.Errorf("no credential configured for node %s", nodeID)
+	}
+	req.Header.Set("X-Migration-Secret", secret)
+	return nil
+}
+
 // clusterSecretOK reports whether the request presents the fabric-wide
 // NOVACRON_MIGRATION_SECRET. Fail closed (no configured secret => false) and
 // constant time, so a mismatch cannot be timed byte by byte.
@@ -431,16 +443,21 @@ func registerClusterJoinRoutes(root *mux.Router, apiRouter *mux.Router, db *sql.
 	// GET /api/cluster/nodes — authed: live capacity per node + link profile
 	// from the persisted heartbeat table.
 	apiRouter.HandleFunc("/cluster/nodes", func(w http.ResponseWriter, r *http.Request) {
-		nodes := nodeProfiles(vmManager, storagePath, db)
-		writeJSON(w, http.StatusOK, map[string]interface{}{"nodes": nodes})
+		nodes := inventoryNodeProfiles(vmManager, storagePath, db)
+		admin := hasAnyRole(r.Context(), "admin", "super-admin")
+		writeJSON(w, http.StatusOK, map[string]interface{}{"nodes": fabricNodeViews(nodes, admin)})
 	}).Methods(http.MethodGet)
 
 	// GET /api/cluster/links — directional throughput and measurement ages.
 	apiRouter.HandleFunc("/cluster/links", func(w http.ResponseWriter, r *http.Request) {
-		nodes := nodeProfiles(vmManager, storagePath, db)
+		nodes := inventoryNodeProfiles(vmManager, storagePath, db)
+		admin := hasAnyRole(r.Context(), "admin", "super-admin")
 		links := make([]map[string]interface{}, 0, len(nodes))
 		for _, n := range nodes {
-			entry := map[string]interface{}{"node_id": n.NodeID, "addr": n.Addr, "reachable": n.Reachable}
+			entry := map[string]interface{}{"node_id": n.NodeID, "reachable": n.Reachable}
+			if admin && n.Addr != "" {
+				entry["addr"] = n.Addr // fabric-internal topology: admins only
+			}
 			if n.Link != nil {
 				entry["rtt_ms"] = n.Link.RTTMS
 				entry["rtt_stale"] = n.Link.RTTStale
@@ -519,7 +536,16 @@ func profileLinkDirection(measurement *linkMeasurement, now time.Time) *linkDire
 // A DB error degrades to capacities without profiles (the fabric keeps
 // working; only profile freshness is lost).
 func nodeProfiles(vmManager *core_vm.VMManager, storagePath string, db *sql.DB) []nodeProfile {
-	caps := allNodeCapacities(vmManager, storagePath)
+	return withLinkProfiles(allNodeCapacities(vmManager, storagePath), db)
+}
+
+// inventoryNodeProfiles is nodeProfiles for read-only views: peers not yet
+// observed are reported unreachable instead of being waited for.
+func inventoryNodeProfiles(vmManager *core_vm.VMManager, storagePath string, db *sql.DB) []nodeProfile {
+	return withLinkProfiles(inventoryNodeCapacities(vmManager, storagePath), db)
+}
+
+func withLinkProfiles(caps []NodeCapacity, db *sql.DB) []nodeProfile {
 	profiles := map[string]*linkProfile{}
 	if db != nil {
 		if rows, err := db.Query(`SELECT node_id, last_rtt_ms, last_heartbeat, COALESCE(link, '{}'::jsonb) FROM cluster_peers`); err == nil {
@@ -562,11 +588,14 @@ func nodeProfiles(vmManager *core_vm.VMManager, storagePath string, db *sql.DB) 
 	return out
 }
 
-// clusterHeartbeatLoop refreshes last_heartbeat/last_rtt_ms for every peer
-// until ctx is done. Best-effort: DB failures log and continue.
+// clusterHeartbeatLoop refreshes last_heartbeat/last_rtt_ms (and the peer
+// capacity cache) for every peer until ctx is done, beating once at start so
+// requests find peer capacities cached from the first seconds of uptime.
+// Best-effort: DB failures log and continue.
 func clusterHeartbeatLoop(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManager, liveness *peerLiveness) {
 	t := time.NewTicker(heartbeatInterval)
 	defer t.Stop()
+	beatOnce(ctx, db, vmManager, liveness)
 	for {
 		select {
 		case <-ctx.Done():
@@ -583,13 +612,17 @@ func beatOnce(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManager, liv
 	}
 	peers := vmManager.MigrationPeers()
 	liveness.forgetExcept(peers)
+	peerCapacities.retain(peers)
 	for id, addr := range peers {
 		secret, ok := nodeCredential(id)
 		if !ok {
 			continue
 		}
 		start := time.Now()
-		if _, err := fetchPeerCapacityWithSecret(addr, secret); err != nil {
+		capacity, err := fetchPeerCapacityWithSecret(addr, secret)
+		// Request paths read this instead of probing peers themselves.
+		peerCapacities.record(id, addr, capacity, err)
+		if err != nil {
 			liveness.observe(ctx, id, err)
 			continue
 		}

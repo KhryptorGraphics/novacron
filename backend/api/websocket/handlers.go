@@ -6,12 +6,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
 	"github.com/prometheus/client_golang/prometheus"
@@ -84,6 +86,13 @@ type WebSocketHandler struct {
 
 	clientsMutex sync.RWMutex
 
+	// Connection caps (see connectionLimitsFromEnv), counted under
+	// clientsMutex: every upgraded client holds one slot of its user's and
+	// of the global budget until removeClient releases it.
+	limits      ConnectionLimits
+	connsTotal  int
+	connsByUser map[string]int
+
 	// Broadcasting channels (alerts/logs only — metrics uses the per-client
 	// paced metricsWritePump + shared cache below instead; see Resolution (a)).
 	alertsBroadcast chan AlertMessage
@@ -113,6 +122,13 @@ type WebSocketClient struct {
 	ConnectedAt  time.Time
 	UserID       string
 	Roles        []string
+	// OrganizationID is the caller's normalized organization claim ("" when
+	// it carries none); it selects which tenant alerts the client receives.
+	OrganizationID string
+
+	// holdsSlot: the client counts against the connection caps (guarded by
+	// the handler's clientsMutex).
+	holdsSlot bool
 
 	filtersMu sync.RWMutex
 	send      chan []byte
@@ -156,18 +172,30 @@ type MetricsMessage struct {
 // carries the type-specific payload it reads (e.g. data.severity/data.title
 // for "security_alert", data.id/data.status/data.previous_status for
 // "vm_status").
+//
+// TenantScoped and OrganizationID decide who receives the message: a tenant
+// message goes to admins and to clients of that organization ("" = the
+// unattributed scope); any other message is infrastructure and goes to
+// admins only. Neither field is sent.
 type AlertMessage struct {
 	Type      string                 `json:"type"`
 	Data      map[string]interface{} `json:"data"`
 	Timestamp time.Time              `json:"timestamp"`
+
+	TenantScoped   bool   `json:"-"`
+	OrganizationID string `json:"-"`
 }
 
-// VMStatusMessage is PublishVMStatus's typed input.
+// VMStatusMessage is PublishVMStatus's typed input; TenantScoped and
+// OrganizationID carry over to the AlertMessage's audience.
 type VMStatusMessage struct {
 	ID             string `json:"id"`
 	Name           string `json:"name,omitempty"`
 	Status         string `json:"status"`
 	PreviousStatus string `json:"previous_status,omitempty"`
+
+	TenantScoped   bool   `json:"-"`
+	OrganizationID string `json:"-"`
 }
 
 // LogMessage represents log streaming message
@@ -199,6 +227,7 @@ func NewWebSocketHandler(vmManager vmLookup, consoleManager consoleService, deps
 	var allowedOrigins []string
 	var metricsProvider MetricsProvider
 	metricsInterval := 5 * time.Second
+	limits := connectionLimitsFromEnv()
 	for _, dependency := range deps {
 		switch candidate := dependency.(type) {
 		case *logrus.Logger:
@@ -230,6 +259,9 @@ func NewWebSocketHandler(vmManager vmLookup, consoleManager consoleService, deps
 		metricsProvider: metricsProvider,
 		metricsInterval: metricsInterval,
 
+		limits:      limits,
+		connsByUser: make(map[string]int),
+
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  1024,
 			WriteBufferSize: 1024,
@@ -247,7 +279,7 @@ func NewWebSocketHandler(vmManager vmLookup, consoleManager consoleService, deps
 		logClients:     make(map[string][]*WebSocketClient),
 
 		alertsBroadcast: make(chan AlertMessage, 100),
-		logsBroadcast:    make(chan LogMessage, 100),
+		logsBroadcast:   make(chan LogMessage, 100),
 
 		ctx:    ctx,
 		cancel: cancel,
@@ -329,9 +361,6 @@ func (h *WebSocketHandler) HandleConsoleWebSocket(w http.ResponseWriter, r *http
 		return
 	}
 
-	timer := prometheus.NewTimer(connectionDuration.WithLabelValues("console"))
-	defer timer.ObserveDuration()
-
 	vars := mux.Vars(r)
 	vmID := vars["vmId"]
 
@@ -352,16 +381,21 @@ func (h *WebSocketHandler) HandleConsoleWebSocket(w http.ResponseWriter, r *http
 		return
 	}
 
+	// A VM of another organization is answered like a missing one.
+	caller := &WebSocketClient{Roles: h.getUserRolesFromRequest(r), OrganizationID: organizationFromRequest(r)}
+	if !caller.isAdmin() && normalizeOrganization(vmInfo.Config().OrganizationID) != caller.OrganizationID {
+		http.Error(w, "VM not found", http.StatusNotFound)
+		return
+	}
+
 	// Check VM is running
 	if vmInfo.State() != vm.StateRunning {
 		http.Error(w, "VM must be running for console access", http.StatusConflict)
 		return
 	}
 
-	// Upgrade connection
-	conn, err := h.upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		h.logger.WithError(err).Error("Failed to upgrade WebSocket connection")
+	conn, ok := h.upgrade(w, r, "console")
+	if !ok {
 		return
 	}
 
@@ -372,6 +406,7 @@ func (h *WebSocketHandler) HandleConsoleWebSocket(w http.ResponseWriter, r *http
 		if err != nil {
 			h.logger.WithError(err).Error("Failed to create console session")
 			conn.Close()
+			h.releaseSlot(h.getUserIDFromRequest(r))
 			return
 		}
 	}
@@ -379,17 +414,19 @@ func (h *WebSocketHandler) HandleConsoleWebSocket(w http.ResponseWriter, r *http
 	// Create client
 	clientCtx, clientCancel := context.WithCancel(h.ctx)
 	client := &WebSocketClient{
-		ID:           h.generateClientID(),
-		Connection:   conn,
-		ClientType:   "console",
-		Filters:      map[string]interface{}{"vm_id": vmID, "session_id": sessionID},
-		LastActivity: time.Now(),
-		ConnectedAt:  time.Now(),
-		UserID:       h.getUserIDFromRequest(r),
-		Roles:        h.getUserRolesFromRequest(r),
-		send:         make(chan []byte, 256),
-		ctx:          clientCtx,
-		cancel:       clientCancel,
+		ID:             h.generateClientID(),
+		Connection:     conn,
+		ClientType:     "console",
+		Filters:        map[string]interface{}{"vm_id": vmID, "session_id": sessionID},
+		LastActivity:   time.Now(),
+		ConnectedAt:    time.Now(),
+		UserID:         h.getUserIDFromRequest(r),
+		Roles:          h.getUserRolesFromRequest(r),
+		OrganizationID: organizationFromRequest(r),
+		holdsSlot:      true,
+		send:           make(chan []byte, 256),
+		ctx:            clientCtx,
+		cancel:         clientCancel,
 	}
 
 	// Add to client pool
@@ -420,9 +457,6 @@ func (h *WebSocketHandler) HandleConsoleWebSocket(w http.ResponseWriter, r *http
 // @Failure 500 "Internal Server Error"
 // @Router /ws/metrics [get]
 func (h *WebSocketHandler) HandleMetricsWebSocket(w http.ResponseWriter, r *http.Request) {
-	timer := prometheus.NewTimer(connectionDuration.WithLabelValues("metrics"))
-	defer timer.ObserveDuration()
-
 	// Parse filters
 	sources := h.parseCommaSeparated(r.URL.Query().Get("sources"))
 	interval := h.parseIntWithDefault(r.URL.Query().Get("interval"), 5)
@@ -432,27 +466,27 @@ func (h *WebSocketHandler) HandleMetricsWebSocket(w http.ResponseWriter, r *http
 		return
 	}
 
-	// Upgrade connection
-	conn, err := h.upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		h.logger.WithError(err).Error("Failed to upgrade WebSocket connection")
+	conn, ok := h.upgrade(w, r, "metrics")
+	if !ok {
 		return
 	}
 
 	// Create client
 	clientCtx, clientCancel := context.WithCancel(h.ctx)
 	client := &WebSocketClient{
-		ID:           h.generateClientID(),
-		Connection:   conn,
-		ClientType:   "metrics",
-		Filters:      map[string]interface{}{"sources": sources, "interval": interval},
-		LastActivity: time.Now(),
-		ConnectedAt:  time.Now(),
-		UserID:       h.getUserIDFromRequest(r),
-		Roles:        h.getUserRolesFromRequest(r),
-		send:         make(chan []byte, 256),
-		ctx:          clientCtx,
-		cancel:       clientCancel,
+		ID:             h.generateClientID(),
+		Connection:     conn,
+		ClientType:     "metrics",
+		Filters:        map[string]interface{}{"sources": sources, "interval": interval},
+		LastActivity:   time.Now(),
+		ConnectedAt:    time.Now(),
+		UserID:         h.getUserIDFromRequest(r),
+		Roles:          h.getUserRolesFromRequest(r),
+		OrganizationID: organizationFromRequest(r),
+		holdsSlot:      true,
+		send:           make(chan []byte, 256),
+		ctx:            clientCtx,
+		cancel:         clientCancel,
 	}
 
 	// Add to client pool
@@ -483,34 +517,31 @@ func (h *WebSocketHandler) HandleMetricsWebSocket(w http.ResponseWriter, r *http
 // @Failure 500 "Internal Server Error"
 // @Router /ws/alerts [get]
 func (h *WebSocketHandler) HandleAlertsWebSocket(w http.ResponseWriter, r *http.Request) {
-	timer := prometheus.NewTimer(connectionDuration.WithLabelValues("alerts"))
-	defer timer.ObserveDuration()
-
 	// Parse filters
 	severities := h.parseCommaSeparated(r.URL.Query().Get("severity"))
 	sources := h.parseCommaSeparated(r.URL.Query().Get("sources"))
 
-	// Upgrade connection
-	conn, err := h.upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		h.logger.WithError(err).Error("Failed to upgrade WebSocket connection")
+	conn, ok := h.upgrade(w, r, "alerts")
+	if !ok {
 		return
 	}
 
 	// Create client
 	clientCtx, clientCancel := context.WithCancel(h.ctx)
 	client := &WebSocketClient{
-		ID:           h.generateClientID(),
-		Connection:   conn,
-		ClientType:   "alerts",
-		Filters:      map[string]interface{}{"severities": severities, "sources": sources},
-		LastActivity: time.Now(),
-		ConnectedAt:  time.Now(),
-		UserID:       h.getUserIDFromRequest(r),
-		Roles:        h.getUserRolesFromRequest(r),
-		send:         make(chan []byte, 256),
-		ctx:          clientCtx,
-		cancel:       clientCancel,
+		ID:             h.generateClientID(),
+		Connection:     conn,
+		ClientType:     "alerts",
+		Filters:        map[string]interface{}{"severities": severities, "sources": sources},
+		LastActivity:   time.Now(),
+		ConnectedAt:    time.Now(),
+		UserID:         h.getUserIDFromRequest(r),
+		Roles:          h.getUserRolesFromRequest(r),
+		OrganizationID: organizationFromRequest(r),
+		holdsSlot:      true,
+		send:           make(chan []byte, 256),
+		ctx:            clientCtx,
+		cancel:         clientCancel,
 	}
 
 	// Add to client pool
@@ -619,35 +650,32 @@ func (h *WebSocketHandler) Shutdown() {
 // Internal methods
 
 func (h *WebSocketHandler) handleLogsWebSocket(w http.ResponseWriter, r *http.Request, source string) {
-	timer := prometheus.NewTimer(connectionDuration.WithLabelValues("logs"))
-	defer timer.ObserveDuration()
-
 	// Parse filters
 	levels := h.parseCommaSeparated(r.URL.Query().Get("level"))
 	components := h.parseCommaSeparated(r.URL.Query().Get("components"))
 	vmID := r.URL.Query().Get("vm_id")
 
-	// Upgrade connection
-	conn, err := h.upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		h.logger.WithError(err).Error("Failed to upgrade WebSocket connection")
+	conn, ok := h.upgrade(w, r, "logs")
+	if !ok {
 		return
 	}
 
 	// Create client
 	clientCtx, clientCancel := context.WithCancel(h.ctx)
 	client := &WebSocketClient{
-		ID:           h.generateClientID(),
-		Connection:   conn,
-		ClientType:   "logs",
-		Filters:      map[string]interface{}{"source": source, "levels": levels, "components": components, "vm_id": vmID},
-		LastActivity: time.Now(),
-		ConnectedAt:  time.Now(),
-		UserID:       h.getUserIDFromRequest(r),
-		Roles:        h.getUserRolesFromRequest(r),
-		send:         make(chan []byte, 256),
-		ctx:          clientCtx,
-		cancel:       clientCancel,
+		ID:             h.generateClientID(),
+		Connection:     conn,
+		ClientType:     "logs",
+		Filters:        map[string]interface{}{"source": source, "levels": levels, "components": components, "vm_id": vmID},
+		LastActivity:   time.Now(),
+		ConnectedAt:    time.Now(),
+		UserID:         h.getUserIDFromRequest(r),
+		Roles:          h.getUserRolesFromRequest(r),
+		OrganizationID: organizationFromRequest(r),
+		holdsSlot:      true,
+		send:           make(chan []byte, 256),
+		ctx:            clientCtx,
+		cancel:         clientCancel,
 	}
 
 	// Add to client pool
@@ -703,6 +731,13 @@ func (h *WebSocketHandler) addLogClient(source string, client *WebSocketClient) 
 func (h *WebSocketHandler) removeClient(client *WebSocketClient) {
 	h.clientsMutex.Lock()
 	defer h.clientsMutex.Unlock()
+
+	// Runs once per upgraded client (holdsSlot), when its connection ends.
+	if client.holdsSlot {
+		client.holdsSlot = false
+		h.releaseSlotLocked(client.UserID)
+		connectionDuration.WithLabelValues(client.ClientType).Observe(time.Since(client.ConnectedAt).Seconds())
+	}
 
 	switch client.ClientType {
 	case "console":
@@ -877,7 +912,7 @@ func (h *WebSocketHandler) metricsReadPump(client *WebSocketClient) {
 			var controlMsg WebSocketMessage
 			if err := json.Unmarshal(message, &controlMsg); err == nil {
 				if controlMsg.Type == "update_filters" {
-				client.setFilters(controlMsg.Filters)
+					client.setFilters(controlMsg.Filters)
 				}
 			}
 
@@ -971,7 +1006,6 @@ func (h *WebSocketHandler) logsReadPump(client *WebSocketClient, source string) 
 	}
 }
 
-
 // genericWritePump is the shared write loop for metrics/alerts/logs clients:
 // drain client.send (fed exclusively by the fan-out in broadcastTo*Clients,
 // itself fed exclusively by broadcastWorker) and ping on an idle timer. The
@@ -1056,6 +1090,89 @@ func (h *WebSocketHandler) cleanupInactiveClients() {
 	// Similar cleanup for other client types...
 }
 
+// ConnectionLimits caps concurrent WebSocket connections per user and in
+// total (connectionLimitsFromEnv).
+type ConnectionLimits struct {
+	PerUser int
+	Total   int
+}
+
+const (
+	defaultMaxConnsPerUser = 32
+	defaultMaxConnsTotal   = 4096
+)
+
+// connectionLimitsFromEnv reads NOVACRON_WS_MAX_CONNECTIONS_PER_USER and
+// NOVACRON_WS_MAX_CONNECTIONS; unset, unparsable or non-positive values give
+// the defaults (32 per user, 4096 in total).
+func connectionLimitsFromEnv() ConnectionLimits {
+	read := func(name string, def int) int {
+		if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name))); err == nil && n > 0 {
+			return n
+		}
+		return def
+	}
+	return ConnectionLimits{
+		PerUser: read("NOVACRON_WS_MAX_CONNECTIONS_PER_USER", defaultMaxConnsPerUser),
+		Total:   read("NOVACRON_WS_MAX_CONNECTIONS", defaultMaxConnsTotal),
+	}
+}
+
+// acquireSlot reserves one connection for userID, or returns why it cannot.
+func (h *WebSocketHandler) acquireSlot(userID string) string {
+	h.clientsMutex.Lock()
+	defer h.clientsMutex.Unlock()
+	if h.connsTotal >= h.limits.Total {
+		return fmt.Sprintf("server WebSocket connection limit reached (%d)", h.limits.Total)
+	}
+	if h.connsByUser[userID] >= h.limits.PerUser {
+		return fmt.Sprintf("too many WebSocket connections for this user (limit %d)", h.limits.PerUser)
+	}
+	h.connsTotal++
+	h.connsByUser[userID]++
+	return ""
+}
+
+func (h *WebSocketHandler) releaseSlot(userID string) {
+	h.clientsMutex.Lock()
+	defer h.clientsMutex.Unlock()
+	h.releaseSlotLocked(userID)
+}
+
+func (h *WebSocketHandler) releaseSlotLocked(userID string) {
+	h.connsTotal--
+	if h.connsByUser[userID] <= 1 {
+		delete(h.connsByUser, userID)
+	} else {
+		h.connsByUser[userID]--
+	}
+}
+
+// upgrade reserves a connection slot for the caller and upgrades the request.
+// An over-limit request is still upgraded and then closed with 1013 (Try
+// Again Later) and the reason, so a browser client sees why instead of an
+// opaque handshake failure. On success the caller holds the slot until
+// removeClient (or releaseSlot) gives it back.
+func (h *WebSocketHandler) upgrade(w http.ResponseWriter, r *http.Request, endpoint string) (*websocket.Conn, bool) {
+	userID := h.getUserIDFromRequest(r)
+	refusal := h.acquireSlot(userID)
+	conn, err := h.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		if refusal == "" {
+			h.releaseSlot(userID)
+		}
+		h.logger.WithError(err).Error("Failed to upgrade WebSocket connection")
+		return nil, false
+	}
+	if refusal != "" {
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseTryAgainLater, refusal), time.Now().Add(time.Second))
+		conn.Close()
+		h.logger.WithFields(logrus.Fields{"endpoint": endpoint, "user_id": userID, "reason": refusal}).Warn("WebSocket connection refused")
+		return nil, false
+	}
+	return conn, true
+}
+
 // Helper functions
 func (h *WebSocketHandler) generateClientID() string {
 	return fmt.Sprintf("client-%d", time.Now().UnixNano())
@@ -1066,6 +1183,23 @@ func (h *WebSocketHandler) getUserIDFromRequest(r *http.Request) string {
 		return strings.TrimSpace(userID)
 	}
 	return ""
+}
+
+// organizationFromRequest returns the caller's normalized organization claim.
+func organizationFromRequest(r *http.Request) string {
+	claim, _ := r.Context().Value("organization_id").(string)
+	return normalizeOrganization(claim)
+}
+
+// normalizeOrganization returns the canonical form of an organization id, or
+// "" when it is empty or not a uuid (the normalization the api-server's
+// tenancy scope applies to claims and VM organizations).
+func normalizeOrganization(org string) string {
+	u, err := uuid.Parse(strings.TrimSpace(org))
+	if err != nil {
+		return ""
+	}
+	return u.String()
 }
 
 func (h *WebSocketHandler) getUserRolesFromRequest(r *http.Request) []string {
@@ -1333,7 +1467,6 @@ func (h *WebSocketHandler) deliver(c *WebSocketClient, data []byte, endpoint str
 	}
 }
 
-
 // PublishAlert queues an alert for broadcast.
 func (h *WebSocketHandler) PublishAlert(msg AlertMessage) {
 	select {
@@ -1358,21 +1491,34 @@ func (h *WebSocketHandler) PublishLog(msg LogMessage) {
 func (h *WebSocketHandler) PublishVMStatus(msg VMStatusMessage) {
 	h.PublishAlert(AlertMessage{Type: "vm_status", Timestamp: time.Now(), Data: map[string]interface{}{
 		"id": msg.ID, "name": msg.Name, "status": msg.Status, "previous_status": msg.PreviousStatus,
-	}})
+	}, TenantScoped: msg.TenantScoped, OrganizationID: msg.OrganizationID})
+}
+
+// isAdmin: admins receive every alert, tenant or infrastructure.
+func (c *WebSocketClient) isAdmin() bool {
+	return slices.Contains(c.Roles, "admin") || slices.Contains(c.Roles, "super-admin")
+}
+
+// mayReceive applies the alert's audience (see AlertMessage) to the client.
+func (c *WebSocketClient) mayReceive(alert AlertMessage) bool {
+	return c.isAdmin() || (alert.TenantScoped && alert.OrganizationID == c.OrganizationID)
 }
 
 func (h *WebSocketHandler) broadcastToAlertClients(alert AlertMessage) {
 	h.clientsMutex.RLock()
 	clients := append([]*WebSocketClient(nil), h.alertClients...)
 	h.clientsMutex.RUnlock()
+	var data []byte
 	for _, c := range clients {
-		if !h.matchesAlertFilters(alert, c.getFilters()) {
+		if !c.mayReceive(alert) || !h.matchesAlertFilters(alert, c.getFilters()) {
 			continue
 		}
-		data, err := json.Marshal(alert)
-		if err != nil {
-			h.logger.WithError(err).Error("marshal alert message")
-			return
+		if data == nil {
+			var err error
+			if data, err = json.Marshal(alert); err != nil {
+				h.logger.WithError(err).Error("marshal alert message")
+				return
+			}
 		}
 		h.deliver(c, data, "alerts")
 	}

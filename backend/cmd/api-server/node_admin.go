@@ -254,7 +254,7 @@ func remainingDrainVMs(db *sql.DB, nodeID string) (int, error) {
 // markVMMigrating flags an unplaced VM so operators (and a retry) can see it
 // needs a home.
 func markVMMigrating(db *sql.DB, vmID string) error {
-	_, err := db.Exec(`UPDATE vms SET state = 'migrating', updated_at = NOW() WHERE id = $1`, vmID)
+	_, err := db.Exec(sqlMarkVMMigrating, vmID)
 	return err
 }
 
@@ -297,7 +297,7 @@ func queueMigrationTransfer(store *transferStore, vmManager *core_vm.VMManager, 
 	}
 	// Same-architecture gate: drain/healing candidate selection already skips
 	// incompatible peers; this refuses a direct caller that names one.
-	if _, mismatch := checkMigrationArch(vmManager, targetNode, targetAddr); mismatch != nil {
+	if _, mismatch := checkMigrationArch(vmManager.MigrationPeers(), targetNode, targetAddr); mismatch != nil {
 		return "", mismatch
 	}
 	bytesEst := memoryMB << 20
@@ -375,7 +375,8 @@ func (c *drainCoordinator) watch(ctx context.Context, nodeID string) {
 
 // --- HTTP surface ----------------------------------------------------------
 
-// registerNodeAdminRoutes wires the authed node-lifecycle endpoints:
+// registerNodeAdminRoutes wires the authed node-lifecycle endpoints, which
+// are admin/super-admin only (a drain moves every tenant's VMs off a node):
 //
 //	GET  /nodes/{id}        node detail: drain_state + vm_count
 //	POST /nodes/{id}/drain  begin draining the node
@@ -388,7 +389,9 @@ func registerNodeAdminRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *core_
 // stubbed transfer store.
 func registerNodeAdminRoutesWithCoordinator(apiRouter *mux.Router, coord *drainCoordinator) {
 	db := coord.db
-	apiRouter.HandleFunc("/nodes/{id}", func(w http.ResponseWriter, r *http.Request) {
+	nodes := apiRouter.NewRoute().Subrouter()
+	nodes.Use(requireAnyRoleMiddleware("admin", "super-admin"))
+	nodes.HandleFunc("/nodes/{id}", func(w http.ResponseWriter, r *http.Request) {
 		nodeID := mux.Vars(r)["id"]
 		known, err := nodeKnown(db, nodeID)
 		if err != nil {
@@ -416,7 +419,7 @@ func registerNodeAdminRoutesWithCoordinator(apiRouter *mux.Router, coord *drainC
 		})
 	}).Methods(http.MethodGet)
 
-	apiRouter.HandleFunc("/nodes/{id}/drain", func(w http.ResponseWriter, r *http.Request) {
+	nodes.HandleFunc("/nodes/{id}/drain", func(w http.ResponseWriter, r *http.Request) {
 		nodeID := mux.Vars(r)["id"]
 
 		known, err := nodeKnown(db, nodeID)
@@ -520,3 +523,6 @@ func registerNodeAdminRoutesWithCoordinator(apiRouter *mux.Router, coord *drainC
 		})
 	}).Methods(http.MethodPost)
 }
+
+// sqlMarkVMMigrating flags a drained VM's row while its transfer runs.
+const sqlMarkVMMigrating = `UPDATE vms SET state = 'migrating', updated_at = NOW() WHERE id = $1`

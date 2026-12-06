@@ -1,9 +1,9 @@
 -- Migration: cluster_nodes_drain
 -- Created: 2026-09-22
 -- Direction: DOWN
--- Description: Reverts the drain lifecycle column. The table itself is left
--- in place: it was introduced here, but dropping it on reversal would also
--- destroy any future columns a LATER migration may have added on top -- a
--- down migration must only undo what its own up added.
+-- Description: Drops cluster_nodes. The up migration creates the table (it did
+-- not exist before 000013), so reverting it removes the table. Downs run in
+-- reverse order, so any later migration that added columns to cluster_nodes
+-- has already been reverted when this runs.
 
-ALTER TABLE cluster_nodes DROP COLUMN IF EXISTS drain_state;
+DROP TABLE IF EXISTS cluster_nodes;

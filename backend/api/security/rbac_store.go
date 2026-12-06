@@ -54,7 +54,9 @@ func NewPostgresRBACStore(db *sql.DB) *PostgresRBACStore {
 
 // scanRole reads a role row from either *sql.Row or *sql.Rows (both satisfy
 // this minimal Scan-only interface), decoding the JSONB permissions column.
-func scanRole(scanner interface{ Scan(dest ...interface{}) error }) (RoleDefinition, error) {
+func scanRole(scanner interface {
+	Scan(dest ...interface{}) error
+}) (RoleDefinition, error) {
 	var role RoleDefinition
 	var permissionsJSON []byte
 	if err := scanner.Scan(&role.ID, &role.Name, &role.Description, &permissionsJSON); err != nil {

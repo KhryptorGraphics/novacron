@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -111,6 +112,22 @@ func (h *SecurityHandlers) respondJSON(w http.ResponseWriter, status int, payloa
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// respondError answers a handler failure. A 4xx carries the error text, which
+// describes the caller's mistake; a missing row answers "not found"; a 5xx
+// answers a fixed sentence and logs the cause, so storage and driver errors
+// never reach the client.
+func respondError(w http.ResponseWriter, status int, err error) {
+	switch {
+	case status >= http.StatusInternalServerError:
+		log.Printf("security handler: %d: %v", status, err)
+		http.Error(w, http.StatusText(status), status)
+	case errors.Is(err, sql.ErrNoRows):
+		http.Error(w, "not found", status)
+	default:
+		http.Error(w, err.Error(), status)
+	}
 }
 
 func (h *SecurityHandlers) respondUnsupported(w http.ResponseWriter, r *http.Request, capability string) {
@@ -741,11 +758,44 @@ func incidentFromManualAudit(event *audit.AuditEvent) map[string]interface{} {
 
 // 2FA Handlers
 
-// Setup2FA initiates 2FA setup
+// twoFactorProof is the step-up proof a sensitive 2FA change carries in its
+// body: the account password plus a current TOTP code or a backup code.
+type twoFactorProof struct {
+	Password     string `json:"password"`
+	Code         string `json:"code"`
+	IsBackupCode bool   `json:"is_backup_code,omitempty"`
+}
+
+func (p twoFactorProof) stepUp() auth.StepUp {
+	return auth.StepUp{Password: p.Password, Code: p.Code, IsBackupCode: p.IsBackupCode}
+}
+
+// respondTwoFactorError maps a 2FA service error onto its status: a missing
+// proof is 400, a wrong one 403 (not 401: the access token itself is fine),
+// too many failures 429, a not-set-up user 404, a state conflict 409.
+func respondTwoFactorError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, auth.ErrStepUpRequired):
+		respondError(w, http.StatusBadRequest, err)
+	case errors.Is(err, auth.ErrStepUpFailed):
+		respondError(w, http.StatusForbidden, err)
+	case errors.Is(err, auth.ErrTwoFactorRateLimited):
+		respondError(w, http.StatusTooManyRequests, err)
+	case errors.Is(err, auth.ErrTwoFactorNotEnabled), errors.Is(err, auth.ErrTwoFactorAlreadyEnabled):
+		respondError(w, http.StatusConflict, err)
+	case errors.Is(err, sql.ErrNoRows):
+		respondError(w, http.StatusNotFound, err)
+	default:
+		respondError(w, http.StatusInternalServerError, err)
+	}
+}
+
+// Setup2FA initiates 2FA setup. Replacing an enabled secret needs step-up.
 func (h *SecurityHandlers) Setup2FA(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		UserID      string `json:"user_id"`
 		AccountName string `json:"account_name"`
+		twoFactorProof
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -760,10 +810,10 @@ func (h *SecurityHandlers) Setup2FA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	response, err := h.twoFactorService.SetupTwoFactor(req.UserID, req.AccountName)
+	response, err := h.twoFactorService.SetupTwoFactor(req.UserID, req.AccountName, req.stepUp())
 	if err != nil {
 		log.Printf("2FA setup error: %v", err)
-		http.Error(w, "Failed to setup 2FA", http.StatusInternalServerError)
+		respondTwoFactorError(w, err)
 		return
 	}
 
@@ -783,7 +833,7 @@ func (h *SecurityHandlers) Setup2FA(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(response)
 }
 
-// GenerateQRCode generates QR code for 2FA setup
+// GenerateQRCode generates the QR code of a pending (not yet enabled) setup.
 func (h *SecurityHandlers) GenerateQRCode(w http.ResponseWriter, r *http.Request) {
 	userID := userIDFromRequest(r, "")
 	if userID == "" {
@@ -792,6 +842,10 @@ func (h *SecurityHandlers) GenerateQRCode(w http.ResponseWriter, r *http.Request
 	}
 
 	qrCode, err := h.twoFactorService.GenerateQRCode(userID)
+	if errors.Is(err, auth.ErrTwoFactorAlreadyEnabled) {
+		respondError(w, http.StatusConflict, err)
+		return
+	}
 	if err != nil {
 		log.Printf("QR code generation error: %v", err)
 		http.Error(w, "Failed to generate QR code", http.StatusInternalServerError)
@@ -887,10 +941,12 @@ func (h *SecurityHandlers) Enable2FA(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// Disable2FA disables 2FA for a user
+// Disable2FA disables 2FA after step-up confirmation and ends every other
+// session of the user.
 func (h *SecurityHandlers) Disable2FA(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		UserID string `json:"user_id"`
+		twoFactorProof
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -904,9 +960,11 @@ func (h *SecurityHandlers) Disable2FA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.twoFactorService.DisableTwoFactor(req.UserID); err != nil {
+	sessionID, _ := r.Context().Value("session_id").(string)
+	revoked, err := h.twoFactorService.DisableTwoFactor(req.UserID, sessionID, req.stepUp())
+	if err != nil {
 		log.Printf("2FA disable error: %v", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		respondTwoFactorError(w, err)
 		return
 	}
 
@@ -917,18 +975,21 @@ func (h *SecurityHandlers) Disable2FA(w http.ResponseWriter, r *http.Request) {
 		Action:   audit.ActionUpdate,
 		Result:   audit.ResultSuccess,
 		Details: map[string]interface{}{
-			"description": "2FA disabled for user",
+			"description":      "2FA disabled for user",
+			"revoked_sessions": revoked,
 		},
 	})
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"success": true,
-		"message": "2FA disabled successfully",
+		"success":          true,
+		"message":          "2FA disabled successfully",
+		"revoked_sessions": revoked,
 	})
 }
 
-// GetBackupCodes returns backup codes for a user
+// GetBackupCodes reports how many backup codes remain. The codes are shown
+// once, when generated, and are stored only as digests.
 func (h *SecurityHandlers) GetBackupCodes(w http.ResponseWriter, r *http.Request) {
 	userID := userIDFromRequest(r, "")
 	if userID == "" {
@@ -936,23 +997,25 @@ func (h *SecurityHandlers) GetBackupCodes(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	codes, err := h.twoFactorService.GetBackupCodes(userID)
+	remaining, err := h.twoFactorService.RemainingBackupCodes(userID)
 	if err != nil {
 		log.Printf("Get backup codes error: %v", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		respondTwoFactorError(w, err)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"backup_codes": codes,
+		"backup_codes_remaining": remaining,
 	})
 }
 
-// RegenerateBackupCodes generates new backup codes
+// RegenerateBackupCodes replaces the backup codes after step-up confirmation
+// and returns the new codes, the only time they are readable.
 func (h *SecurityHandlers) RegenerateBackupCodes(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		UserID string `json:"user_id"`
+		twoFactorProof
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -966,10 +1029,10 @@ func (h *SecurityHandlers) RegenerateBackupCodes(w http.ResponseWriter, r *http.
 		return
 	}
 
-	codes, err := h.twoFactorService.RegenerateBackupCodes(req.UserID)
+	codes, err := h.twoFactorService.RegenerateBackupCodes(req.UserID, req.stepUp())
 	if err != nil {
 		log.Printf("Regenerate backup codes error: %v", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		respondTwoFactorError(w, err)
 		return
 	}
 
@@ -999,7 +1062,7 @@ func (h *SecurityHandlers) Get2FAStatus(w http.ResponseWriter, r *http.Request) 
 	}
 
 	info, err := h.twoFactorService.GetUserTwoFactorInfo(userID)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		// User doesn't have 2FA setup
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -1008,16 +1071,25 @@ func (h *SecurityHandlers) Get2FAStatus(w http.ResponseWriter, r *http.Request) 
 		})
 		return
 	}
+	if err != nil {
+		respondError(w, http.StatusServiceUnavailable, err)
+		return
+	}
+	remaining := 0
+	if info.Enabled {
+		remaining, _ = h.twoFactorService.RemainingBackupCodes(userID)
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
-		"enabled":   info.Enabled,
-		"setup":     true,
-		"setup_at":  info.SetupAt,
-		"last_used": info.LastUsed,
-		"algorithm": info.Algorithm,
-		"digits":    info.Digits,
-		"period":    info.Period,
+		"enabled":                info.Enabled,
+		"setup":                  true,
+		"setup_at":               info.SetupAt,
+		"last_used":              info.LastUsed,
+		"algorithm":              info.Algorithm,
+		"digits":                 info.Digits,
+		"period":                 info.Period,
+		"backup_codes_remaining": remaining,
 	})
 }
 
@@ -1097,7 +1169,7 @@ func (h *SecurityHandlers) GetComplianceStatus(w http.ResponseWriter, r *http.Re
 	threats := h.buildThreats(200)
 	auditEvents, err := h.listAuditEvents(r.Context(), &audit.AuditFilter{Limit: 250})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		respondError(w, http.StatusInternalServerError, err)
 		return
 	}
 
@@ -1157,7 +1229,7 @@ func (h *SecurityHandlers) TriggerComplianceCheck(w http.ResponseWriter, r *http
 	threats := h.buildThreats(200)
 	auditEvents, err := h.listAuditEvents(r.Context(), &audit.AuditFilter{Limit: 250})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		respondError(w, http.StatusInternalServerError, err)
 		return
 	}
 
@@ -1166,13 +1238,13 @@ func (h *SecurityHandlers) TriggerComplianceCheck(w http.ResponseWriter, r *http
 	checkedAt := time.Now().UTC()
 
 	h.respondJSON(w, http.StatusAccepted, map[string]interface{}{
-		"jobId":            jobID,
-		"status":           "completed",
-		"requirementId":    strings.TrimSpace(req.RequirementID),
-		"complianceScore":  score,
-		"frameworks":       complianceFrameworks(score, summary, threats, auditEvents, checkedAt),
-		"lastUpdated":      checkedAt,
-		"activeThreats":    len(threats),
+		"jobId":                jobID,
+		"status":               "completed",
+		"requirementId":        strings.TrimSpace(req.RequirementID),
+		"complianceScore":      score,
+		"frameworks":           complianceFrameworks(score, summary, threats, auditEvents, checkedAt),
+		"lastUpdated":          checkedAt,
+		"activeThreats":        len(threats),
 		"vulnerabilitySummary": summary,
 	})
 }
@@ -1183,7 +1255,7 @@ func (h *SecurityHandlers) ExportComplianceReport(w http.ResponseWriter, r *http
 	threats := h.buildThreats(200)
 	auditEvents, err := h.listAuditEvents(r.Context(), &audit.AuditFilter{Limit: 250})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		respondError(w, http.StatusInternalServerError, err)
 		return
 	}
 
@@ -1579,7 +1651,7 @@ func (h *SecurityHandlers) GetAuditEvents(w http.ResponseWriter, r *http.Request
 	}
 	events, err := h.listAuditEvents(r.Context(), filter)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		respondError(w, http.StatusInternalServerError, err)
 		return
 	}
 	slices.SortFunc(events, func(a, b *audit.AuditEvent) int {
@@ -1612,7 +1684,7 @@ func (h *SecurityHandlers) ExportAuditLog(w http.ResponseWriter, r *http.Request
 
 	events, err := h.listAuditEvents(r.Context(), &audit.AuditFilter{})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		respondError(w, http.StatusInternalServerError, err)
 		return
 	}
 	slices.SortFunc(events, func(a, b *audit.AuditEvent) int {
@@ -1661,7 +1733,7 @@ func (h *SecurityHandlers) GetAuditStatistics(w http.ResponseWriter, r *http.Req
 
 	events, err := h.listAuditEvents(r.Context(), &audit.AuditFilter{})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		respondError(w, http.StatusInternalServerError, err)
 		return
 	}
 
@@ -1706,7 +1778,7 @@ func (h *SecurityHandlers) GetRoles(w http.ResponseWriter, r *http.Request) {
 
 	roles, err := h.rbacStore.ListRoles(r.Context())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		respondError(w, http.StatusInternalServerError, err)
 		return
 	}
 
@@ -1722,7 +1794,7 @@ func (h *SecurityHandlers) GetPermissions(w http.ResponseWriter, r *http.Request
 
 	permissions, err := h.rbacStore.ListPermissions(r.Context())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		respondError(w, http.StatusInternalServerError, err)
 		return
 	}
 
@@ -1750,7 +1822,7 @@ func (h *SecurityHandlers) CreateRole(w http.ResponseWriter, r *http.Request) {
 		} else if strings.Contains(err.Error(), "required") {
 			status = http.StatusBadRequest
 		}
-		http.Error(w, err.Error(), status)
+		respondError(w, status, err)
 		return
 	}
 
@@ -1783,12 +1855,12 @@ func (h *SecurityHandlers) UpdateRole(w http.ResponseWriter, r *http.Request) {
 	role, err := h.rbacStore.UpdateRole(r.Context(), roleID, req)
 	if err != nil {
 		status := http.StatusInternalServerError
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			status = http.StatusNotFound
 		} else if strings.Contains(err.Error(), "required") {
 			status = http.StatusBadRequest
 		}
-		http.Error(w, err.Error(), status)
+		respondError(w, status, err)
 		return
 	}
 
@@ -1814,12 +1886,12 @@ func (h *SecurityHandlers) DeleteRole(w http.ResponseWriter, r *http.Request) {
 
 	if err := h.rbacStore.DeleteRole(r.Context(), roleID); err != nil {
 		status := http.StatusInternalServerError
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			status = http.StatusNotFound
 		} else if strings.Contains(err.Error(), "required") {
 			status = http.StatusBadRequest
 		}
-		http.Error(w, err.Error(), status)
+		respondError(w, status, err)
 		return
 	}
 
@@ -1847,10 +1919,10 @@ func (h *SecurityHandlers) GetUserRoles(w http.ResponseWriter, r *http.Request) 
 	roles, err := h.rbacStore.GetUserRoles(r.Context(), userID)
 	if err != nil {
 		status := http.StatusInternalServerError
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			status = http.StatusNotFound
 		}
-		http.Error(w, err.Error(), status)
+		respondError(w, status, err)
 		return
 	}
 
@@ -1879,12 +1951,12 @@ func (h *SecurityHandlers) AssignUserRoles(w http.ResponseWriter, r *http.Reques
 	roles, err := h.rbacStore.AssignUserRoles(r.Context(), userID, req.Roles)
 	if err != nil {
 		status := http.StatusInternalServerError
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			status = http.StatusNotFound
 		} else if strings.Contains(err.Error(), "at least one role") || strings.Contains(err.Error(), "unsupported role") {
 			status = http.StatusBadRequest
 		}
-		http.Error(w, err.Error(), status)
+		respondError(w, status, err)
 		return
 	}
 
@@ -1919,10 +1991,10 @@ func (h *SecurityHandlers) GetUserPermissions(w http.ResponseWriter, r *http.Req
 	permissions, err := h.rbacStore.GetUserPermissions(r.Context(), userID)
 	if err != nil {
 		status := http.StatusInternalServerError
-		if err == sql.ErrNoRows {
+		if errors.Is(err, sql.ErrNoRows) {
 			status = http.StatusNotFound
 		}
-		http.Error(w, err.Error(), status)
+		respondError(w, status, err)
 		return
 	}
 

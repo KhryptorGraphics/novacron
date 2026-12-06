@@ -3,6 +3,7 @@ package benchmarks
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"github.com/khryptorgraphics/novacron/backend/core/vm"
@@ -31,10 +32,20 @@ func BenchmarkVMCreation(b *testing.B) {
 }
 
 // BenchmarkVMManagerOperations benchmarks VM manager operations
+// benchManagerConfig keeps the process driver's state in a temporary
+// directory instead of /var/lib/novacron, so the benchmarks run unprivileged.
+func benchManagerConfig(b *testing.B) vm.VMManagerConfig {
+	config := vm.DefaultVMManagerConfig()
+	config.Drivers[vm.VMTypeProcess] = vm.VMDriverConfigManager{
+		Enabled: true,
+		Config:  map[string]interface{}{"base_path": b.TempDir()},
+	}
+	return config
+}
+
 func BenchmarkVMManagerOperations(b *testing.B) {
 	// Create VM manager
-	config := vm.DefaultVMManagerConfig()
-	manager, err := vm.NewVMManager(config)
+	manager, err := vm.NewVMManager(benchManagerConfig(b))
 	if err != nil {
 		b.Fatalf("Failed to create VM manager: %v", err)
 	}
@@ -59,6 +70,10 @@ func BenchmarkVMManagerOperations(b *testing.B) {
 				CPUShares: 1024,
 				MemoryMB:  512,
 				RootFS:    "/tmp",
+				// CreateVM requires an owner and tenant on every request.
+				Type:     vm.VMTypeProcess,
+				OwnerID:  "benchmark-owner",
+				TenantID: "benchmark-tenant",
 			}
 
 			vm, err := manager.CreateVM(ctx, vm.CreateVMRequest{Name: vmConfig.Name, Spec: vmConfig})
@@ -83,6 +98,10 @@ func BenchmarkVMManagerOperations(b *testing.B) {
 				CPUShares: 1024,
 				MemoryMB:  512,
 				RootFS:    "/tmp",
+				// CreateVM requires an owner and tenant on every request.
+				Type:     vm.VMTypeProcess,
+				OwnerID:  "benchmark-owner",
+				TenantID: "benchmark-tenant",
 			}
 			manager.CreateVM(ctx, vm.CreateVMRequest{Name: vmConfig.Name, Spec: vmConfig})
 		}
@@ -103,8 +122,7 @@ func BenchmarkVMManagerOperations(b *testing.B) {
 
 // BenchmarkConcurrentVMOperations benchmarks concurrent VM operations
 func BenchmarkConcurrentVMOperations(b *testing.B) {
-	config := vm.DefaultVMManagerConfig()
-	manager, err := vm.NewVMManager(config)
+	manager, err := vm.NewVMManager(benchManagerConfig(b))
 	if err != nil {
 		b.Fatalf("Failed to create VM manager: %v", err)
 	}
@@ -117,17 +135,24 @@ func BenchmarkConcurrentVMOperations(b *testing.B) {
 
 	ctx := context.Background()
 
+	// Goroutines share one counter: per-goroutine counters would give
+	// parallel workers the same VM ids and they would delete each other's VMs.
+	var seq atomic.Int64
 	b.RunParallel(func(pb *testing.PB) {
-		i := 0
 		for pb.Next() {
+			i := seq.Add(1)
 			vmConfig := vm.VMConfig{
-				ID:        fmt.Sprintf("concurrent-vm-%d-%d", b.N, i),
-				Name:      fmt.Sprintf("concurrent-%d-%d", b.N, i),
+				ID:        fmt.Sprintf("concurrent-vm-%d", i),
+				Name:      fmt.Sprintf("concurrent-%d", i),
 				Command:   "/bin/true",
 				Args:      []string{},
 				CPUShares: 1024,
 				MemoryMB:  512,
 				RootFS:    "/tmp",
+				// CreateVM requires an owner and tenant on every request.
+				Type:     vm.VMTypeProcess,
+				OwnerID:  "benchmark-owner",
+				TenantID: "benchmark-tenant",
 			}
 
 			vm, err := manager.CreateVM(ctx, vm.CreateVMRequest{Name: vmConfig.Name, Spec: vmConfig})
@@ -138,7 +163,6 @@ func BenchmarkConcurrentVMOperations(b *testing.B) {
 
 			// Clean up immediately
 			manager.DeleteVM(ctx, vm.ID())
-			i++
 		}
 	})
 }

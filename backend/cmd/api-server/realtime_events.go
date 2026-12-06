@@ -21,14 +21,34 @@ import (
 
 // --- bounded in-memory alert store backing GET /api/monitoring/alerts -----
 
+// alertAudience says who may see an alert. A tenant alert is about one
+// organization's VM: that organization's members and admins see it (org ""
+// is a VM without an organization, matching requireOrgScope's legacy scope).
+// Every other alert (hosts, nodes, the autoscaler, targets no organization
+// owns) is infrastructure: admins only.
+type alertAudience struct {
+	tenant bool
+	org    string
+}
+
+var infrastructureAudience = alertAudience{}
+
 type storedAlert struct {
 	ID             string                 `json:"id"`
 	Type           string                 `json:"type"`
 	Data           map[string]interface{} `json:"data"`
 	Timestamp      time.Time              `json:"timestamp"`
+	OrganizationID string                 `json:"organization_id,omitempty"`
 	Acknowledged   bool                   `json:"acknowledged"`
 	AcknowledgedBy string                 `json:"acknowledged_by,omitempty"`
 	AcknowledgedAt *time.Time             `json:"acknowledged_at,omitempty"`
+
+	audience alertAudience
+}
+
+// visibleTo applies the audience to a caller scope from requireOrgScope.
+func (a storedAlert) visibleTo(scopeOrg string, isAdmin bool) bool {
+	return isAdmin || (a.audience.tenant && a.audience.org == scopeOrg)
 }
 
 type alertStore struct {
@@ -55,13 +75,17 @@ func (s *alertStore) add(a storedAlert) storedAlert {
 
 // acknowledge marks the alert with this id acknowledged by user `by` and
 // returns it. Acknowledging twice keeps the first acknowledgement. False when
-// no stored alert has the id (unknown, or already evicted).
-func (s *alertStore) acknowledge(id, by string) (storedAlert, bool) {
+// no stored alert with the id is visible to the caller (unknown, evicted, or
+// outside the caller's scope).
+func (s *alertStore) acknowledge(id, by, scopeOrg string, isAdmin bool) (storedAlert, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.items {
 		if s.items[i].ID != id {
 			continue
+		}
+		if !s.items[i].visibleTo(scopeOrg, isAdmin) {
+			return storedAlert{}, false
 		}
 		if !s.items[i].Acknowledged {
 			now := time.Now().UTC()
@@ -74,13 +98,21 @@ func (s *alertStore) acknowledge(id, by string) (storedAlert, bool) {
 	return storedAlert{}, false
 }
 
-// list returns a newest-first snapshot.
+// list returns a newest-first snapshot of every stored alert.
 func (s *alertStore) list() []storedAlert {
+	return s.listVisible("", true)
+}
+
+// listVisible returns a newest-first snapshot of the alerts the caller scope
+// may see.
+func (s *alertStore) listVisible(scopeOrg string, isAdmin bool) []storedAlert {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := make([]storedAlert, len(s.items))
-	for i, a := range s.items {
-		out[len(s.items)-1-i] = a
+	out := make([]storedAlert, 0, len(s.items))
+	for i := len(s.items) - 1; i >= 0; i-- {
+		if s.items[i].visibleTo(scopeOrg, isAdmin) {
+			out = append(out, s.items[i])
+		}
 	}
 	return out
 }
@@ -89,16 +121,26 @@ func (s *alertStore) list() []storedAlert {
 // same pattern as the package-level restartSupervisor/transfers vars.
 var recentAlerts = newAlertStore(200)
 
+// listAlertsHandler serves GET /monitoring/alerts: the stored alerts the
+// caller may see (their organization's VM alerts; admins see every alert).
+func listAlertsHandler(store *alertStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		scopeOrg, isAdmin, _ := requireOrgScope(r.Context(), nil, "")
+		writeJSON(w, http.StatusOK, store.listVisible(scopeOrg, isAdmin))
+	}
+}
+
 // acknowledgeAlertHandler serves POST /monitoring/alerts/{id}/acknowledge:
 // operators and admins mark a stored alert acknowledged; the answer is the
-// alert, or 404 when the store does not hold it.
+// alert, or 404 when the store holds no such alert visible to the caller.
 func acknowledgeAlertHandler(store *alertStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !hasAnyRole(r.Context(), "operator", "admin", "super-admin") {
 			writeJSONError(w, http.StatusForbidden, "insufficient permissions")
 			return
 		}
-		a, ok := store.acknowledge(mux.Vars(r)["id"], contextUserID(r))
+		scopeOrg, isAdmin, _ := requireOrgScope(r.Context(), nil, "")
+		a, ok := store.acknowledge(mux.Vars(r)["id"], contextUserID(r), scopeOrg, isAdmin)
 		if !ok {
 			writeJSONError(w, http.StatusNotFound, "alert not found")
 			return
@@ -107,9 +149,15 @@ func acknowledgeAlertHandler(store *alertStore) http.HandlerFunc {
 	}
 }
 
-// publishAndStoreAlert pushes an alert on /api/ws/alerts, stores it for
-// GET /api/monitoring/alerts and returns the stored copy (with its id).
+// publishAndStoreAlert pushes an infrastructure alert (admins only) on
+// /api/ws/alerts, stores it for GET /api/monitoring/alerts and returns the
+// stored copy (with its id).
 func publishAndStoreAlert(ws *websocketapi.WebSocketHandler, alertType, severity, title, description, source, status string) storedAlert {
+	return publishAlertTo(ws, infrastructureAudience, alertType, severity, title, description, source, status)
+}
+
+// publishAlertTo is publishAndStoreAlert for an explicit audience.
+func publishAlertTo(ws *websocketapi.WebSocketHandler, aud alertAudience, alertType, severity, title, description, source, status string) storedAlert {
 	data := map[string]interface{}{
 		"severity":    severity,
 		"title":       title,
@@ -118,10 +166,53 @@ func publishAndStoreAlert(ws *websocketapi.WebSocketHandler, alertType, severity
 		"status":      status,
 	}
 	ts := time.Now()
-	stored := recentAlerts.add(storedAlert{Type: alertType, Data: data, Timestamp: ts})
-	ws.PublishAlert(websocketapi.AlertMessage{Type: alertType, Data: data, Timestamp: ts})
+	stored := recentAlerts.add(storedAlert{Type: alertType, Data: data, Timestamp: ts, OrganizationID: aud.org, audience: aud})
+	ws.PublishAlert(websocketapi.AlertMessage{Type: alertType, Data: data, Timestamp: ts, TenantScoped: aud.tenant, OrganizationID: aud.org})
 	return stored
 }
+
+// vmAudienceResolver finds the audience of alerts about a VM: its
+// organization from the VM's own config, else from its vms row. A VM this
+// node knows neither way (or a target that is not a VM) is infrastructure.
+type vmAudienceResolver struct {
+	vmManager *core_vm.VMManager
+	db        *sql.DB
+}
+
+func (r vmAudienceResolver) forVM(vm *core_vm.VM) alertAudience {
+	if org := orgLabelForVM(vm.Config().OrganizationID); org != "" {
+		return alertAudience{tenant: true, org: org}
+	}
+	return r.fromRow(vm.ID())
+}
+
+func (r vmAudienceResolver) forID(vmID string) alertAudience {
+	if r.vmManager != nil {
+		if vm, err := r.vmManager.GetVM(vmID); err == nil && vm != nil {
+			return r.forVM(vm)
+		}
+	}
+	return r.fromRow(vmID)
+}
+
+func (r vmAudienceResolver) fromRow(vmID string) alertAudience {
+	if r.db == nil {
+		return infrastructureAudience
+	}
+	if _, err := uuid.Parse(vmID); err != nil {
+		return infrastructureAudience
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), vmAudienceLookupTimeout)
+	defer cancel()
+	var org sql.NullString
+	if err := r.db.QueryRowContext(ctx, `SELECT organization_id::text FROM vms WHERE id = $1`, vmID).Scan(&org); err != nil {
+		return infrastructureAudience // unknown VM or failed lookup: admins only
+	}
+	return alertAudience{tenant: true, org: orgLabelForVM(org.String)}
+}
+
+// vmAudienceLookupTimeout bounds the vms-row lookup an event callback makes.
+const vmAudienceLookupTimeout = 2 * time.Second
 
 // --- eventBus -> alerts bridge ---------------------------------------------
 
@@ -129,10 +220,13 @@ func publishAndStoreAlert(ws *websocketapi.WebSocketHandler, alertType, severity
 // republishes them as alerts-channel messages: healing health/recovery
 // events, heartbeat-detected node failure/recovery (peerLiveness), and
 // triggered (scale_up/scale_down) autoscaler decisions — no_action decisions
-// (decision_made only) are not alerts.
+// (decision_made only) are not alerts. Healing targets are VMs: their alerts
+// go to the VM's organization (vmAudience); node and autoscaler alerts are
+// infrastructure.
 type realtimeEventBridge struct {
-	ws     *websocketapi.WebSocketHandler
-	logger *logrus.Logger
+	ws         *websocketapi.WebSocketHandler
+	logger     *logrus.Logger
+	vmAudience vmAudienceResolver
 }
 
 func newRealtimeEventBridge(ws *websocketapi.WebSocketHandler, logger *logrus.Logger) *realtimeEventBridge {
@@ -171,11 +265,11 @@ func (b *realtimeEventBridge) handleHealthDegraded(e *events.OrchestrationEvent)
 			desc = status.FailureReason
 		}
 	}
-	publishAndStoreAlert(b.ws, "security_alert", severity, fmt.Sprintf("Health degraded: %s", e.Target), desc, "healing-controller", "firing")
+	publishAlertTo(b.ws, b.vmAudience.forID(e.Target), "security_alert", severity, fmt.Sprintf("Health degraded: %s", e.Target), desc, "healing-controller", "firing")
 }
 
 func (b *realtimeEventBridge) handleHealthRestored(e *events.OrchestrationEvent) {
-	publishAndStoreAlert(b.ws, "security_alert", "low", fmt.Sprintf("Health restored: %s", e.Target),
+	publishAlertTo(b.ws, b.vmAudience.forID(e.Target), "security_alert", "low", fmt.Sprintf("Health restored: %s", e.Target),
 		fmt.Sprintf("Target %s is healthy again", e.Target), "healing-controller", "resolved")
 }
 
@@ -189,7 +283,7 @@ func (b *realtimeEventBridge) handleRecoveryStarted(e *events.OrchestrationEvent
 	if decision != nil {
 		strategy = decision.Strategy
 	}
-	publishAndStoreAlert(b.ws, "security_alert", severity, fmt.Sprintf("Healing triggered (%s): %s", strategy, e.Target), desc, "healing-controller", "firing")
+	publishAlertTo(b.ws, b.vmAudience.forID(e.Target), "security_alert", severity, fmt.Sprintf("Healing triggered (%s): %s", strategy, e.Target), desc, "healing-controller", "firing")
 }
 
 func (b *realtimeEventBridge) handleRecoveryCompleted(e *events.OrchestrationEvent) {
@@ -202,7 +296,7 @@ func (b *realtimeEventBridge) handleRecoveryCompleted(e *events.OrchestrationEve
 			desc = result.RecoveryResults[n-1].Message
 		}
 	}
-	publishAndStoreAlert(b.ws, "security_alert", severity, title, desc, "healing-controller", status)
+	publishAlertTo(b.ws, b.vmAudience.forID(e.Target), "security_alert", severity, title, desc, "healing-controller", status)
 }
 
 func (b *realtimeEventBridge) handleScalingTriggered(e *events.OrchestrationEvent) {
@@ -230,10 +324,13 @@ func (b *realtimeEventBridge) handleNodeRecovered(e *events.OrchestrationEvent) 
 
 // --- VMManager -> vm_status / VM-error alerts -------------------------------
 
+// realtimeVMListener publishes vm_status messages and VM-error alerts to the
+// VM's organization (and admins) only.
 type realtimeVMListener struct {
-	ws   *websocketapi.WebSocketHandler
-	mu   sync.Mutex
-	last map[string]string // vmID -> last published status
+	ws       *websocketapi.WebSocketHandler
+	audience vmAudienceResolver
+	mu       sync.Mutex
+	last     map[string]string // vmID -> last published status
 }
 
 func newRealtimeVMListener(ws *websocketapi.WebSocketHandler) *realtimeVMListener {
@@ -250,14 +347,16 @@ func (l *realtimeVMListener) OnVMEvent(event core_vm.VMEvent) {
 	l.last[id] = status
 	l.mu.Unlock()
 
-	l.ws.PublishVMStatus(websocketapi.VMStatusMessage{ID: id, Name: event.VM.Name(), Status: status, PreviousStatus: previous})
+	aud := l.audience.forVM(event.VM)
+	l.ws.PublishVMStatus(websocketapi.VMStatusMessage{ID: id, Name: event.VM.Name(), Status: status, PreviousStatus: previous,
+		TenantScoped: aud.tenant, OrganizationID: aud.org})
 
 	if event.Type == core_vm.VMEventError {
 		msg := event.Message
 		if msg == "" {
 			msg = fmt.Sprintf("VM %s reported an error", id)
 		}
-		publishAndStoreAlert(l.ws, "security_alert", "high", fmt.Sprintf("VM error: %s", event.VM.Name()), msg, "vm-manager", "firing")
+		publishAlertTo(l.ws, aud, "security_alert", "high", fmt.Sprintf("VM error: %s", event.VM.Name()), msg, "vm-manager", "firing")
 	}
 }
 
@@ -278,11 +377,14 @@ func (s *canonicalServices) wireVMManager(vmManager *core_vm.VMManager, db *sql.
 	})
 	s.healingController.SetHealthSource(vmHealthSource(vmManager, restartSupervisor))
 
+	audience := vmAudienceResolver{vmManager: vmManager, db: db}
 	bridge := newRealtimeEventBridge(s.websocketHandler, s.orchLogger)
+	bridge.vmAudience = audience
 	bridgeCtx, bridgeCancel := context.WithCancel(context.Background())
 	bridge.subscribe(bridgeCtx, s.eventBus)
 
 	listener := newRealtimeVMListener(s.websocketHandler)
+	listener.audience = audience
 	vmManager.AddEventListener(listener)
 
 	prevShutdown := s.shutdown

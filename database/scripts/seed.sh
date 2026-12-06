@@ -1,164 +1,129 @@
 #!/bin/bash
+# NovaCron development seed data.
+#
+# The seeds create users with a published password (Password123!), so the
+# seed command refuses to run unless NOVACRON_ALLOW_DEV_SEEDS=1 is set, and
+# also refuses when the database already holds users that the seeds did not
+# create: a database with real accounts is not a development database.
+# `clean` removes exactly the seeded rows and needs no flag.
+#
+# Usage: seed.sh [seed|clean|summary|help]
 
-# NovaCron Database Seeding Script
-# Seeds the database with development/test data
+set -euo pipefail
 
-set -e
-
-# Color codes
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 RED='\033[0;31m'
 NC='\033[0m'
 
-# Database configuration
-DB_URL="${DB_URL:-${DATABASE_URL}}"
-SEED_DIR="${SEED_DIR:-../seeds}"
+DB_URL="${DB_URL:-${DATABASE_URL:-}}"
+SEED_DIR="${SEED_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../seeds" && pwd)}"
+SEED_FILES=(01_organizations 02_users 03_nodes 04_vms 05_metrics)
 
-# Functions
-print_info() {
-    echo -e "${GREEN}[INFO]${NC} $1"
+# Ids of the users 02_users.sql creates; anything else is a real account.
+SEED_USER_IDS="'a1eebc99-9c0b-4ef8-bb6d-6bb9bd380a11','a2eebc99-9c0b-4ef8-bb6d-6bb9bd380a12',
+'b1eebc99-9c0b-4ef8-bb6d-6bb9bd380a13','b2eebc99-9c0b-4ef8-bb6d-6bb9bd380a14',
+'c1eebc99-9c0b-4ef8-bb6d-6bb9bd380a15','c2eebc99-9c0b-4ef8-bb6d-6bb9bd380a16',
+'d1eebc99-9c0b-4ef8-bb6d-6bb9bd380a17','d2eebc99-9c0b-4ef8-bb6d-6bb9bd380a18',
+'d3eebc99-9c0b-4ef8-bb6d-6bb9bd380a19'"
+
+print_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
+print_warning() { echo -e "${YELLOW}[WARNING]${NC} $1"; }
+print_error() { echo -e "${RED}[ERROR]${NC} $1" >&2; }
+
+require_db_url() {
+    if [ -z "$DB_URL" ]; then
+        print_error "Database URL not set. Set DB_URL or DATABASE_URL."
+        exit 1
+    fi
 }
 
-print_warning() {
-    echo -e "${YELLOW}[WARNING]${NC} $1"
-}
-
-print_error() {
-    echo -e "${RED}[ERROR]${NC} $1"
-}
-
-# Validate database URL
-if [ -z "$DB_URL" ]; then
-    print_error "Database URL not set. Please set DB_URL or DATABASE_URL environment variable"
-    exit 1
-fi
-
-# Function to run SQL file
+# run_sql_file FILE DESCRIPTION: stops at the first SQL error and shows it.
 run_sql_file() {
-    local file="$1"
-    local description="$2"
-    
-    print_info "Running: $description"
-    psql "$DB_URL" -f "$file" > /dev/null 2>&1
-    
-    if [ $? -eq 0 ]; then
-        print_info "✓ $description completed"
-    else
-        print_error "✗ $description failed"
-        return 1
+    local file="$1" description="$2" out
+    if ! out=$(psql "$DB_URL" -X -q -v ON_ERROR_STOP=1 -f "$file" 2>&1); then
+        print_error "$description failed:"
+        echo "$out" >&2
+        exit 1
+    fi
+    print_info "$description: done"
+}
+
+# refuse_unless_dev_database exits non-zero, saying why, unless seeding is
+# explicitly allowed and the database holds no real accounts.
+refuse_unless_dev_database() {
+    if [ "${NOVACRON_ALLOW_DEV_SEEDS:-}" != "1" ]; then
+        print_error "Refusing to seed: the seed users have the published password 'Password123!'."
+        print_error "Seed only development or test databases, by setting NOVACRON_ALLOW_DEV_SEEDS=1."
+        exit 2
+    fi
+    local real_users
+    if ! real_users=$(psql "$DB_URL" -X -At -v ON_ERROR_STOP=1 \
+        -c "SELECT count(*) FROM users WHERE id NOT IN ($SEED_USER_IDS)" 2>&1); then
+        print_error "Cannot inspect the users table (run migrations first): $real_users"
+        exit 1
+    fi
+    if [ "$real_users" != "0" ]; then
+        print_error "Refusing to seed: the database holds $real_users user(s) the seeds did not create."
+        print_error "Seeding would add accounts with a published password next to real ones; use a fresh development database."
+        exit 3
     fi
 }
 
-# Function to check if data exists
-check_existing_data() {
-    local result=$(psql "$DB_URL" -t -c "SELECT COUNT(*) FROM users WHERE username != 'admin';" 2>/dev/null || echo "0")
-    result=$(echo "$result" | tr -d ' ')
-    
-    if [ "$result" -gt "0" ]; then
-        print_warning "Database already contains seed data"
-        read -p "Do you want to reset and re-seed? (yes/no): " confirm
-        if [ "$confirm" != "yes" ]; then
-            print_info "Seeding cancelled"
-            exit 0
-        fi
-        return 0
-    fi
-    return 1
-}
-
-# Main seeding function
 seed_database() {
-    print_info "Starting database seeding..."
-    
-    # Check for existing data
-    if check_existing_data; then
-        print_info "Cleaning existing seed data..."
-        run_sql_file "$SEED_DIR/clean.sql" "Clean existing data"
-    fi
-    
-    # Run seed files in order
-    print_info "Seeding database with development data..."
-    
-    # Core data
-    run_sql_file "$SEED_DIR/01_organizations.sql" "Organizations"
-    run_sql_file "$SEED_DIR/02_users.sql" "Users and authentication"
-    run_sql_file "$SEED_DIR/03_nodes.sql" "Compute nodes"
-    run_sql_file "$SEED_DIR/04_vms.sql" "Virtual machines"
-    run_sql_file "$SEED_DIR/05_metrics.sql" "Sample metrics"
-    
-    # Optional data
-    if [ -f "$SEED_DIR/06_test_data.sql" ]; then
-        run_sql_file "$SEED_DIR/06_test_data.sql" "Test data"
-    fi
-    
-    print_info "Database seeding completed successfully!"
-    
-    # Show summary
+    require_db_url
+    refuse_unless_dev_database
+    print_info "Seeding development data from $SEED_DIR (safe to repeat)"
+    local f
+    for f in "${SEED_FILES[@]}"; do
+        run_sql_file "$SEED_DIR/$f.sql" "$f"
+    done
     show_summary
 }
 
-# Function to show seeded data summary
 show_summary() {
-    print_info "Seed Data Summary:"
-    echo "-------------------"
-    
-    psql "$DB_URL" -t << EOF
+    require_db_url
+    print_info "Data summary:"
+    psql "$DB_URL" -X -At -v ON_ERROR_STOP=1 <<'EOF'
 SELECT 'Organizations: ' || COUNT(*) FROM organizations;
 SELECT 'Users: ' || COUNT(*) FROM users;
 SELECT 'Nodes: ' || COUNT(*) FROM nodes;
 SELECT 'VMs: ' || COUNT(*) FROM vms;
-SELECT 'Metrics Records: ' || COUNT(*) FROM vm_metrics;
+SELECT 'VM metric rows: ' || COUNT(*) FROM vm_metrics;
+SELECT 'Node metric rows: ' || COUNT(*) FROM node_metrics;
 EOF
 }
 
-# Show usage
 show_usage() {
-    cat << EOF
-NovaCron Database Seeding Tool
+    cat <<EOF
+NovaCron development seed data
 
 Usage: $0 [command]
 
 Commands:
-    seed        Seed the database with development data
-    clean       Remove all seed data
-    summary     Show current data summary
-    help        Show this help message
+    seed        Insert the development seed rows (01..05); repeating it changes nothing.
+                Requires NOVACRON_ALLOW_DEV_SEEDS=1 and a database without real users.
+    clean       Remove exactly the seeded rows (one transaction).
+    summary     Show row counts.
+    help        Show this help.
 
-Environment Variables:
-    DB_URL      PostgreSQL connection string
-
-Examples:
-    $0 seed     # Seed the database
-    $0 clean    # Clean seed data
-    $0 summary  # Show data summary
-
+Environment:
+    DB_URL                     PostgreSQL connection string (or DATABASE_URL)
+    NOVACRON_ALLOW_DEV_SEEDS   Must be 1 for 'seed': the seed users share the password Password123!
+    SEED_DIR                   Seed directory (default: database/seeds next to this script)
 EOF
 }
 
-# Parse command
-command="${1:-seed}"
-
-case "$command" in
-    seed)
-        seed_database
-        ;;
+case "${1:-seed}" in
+    seed) seed_database ;;
     clean)
-        print_warning "This will remove all seed data!"
-        read -p "Are you sure? (yes/no): " confirm
-        if [ "$confirm" = "yes" ]; then
-            run_sql_file "$SEED_DIR/clean.sql" "Clean seed data"
-            print_info "Seed data cleaned"
-        fi
+        require_db_url
+        run_sql_file "$SEED_DIR/clean.sql" "Remove seed data"
         ;;
-    summary)
-        show_summary
-        ;;
-    help|--help|-h)
-        show_usage
-        ;;
+    summary) show_summary ;;
+    help | --help | -h) show_usage ;;
     *)
-        print_error "Unknown command: $command"
+        print_error "Unknown command: $1"
         show_usage
         exit 1
         ;;

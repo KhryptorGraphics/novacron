@@ -4,15 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"errors"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -56,6 +55,12 @@ func newStubVMManager(t *testing.T) *core_vm.VMManager {
 	return m
 }
 
+// operatorCtx gives a request the operator role requireAuth would set: allowed
+// to mutate VMs, still org-scoped (not admin).
+func operatorCtx(req *http.Request) *http.Request {
+	return req.WithContext(context.WithValue(req.Context(), "role", "operator"))
+}
+
 // seedManagerVM creates a VM directly through the manager so handler power
 // routes can act on a known id.
 func seedManagerVM(t *testing.T, m *core_vm.VMManager, id string) {
@@ -96,7 +101,7 @@ func TestCanonicalVMRoutesDriveManagerState(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
 	createRec := httptest.NewRecorder()
-	router.ServeHTTP(createRec, mustJSONRequest(t, http.MethodPost, "/vms", map[string]interface{}{"name": "vm-a"}))
+	router.ServeHTTP(createRec, operatorCtx(mustJSONRequest(t, http.MethodPost, "/vms", map[string]interface{}{"name": "vm-a"})))
 	if createRec.Code != http.StatusCreated {
 		t.Fatalf("create: expected 201, got %d (%s)", createRec.Code, createRec.Body.String())
 	}
@@ -120,7 +125,7 @@ func TestCanonicalVMRoutesDriveManagerState(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	startRec := httptest.NewRecorder()
-	router.ServeHTTP(startRec, mustJSONRequest(t, http.MethodPost, "/vms/"+vmID+"/start", nil))
+	router.ServeHTTP(startRec, operatorCtx(mustJSONRequest(t, http.MethodPost, "/vms/"+vmID+"/start", nil)))
 	if startRec.Code != http.StatusOK {
 		t.Fatalf("start: expected 200, got %d (%s)", startRec.Code, startRec.Body.String())
 	}
@@ -139,7 +144,7 @@ func TestCanonicalVMRoutesDriveManagerState(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	stopRec := httptest.NewRecorder()
-	router.ServeHTTP(stopRec, mustJSONRequest(t, http.MethodPost, "/vms/"+vmID+"/stop", nil))
+	router.ServeHTTP(stopRec, operatorCtx(mustJSONRequest(t, http.MethodPost, "/vms/"+vmID+"/stop", nil)))
 	if stopRec.Code != http.StatusOK {
 		t.Fatalf("stop: expected 200, got %d (%s)", stopRec.Code, stopRec.Body.String())
 	}
@@ -152,7 +157,7 @@ func TestCanonicalVMRoutesDriveManagerState(t *testing.T) {
 	// Stop an id the manager does not know: must error WITHOUT any DB write.
 	// No sqlmock expectation is registered — a stray UPDATE would fail the run.
 	unknownRec := httptest.NewRecorder()
-	router.ServeHTTP(unknownRec, mustJSONRequest(t, http.MethodPost, "/vms/does-not-exist/stop", nil))
+	router.ServeHTTP(unknownRec, operatorCtx(mustJSONRequest(t, http.MethodPost, "/vms/does-not-exist/stop", nil)))
 	if unknownRec.Code != http.StatusNotFound {
 		t.Fatalf("stop-unknown: expected 404 (no fake write), got %d (%s)", unknownRec.Code, unknownRec.Body.String())
 	}
@@ -343,7 +348,8 @@ func TestCanonicalTwoFactorLoginFlow(t *testing.T) {
 			AddRow("7", "user", "user@example.com", string(passwordHash), "admin", "active", now, now, "00000000-0000-0000-0000-000000000001"))
 	expectSessionInsert(mock, "7", testSessionID)
 
-	verifyCode, err := totp.GenerateCode(setupPayload.Secret, time.Now().UTC())
+	// The enable code's time step is spent: a TOTP code is accepted once.
+	verifyCode, err := totp.GenerateCode(setupPayload.Secret, time.Now().UTC().Add(30*time.Second))
 	if err != nil {
 		t.Fatalf("generate verify code: %v", err)
 	}
@@ -438,6 +444,12 @@ func TestCanonicalTwoFactorVerifyLoginRejectsInvalidOrMismatchedTempToken(t *tes
 func TestCanonicalTwoFactorRoutesUseAuthenticatedPrincipal(t *testing.T) {
 	authManager := auth.NewSimpleAuthManager("test-secret", nil)
 	twoFactorService := auth.NewTwoFactorService("NovaCron", []byte(authManager.GetJWTSecret()))
+	twoFactorService.SetPasswordVerifier(func(_, p string) error {
+		if p != "pw" {
+			return auth.ErrStepUpFailed
+		}
+		return nil
+	})
 	handlers := securityapi.NewSecurityHandlers(twoFactorService, audit.NewSimpleAuditLogger())
 
 	router := mux.NewRouter()
@@ -473,7 +485,8 @@ func TestCanonicalTwoFactorRoutesUseAuthenticatedPrincipal(t *testing.T) {
 	// principal ("7"), not the attacker-supplied user_id: the code below is
 	// only valid for user 7's secret, and the attacker id was never set up.
 	var setupPayload struct {
-		Secret string `json:"secret"`
+		Secret      string   `json:"secret"`
+		BackupCodes []string `json:"backup_codes"`
 	}
 	decodeJSONBody(t, setupRec, &setupPayload)
 	enableCode, err := totp.GenerateCode(setupPayload.Secret, time.Now().UTC())
@@ -494,31 +507,39 @@ func TestCanonicalTwoFactorRoutesUseAuthenticatedPrincipal(t *testing.T) {
 		t.Fatal("expected 2FA enabled for the authenticated user only")
 	}
 
-	for _, method := range []string{http.MethodGet, http.MethodPost} {
-		codesReq := mustJSONRequest(t, method, "/api/auth/2fa/backup-codes?user_id=someone-else", map[string]interface{}{
-			"user_id": "attacker-selected-user",
-		})
-		codesReq.Header.Set("Authorization", signedBearerToken(t, authManager, "7", "default", "admin"))
-		codesRec := httptest.NewRecorder()
-		router.ServeHTTP(codesRec, codesReq)
-		if codesRec.Code != http.StatusOK {
-			t.Fatalf("expected %s backup-codes 200, got %d (%s)", method, codesRec.Code, codesRec.Body.String())
-		}
-		var codesPayload struct {
-			BackupCodes []string `json:"backup_codes"`
-		}
-		decodeJSONBody(t, codesRec, &codesPayload)
-		own, err := twoFactorService.GetBackupCodes("7")
-		if err != nil {
-			t.Fatalf("backup codes for user 7: %v", err)
-		}
-		if len(codesPayload.BackupCodes) == 0 || !reflect.DeepEqual(codesPayload.BackupCodes, own) {
-			t.Fatalf("%s backup-codes must return the authenticated user's codes, got %#v want %#v", method, codesPayload.BackupCodes, own)
-		}
+	countReq := httptest.NewRequest(http.MethodGet, "/api/auth/2fa/backup-codes?user_id=someone-else", nil)
+	countReq.Header.Set("Authorization", signedBearerToken(t, authManager, "7", "default", "admin"))
+	countRec := httptest.NewRecorder()
+	router.ServeHTTP(countRec, countReq)
+	var countPayload map[string]interface{}
+	decodeJSONBody(t, countRec, &countPayload)
+	own, err := twoFactorService.RemainingBackupCodes("7")
+	if countRec.Code != http.StatusOK || err != nil || countPayload["backup_codes_remaining"] != float64(own) || own != auth.BackupCodeCount {
+		t.Fatalf("GET backup-codes = %d %v, want user 7's remaining count %d", countRec.Code, countPayload, own)
+	}
+	if _, leaked := countPayload["backup_codes"]; leaked {
+		t.Fatalf("GET backup-codes returned stored codes: %v", countPayload)
+	}
+	regenReq := mustJSONRequest(t, http.MethodPost, "/api/auth/2fa/backup-codes", map[string]interface{}{
+		"user_id": "attacker-selected-user", "password": "pw", "code": setupPayload.BackupCodes[0], "is_backup_code": true,
+	})
+	regenReq.Header.Set("Authorization", signedBearerToken(t, authManager, "7", "default", "admin"))
+	regenRec := httptest.NewRecorder()
+	router.ServeHTTP(regenRec, regenReq)
+	var regenPayload struct {
+		BackupCodes []string `json:"backup_codes"`
+	}
+	decodeJSONBody(t, regenRec, &regenPayload)
+	if regenRec.Code != http.StatusOK || len(regenPayload.BackupCodes) != auth.BackupCodeCount {
+		t.Fatalf("POST backup-codes = %d %v, want user 7's new codes", regenRec.Code, regenPayload)
 	}
 
+	disableCode, err := totp.GenerateCode(setupPayload.Secret, time.Now().UTC().Add(30*time.Second))
+	if err != nil {
+		t.Fatalf("generate disable code: %v", err)
+	}
 	disableReq := mustJSONRequest(t, http.MethodPost, "/api/auth/2fa/disable", map[string]interface{}{
-		"user_id": "attacker-selected-user",
+		"user_id": "attacker-selected-user", "password": "pw", "code": disableCode,
 	})
 	disableReq.Header.Set("Authorization", signedBearerToken(t, authManager, "7", "default", "admin"))
 	disableRec := httptest.NewRecorder()
@@ -1314,9 +1335,9 @@ func TestCanonicalVMCreatePersistsVCPUs(t *testing.T) {
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
 	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, mustJSONRequest(t, http.MethodPost, "/vms", map[string]interface{}{
+	router.ServeHTTP(rec, adminCtx(mustJSONRequest(t, http.MethodPost, "/vms", map[string]interface{}{
 		"name": "vcpu-vm", "vcpus": 2, "memory_mb": 512, "disk_size_gb": 1,
-	}))
+	})))
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create: expected 201, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -1351,9 +1372,9 @@ func TestCanonicalVMCreateRejectsVCPUsOver256(t *testing.T) {
 	registerSecureAPIRoutes(router, db, manager, t.TempDir())
 
 	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, mustJSONRequest(t, http.MethodPost, "/vms", map[string]interface{}{
+	router.ServeHTTP(rec, adminCtx(mustJSONRequest(t, http.MethodPost, "/vms", map[string]interface{}{
 		"name": "toobig", "vcpus": 257, "memory_mb": 512,
-	}))
+	})))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for vcpus=257, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -1865,7 +1886,7 @@ func TestVMMigrateCleanupFailureReportsMovedLocation(t *testing.T) {
 	mock.ExpectExec(`DELETE FROM vms WHERE id = \$1 AND organization_id = \$2`).
 		WithArgs(vmID, orgID).WillReturnResult(sqlmock.NewResult(0, 0))
 	req := mustJSONRequest(t, http.MethodPost, "/api/vms/"+vmID+"/migrate", map[string]string{"target_node": "node-dest"})
-	req.Header.Set("Authorization", signedBearerToken(t, authManager, "u-user", orgID, "viewer"))
+	req.Header.Set("Authorization", signedBearerToken(t, authManager, "u-user", orgID, "operator"))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if !migrated {
@@ -1900,7 +1921,7 @@ func TestVMMigrateCrossOrgReturns404BeforeManager(t *testing.T) {
 	mock.ExpectQuery(`SELECT EXISTS \(SELECT 1 FROM vms WHERE id = \$1 AND organization_id = \$2\)`).
 		WithArgs(vmID, orgID).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	req := mustJSONRequest(t, http.MethodPost, "/api/vms/"+vmID+"/migrate", map[string]string{"target_node": "node-dest"})
-	req.Header.Set("Authorization", signedBearerToken(t, authManager, "u-user", orgID, "viewer"))
+	req.Header.Set("Authorization", signedBearerToken(t, authManager, "u-user", orgID, "operator"))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound || migrateCalled {
@@ -1961,7 +1982,7 @@ func TestVMDeleteDriverFailurePreservesDatabaseRow(t *testing.T) {
 	req.Header.Set("Authorization", signedBearerToken(t, authManager, "7", "default", "admin"))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
-	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "disk removal failed") {
+	if body := rec.Body.String(); rec.Code != http.StatusInternalServerError || !strings.Contains(body, "failed to delete VM") || strings.Contains(body, "disk removal failed") {
 		t.Fatalf("driver deletion failure must return 500, got %d body=%s", rec.Code, rec.Body.String())
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {

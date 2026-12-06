@@ -27,6 +27,13 @@ import (
 // test ends. It skips the test when postgres is not reachable.
 func openTestDB(t *testing.T) *sql.DB {
 	t.Helper()
+	return openTestDBNamed(t, t.Name())
+}
+
+// openTestDBNamed is openTestDB for a test that needs several databases (one
+// per fabric node): name distinguishes them.
+func openTestDBNamed(t *testing.T, name string) *sql.DB {
+	t.Helper()
 	admin, err := sql.Open("postgres", pgAdminDSN())
 	if err != nil {
 		t.Skipf("skip: cannot open postgres admin connection: %v", err)
@@ -35,7 +42,7 @@ func openTestDB(t *testing.T) *sql.DB {
 		admin.Close()
 		t.Skipf("skip: postgres not reachable: %v", err)
 	}
-	dbName := "novacron_it_" + strings.ToLower(regexp.MustCompile(`[^A-Za-z0-9]+`).ReplaceAllString(t.Name(), "_"))
+	dbName := "novacron_it_" + strings.ToLower(regexp.MustCompile(`[^A-Za-z0-9]+`).ReplaceAllString(name, "_"))
 	if len(dbName) > 63 {
 		dbName = dbName[:63]
 	}

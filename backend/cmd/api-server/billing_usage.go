@@ -1,21 +1,22 @@
 package main
 
 // Usage-metered billing foundation (PR-1 of the profitability roadmap,
-// research/profitability/business-models.md): persist MEASURED resource
-// consumption from the fabric's own telemetry and expose it through
+// docs/archive/research/profitability/business-models.md): persist MEASURED
+// resource consumption from the fabric's own telemetry and expose it through
 // org-scoped read endpoints.
 //
 // What this is:
 //   - egress bytes/migrations: written at transfer completion from the
 //     admission store's finished record (measured bytes, not estimates).
 //   - job seconds: written when a fabric job reaches a terminal state.
-//   - vCPU-seconds: written on VM stop/delete/terminal transitions from
-//     row timestamps (created_at -> transition time).
+//   - vCPU-seconds: booked every NOVACRON_VCPU_METER_INTERVAL for each running
+//     KVM guest by the continuous meter (billing_metering.go).
+//
+// Built on top of it: cross-node collection (billing_collect.go), monthly
+// invoices (billing_invoices.go), optional Stripe checkout links and the
+// signed webhook (billing_stripe.go), and marketplace payouts.
 //
 // What this is NOT:
-//   - Not payment collection, invoices, dunning, or Stripe integration — the
-//     1,160-line in-memory-only backend/enterprise/billing stub stays
-//     unreferenced; this is the metering plane it always lacked.
 //   - Not monetized by default: the rate card defaults to zero USD. An
 //     operator sets rates explicitly (env) when they choose to charge.
 
@@ -23,6 +24,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"os"
@@ -43,8 +45,8 @@ const defaultOrganizationID = "00000000-0000-0000-0000-000000000001"
 // usageEvent is one persisted unit of measured consumption.
 type usageEvent struct {
 	OrganizationID string                 `json:"organization_id"`
-	UserID         string                 `json:"user_id,omitempty"`  // may be empty (system-initiated)
-	EventType      string                 `json:"event_type"`         // egress_bytes | migration | job_seconds | vcpu_seconds
+	UserID         string                 `json:"user_id,omitempty"` // may be empty (system-initiated)
+	EventType      string                 `json:"event_type"`        // egress_bytes | migration | job_seconds | vcpu_seconds
 	VMID           string                 `json:"vm_id,omitempty"`
 	JobID          string                 `json:"job_id,omitempty"`
 	SourceNodeID   string                 `json:"source_node_id,omitempty"`
@@ -103,10 +105,10 @@ func usageOrgForVM(ctx context.Context, db *sql.DB, vmID string) string {
 // zero rate keeps every summary "measured but unpriced" rather than
 // pretending revenue exists.
 type usageRates struct {
-	PerGBEgress        float64 `json:"usd_per_gb_egress"`         // NOVACRON_RATE_PER_GB_EGRESS
-	PerVCPUHour        float64 `json:"usd_per_vcpu_hour"`         // NOVACRON_RATE_PER_VCPU_HOUR
-	PerJobSecond       float64 `json:"usd_per_job_second"`        // NOVACRON_RATE_PER_JOB_SECOND
-	PerMigration       float64 `json:"usd_per_migration"`         // NOVACRON_RATE_PER_MIGRATION
+	PerGBEgress  float64 `json:"usd_per_gb_egress"`  // NOVACRON_RATE_PER_GB_EGRESS
+	PerVCPUHour  float64 `json:"usd_per_vcpu_hour"`  // NOVACRON_RATE_PER_VCPU_HOUR
+	PerJobSecond float64 `json:"usd_per_job_second"` // NOVACRON_RATE_PER_JOB_SECOND
+	PerMigration float64 `json:"usd_per_migration"`  // NOVACRON_RATE_PER_MIGRATION
 }
 
 // loadUsageRates reads the rate card from env. Invalid/negative values are
@@ -210,23 +212,32 @@ type billingError struct {
 
 func (e *billingError) Error() string { return e.msg }
 
+// GET /billing/usage paging: ?limit= (default 100, max 1000; out of range
+// 400) and ?offset=.
+const (
+	usageListDefaultLimit = 100
+	usageListMaxLimit     = 1000
+)
+
 // registerBillingUsageRoutes mounts the org-scoped metering read API on the
 // authenticated API router. Endpoints:
 //
-//	GET /billing/usage?from=&to=&limit=         raw events for the caller's org
+//	GET /billing/usage?from=&to=&limit=&offset= raw events for the caller's org, paged
 //	GET /billing/usage/summary?from=&to=        aggregates + estimated cost
 func registerBillingUsageRoutes(apiRouter *mux.Router, db *sql.DB) {
 	apiRouter.HandleFunc("/billing/usage", func(w http.ResponseWriter, r *http.Request) {
+		// Paged like the VM list: a 1000-row default page held the DB pool
+		// under load (PerfDrills: p95 3.2 s at 500 rps).
+		limit, offset, ok := listPage(w, r, usageListDefaultLimit, usageListMaxLimit)
+		if !ok {
+			return
+		}
 		orgID, allOrgs, err := billingOrgForRequest(r.Context(), db, r)
 		if err != nil {
 			writeJSONError(w, errStatusOf(err), "usage access denied")
 			return
 		}
 		from, to := parseUsageWindow(r)
-		limit := 1000
-		if v, perr := strconv.Atoi(r.URL.Query().Get("limit")); perr == nil && v > 0 && v <= 10000 {
-			limit = v
-		}
 
 		query := `
 			SELECT organization_id, COALESCE(user_id::text,''), event_type,
@@ -240,7 +251,8 @@ func registerBillingUsageRoutes(apiRouter *mux.Router, db *sql.DB) {
 			query += " AND organization_id = $3"
 			args = append(args, orgID)
 		}
-		query += " ORDER BY occurred_at DESC LIMIT " + strconv.Itoa(limit)
+		args = append(args, limit+1, offset)
+		query += fmt.Sprintf(" ORDER BY occurred_at DESC, id DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
 
 		rows, err := db.QueryContext(r.Context(), query, args...)
 		if err != nil {
@@ -249,14 +261,20 @@ func registerBillingUsageRoutes(apiRouter *mux.Router, db *sql.DB) {
 		}
 		defer rows.Close()
 
-		events := make([]usageEvent, 0)
+		events := make([]usageEvent, 0, limit)
+		hasMore := false
 		for rows.Next() {
+			if len(events) == limit {
+				hasMore = true
+				break
+			}
 			var ev usageEvent
 			var meta []byte
 			var org, uid, vmid, jid, sn, tn string
 			if err := rows.Scan(&org, &uid, &ev.EventType, &vmid, &jid, &sn, &tn,
 				&ev.Quantity, &ev.Unit, &meta, &ev.OccurredAt); err != nil {
-				continue
+				writeJSONError(w, http.StatusInternalServerError, "usage query failed")
+				return
 			}
 			ev.OrganizationID, ev.UserID, ev.VMID, ev.JobID = org, uid, vmid, jid
 			ev.SourceNodeID, ev.TargetNodeID = sn, tn
@@ -265,11 +283,18 @@ func registerBillingUsageRoutes(apiRouter *mux.Router, db *sql.DB) {
 			}
 			events = append(events, ev)
 		}
+		if err := rows.Err(); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "usage query failed")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"org_id": nullableOrg(orgID, allOrgs),
-			"from":   from.Format(time.RFC3339),
-			"to":     to.Format(time.RFC3339),
-			"events": events,
+			"org_id":   nullableOrg(orgID, allOrgs),
+			"from":     from.Format(time.RFC3339),
+			"to":       to.Format(time.RFC3339),
+			"events":   events,
+			"limit":    limit,
+			"offset":   offset,
+			"has_more": hasMore,
 		})
 	}).Methods(http.MethodGet)
 
@@ -321,12 +346,12 @@ func registerBillingUsageRoutes(apiRouter *mux.Router, db *sql.DB) {
 		rates := loadUsageRates()
 		totals := computeUsageTotals(egressBytes, migrations, jobSeconds, vcpuSeconds, rates)
 		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"org_id":     nullableOrg(orgID, allOrgs),
-			"from":       from.Format(time.RFC3339),
-			"to":         to.Format(time.RFC3339),
-			"totals":     totals,
-			"rate_card":  rates,
-			"note":       "measured consumption; rates are operator-configured via NOVACRON_RATE_* env (0 defaults mean unpriced, not free)",
+			"org_id":    nullableOrg(orgID, allOrgs),
+			"from":      from.Format(time.RFC3339),
+			"to":        to.Format(time.RFC3339),
+			"totals":    totals,
+			"rate_card": rates,
+			"note":      "measured consumption; rates are operator-configured via NOVACRON_RATE_* env (0 defaults mean unpriced, not free)",
 		})
 	}).Methods(http.MethodGet)
 }
@@ -378,7 +403,7 @@ func maybeMeterJobOnce(db *sql.DB, job *fabricJob, terminalStatus string, vmMana
 		orgID = defaultOrganizationID
 	}
 
-		// Compute elapsed: job was created and started at created_at. Terminal now.
+	// Compute elapsed: job was created and started at created_at. Terminal now.
 	// We can't know the exact exit time from the ProcessDriver since it's
 	// already exited; created_at to now is the longest possible billable
 	// duration (upper bound). Accuracy: honest label "observed terminal

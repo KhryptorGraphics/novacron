@@ -85,6 +85,10 @@ type fabricJob struct {
 	Error     string    `json:"error,omitempty"`
 	PlacedBy  string    `json:"placed_by,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+	// StatusStale is set by listFabricJobs when the job's node was not asked
+	// (known down, unregistered, failing or past the list's budget): Status
+	// is then the stored one.
+	StatusStale bool `json:"status_stale,omitempty"`
 }
 
 // fabricJobSpec is the submit payload.
@@ -131,11 +135,13 @@ func registerFabricJobRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *core_
 		}
 		job, decision, err := submitFabricJob(r.Context(), db, vmManager, storagePath, spec)
 		if err != nil {
-			code := http.StatusInternalServerError
+			// No-fit and an unreachable pin are the caller's to act on;
+			// anything else carries peer or driver detail and stays in the log.
 			if errors.Is(err, errNoNodeFits) || errors.Is(err, errPinnedNodeUnreachable) {
-				code = http.StatusServiceUnavailable
+				writeJSONError(w, http.StatusServiceUnavailable, err.Error())
+				return
 			}
-			writeJSONError(w, code, err.Error())
+			writeInternalError(w, "job could not be started", err)
 			return
 		}
 		writeJSON(w, http.StatusCreated, map[string]interface{}{
@@ -156,13 +162,17 @@ func registerFabricJobRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *core_
 		out := make([]map[string]interface{}, 0, len(jobs))
 		for i := range jobs {
 			j := &jobs[i]
-			out = append(out, map[string]interface{}{
+			item := map[string]interface{}{
 				"job_id": j.ID, "name": j.Name, "command": j.Command,
-				"status":  liveJobStatus(vmManager, j),
+				"status":  j.Status,
 				"node_id": j.NodeID, "vm_id": j.VMID,
 				"created_at": j.CreatedAt.UTC().Format(time.RFC3339),
 				"error":      j.Error,
-			})
+			}
+			if j.StatusStale {
+				item["status_stale"] = true
+			}
+			out = append(out, item)
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"jobs": out})
 	}).Methods(http.MethodGet)
@@ -187,12 +197,15 @@ func registerFabricJobRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *core_
 			"created_at": job.CreatedAt.UTC().Format(time.RFC3339),
 			"error":      job.Error,
 		}
+		if reason := jobExitReason(vmManager, job.NodeID, job.VMID); reason != "" {
+			payload["exit_reason"] = reason
+		}
 		// Logs exist only where the process runs: locally when the job's node
 		// is this node; a peer's logs are fetched through its own API surface.
 		if job.NodeID == selfNodeID() || job.NodeID == "" {
 			payload["logs"] = processLogTails(storagePath, job.VMID)
 		} else if addr := vmManager.MigrationPeers()[job.NodeID]; addr != "" {
-			if remote, err := fetchRemoteJobLogs(addr, job.VMID); err == nil {
+			if remote, err := fetchRemoteJobLogs(job.NodeID, addr, job.VMID); err == nil {
 				payload["logs"] = remote
 			} else {
 				payload["logs"] = map[string]string{"stdout": "", "stderr": ""}
@@ -218,19 +231,20 @@ func registerFabricJobRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *core_
 		if job.NodeID == selfNodeID() || job.NodeID == "" {
 			cancelErr = vmManager.StopVM(r.Context(), job.VMID)
 		} else if addr := vmManager.MigrationPeers()[job.NodeID]; addr != "" {
-			cancelErr = cancelRemoteJob(addr, job.VMID)
+			cancelErr = cancelRemoteJob(job.NodeID, addr, job.VMID)
 		} else {
 			cancelErr = fmt.Errorf("job's node %q is not registered", job.NodeID)
 		}
 		if cancelErr != nil {
+			log.Printf("fabric: cancel of job %s failed: %s", logSafe(job.ID), logSafe(cancelErr.Error()))
 			writeJSON(w, http.StatusBadGateway, map[string]interface{}{
-				"cancelled": false, "status": "failed-to-cancel", "error": cancelErr.Error(),
+				"cancelled": false, "status": "failed-to-cancel", "error": "the job's node could not stop it; try again",
 			})
 			return
 		}
 		if db != nil {
 			_, _ = db.ExecContext(r.Context(),
-				`UPDATE fabric_jobs SET status = $1, updated_at = NOW() WHERE id = $2`,
+				sqlSetFabricJobStatus,
 				jobStatusCancelled, job.ID)
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"cancelled": true, "status": jobStatusCancelled})
@@ -287,16 +301,13 @@ func submitFabricJob(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManag
 		PlacedBy: decision.Decision, CreatedAt: time.Now().UTC(),
 	}
 	if db != nil {
-		if _, err := db.ExecContext(ctx, `
-			INSERT INTO fabric_jobs (id, vm_id, node_id, command, name, status, placed_by, organization_id, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7, NULLIF($8, '')::uuid, NOW(), NOW())
-		`, job.ID, job.VMID, job.NodeID, job.Command, job.Name, job.Status, job.PlacedBy, orgLabelForVM(submitterOrg)); err != nil {
+		if _, err := db.ExecContext(ctx, sqlInsertFabricJob, job.ID, job.VMID, job.NodeID, job.Command, job.Name, job.Status, job.PlacedBy, orgLabelForVM(submitterOrg)); err != nil {
 			// Created and started, but not recorded: stop it so no untracked
 			// process keeps running, and surface the failure.
 			if node.NodeID == selfNodeID() {
 				_ = vmManager.StopVM(context.Background(), vmID)
 			} else {
-				_ = cancelRemoteJob(node.Addr, vmID)
+				_ = cancelRemoteJob(node.NodeID, node.Addr, vmID)
 			}
 			return nil, nil, fmt.Errorf("failed to persist job record: %w", err)
 		}
@@ -338,8 +349,8 @@ func createAndStartJobVM(ctx context.Context, db *sql.DB, vmManager *core_vm.VMM
 	if vmID == "" {
 		return "", fmt.Errorf("peer %s returned no VM id for the job", node.NodeID)
 	}
-	if err := startRemoteJob(node.Addr, vmID); err != nil {
-		_ = deleteRemoteJob(node.Addr, vmID)
+	if err := startRemoteJob(node.NodeID, node.Addr, vmID); err != nil {
+		_ = deleteRemoteJob(node.NodeID, node.Addr, vmID)
 		return "", fmt.Errorf("failed to start job on %s: %w", node.NodeID, err)
 	}
 	return vmID, nil
@@ -352,7 +363,7 @@ func rollbackJobVM(node NodeCapacity, vmManager *core_vm.VMManager, vmID string)
 		_ = vmManager.StopVM(context.Background(), vmID)
 		return
 	}
-	_ = cancelRemoteJob(node.Addr, vmID)
+	_ = cancelRemoteJob(node.NodeID, node.Addr, vmID)
 }
 
 // placeFabricJob picks the execution node. Order of precedence:
@@ -521,13 +532,34 @@ func liveJobStatus(vmManager *core_vm.VMManager, job *fabricJob) string {
 		if addr == "" {
 			return job.Status
 		}
-		remote, err := fetchRemoteJobStatus(addr, job.VMID)
+		remote, err := fetchRemoteJobStatus(context.Background(), job.NodeID, addr, job.VMID)
 		if err != nil {
 			return job.Status
 		}
 		return remote.effectiveStatus(job.Status)
 	}
 	return localJobStatus(vmManager, job)
+}
+
+// jobExitReason is the process driver's recorded reason for ending a job's
+// executor (e.g. "memory limit exceeded: ..."), asked of the node that runs
+// it; "" when none was recorded or the node cannot be reached.
+func jobExitReason(vmManager *core_vm.VMManager, nodeID, vmID string) string {
+	if vmManager == nil || vmID == "" {
+		return ""
+	}
+	if nodeID != "" && nodeID != selfNodeID() {
+		addr := vmManager.MigrationPeers()[nodeID]
+		if addr == "" {
+			return ""
+		}
+		remote, err := fetchRemoteJobStatus(context.Background(), nodeID, addr, vmID)
+		if err != nil {
+			return ""
+		}
+		return remote.ExitReason
+	}
+	return localVMStatus(vmManager, vmID).ExitReason
 }
 
 // localJobStatus is liveJobStatus against THIS node's manager.
@@ -584,6 +616,9 @@ type remoteVMStatus struct {
 	State    string `json:"state"` // running | stopped | failed | unknown
 	ExitCode *int   `json:"exit_code,omitempty"`
 	Error    string `json:"error,omitempty"`
+	// ExitReason says why the process driver ended the unit (e.g. a memory
+	// or CPU-time limit), when the driver recorded one.
+	ExitReason string `json:"exit_reason,omitempty"`
 }
 
 // effectiveStatus maps a peer-reported VM state onto a job status, with the
@@ -607,17 +642,19 @@ func (r remoteVMStatus) effectiveStatus(stored string) string {
 	}
 }
 
-// fetchRemoteJobStatus asks a peer for driver-truth status of a VM it owns.
-func fetchRemoteJobStatus(addr, vmID string) (remoteVMStatus, error) {
+// fetchRemoteJobStatus asks peer nodeID at addr for driver-truth status of a
+// VM it owns, within ctx and at most 5 s, authenticated with nodeID's own
+// credential.
+func fetchRemoteJobStatus(ctx context.Context, nodeID, addr, vmID string) (remoteVMStatus, error) {
 	var out remoteVMStatus
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, netutil.PeerURL(addr, "/internal/fabric/vm-status/"+vmID), nil)
 	if err != nil {
 		return out, err
 	}
-	if secret := os.Getenv("NOVACRON_MIGRATION_SECRET"); secret != "" {
-		req.Header.Set("X-Migration-Secret", secret)
+	if err := setNodeCredential(req, nodeID); err != nil {
+		return out, err
 	}
 	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
@@ -668,6 +705,9 @@ func localVMStatus(vmManager *core_vm.VMManager, vmID string) remoteVMStatus {
 			if code, has := pd.ExitCode(vmID); has {
 				c := code
 				out.ExitCode = &c
+			}
+			if reason, has := pd.ExitReason(vmID); has {
+				out.ExitReason = reason
 			}
 		}
 	case core_vm.StateUnknown, core_vm.StateDeleting:
@@ -728,28 +768,78 @@ func listFabricJobs(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManage
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := make([]fabricJob, 0, 16)
 	for rows.Next() {
 		var j fabricJob
 		if err := rows.Scan(&j.ID, &j.VMID, &j.NodeID, &j.Command, &j.Name, &j.Status, &j.Error, &j.PlacedBy, &j.CreatedAt); err != nil {
+			rows.Close()
 			return nil, err
-		}
-		// Meter once when a job reaches a terminal state. The stored job row
-		// never flips from 'running' — the status is computed fresh from the
-		// driver on every read — so we gate on a usage_events marker keyed on
-		// the job's ID to avoid double-billing on retries.
-		if j.ID != "" {
-			status := liveJobStatus(vmManager, &j)
-			if j.Status != status && (status == jobStatusCompleted || status == jobStatusFailed) {
-				maybeMeterJobOnce(db, &j, status, vmManager)
-				// Advance the row to match the observed terminal state.
-				_, _ = db.ExecContext(context.Background(), `UPDATE fabric_jobs SET status = $1, updated_at = NOW() WHERE id = $2`, status, j.ID)
-			}
 		}
 		out = append(out, j)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	// Release the connection before any node is asked.
+	rows.Close()
+	stored := make([]string, len(out))
+	for i := range out {
+		stored[i] = out[i].Status
+	}
+	resolveJobStatuses(ctx, vmManager, out)
+	// Meter once when a job reaches a terminal state. The stored job row
+	// never flips from 'running' — the status is computed fresh from the
+	// driver on every read — so we gate on a usage_events marker keyed on
+	// the job's ID to avoid double-billing on retries.
+	for i := range out {
+		j := &out[i]
+		if j.ID != "" && j.Status != stored[i] && (j.Status == jobStatusCompleted || j.Status == jobStatusFailed) {
+			maybeMeterJobOnce(db, j, j.Status, vmManager)
+			// Advance the row to match the observed terminal state.
+			_, _ = db.ExecContext(context.Background(), sqlSetFabricJobStatus, j.Status, j.ID)
+		}
+	}
+	return out, nil
+}
+
+// resolveJobStatuses replaces each job's stored status with liveJobStatus's
+// answer, asking each remote job's node once through refreshFromNodes (the
+// marketplace order list's budget, per-node cap and known-down skip). A
+// remote job whose node is unregistered or was not answered keeps its stored
+// status with StatusStale set.
+func resolveJobStatuses(ctx context.Context, vmManager *core_vm.VMManager, jobs []fabricJob) {
+	if vmManager == nil {
+		return
+	}
+	self := selfNodeID()
+	peers := vmManager.MigrationPeers()
+	var remote []*fabricJob
+	var nodeOf []string
+	for i := range jobs {
+		j := &jobs[i]
+		switch {
+		case j.Status == jobStatusCancelled:
+		case j.NodeID == "" || j.NodeID == self:
+			j.Status = localJobStatus(vmManager, j)
+		case peers[j.NodeID] == "":
+			j.StatusStale = true
+		default:
+			remote = append(remote, j)
+			nodeOf = append(nodeOf, j.NodeID)
+		}
+	}
+	refreshFromNodes(ctx, peers, nodeOf,
+		func(fetchCtx context.Context, i int) error {
+			j := remote[i]
+			st, err := fetchRemoteJobStatus(fetchCtx, j.NodeID, peers[j.NodeID], j.VMID)
+			if err != nil {
+				return err
+			}
+			j.Status = st.effectiveStatus(j.Status)
+			return nil
+		},
+		func(i int) { remote[i].StatusStale = true })
 }
 
 // processLogTails reads the tail of the Process driver's captured output for a
@@ -784,17 +874,17 @@ func processLogTails(storagePath, vmID string) map[string]string {
 	return map[string]string{"stdout": read("stdout.log"), "stderr": read("stderr.log")}
 }
 
-// fetchRemoteJobLogs pulls a peer's log tail through its own API. The peer
-// exposes log tails on the same authed route, so the caller's JWT is forwarded.
-func fetchRemoteJobLogs(addr, vmID string) (map[string]string, error) {
+// fetchRemoteJobLogs pulls the log tail of a VM peer nodeID at addr owns,
+// authenticated with nodeID's own credential.
+func fetchRemoteJobLogs(nodeID, addr, vmID string) (map[string]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, netutil.PeerURL(addr, "/internal/fabric/vm-logs/"+vmID), nil)
 	if err != nil {
 		return nil, err
 	}
-	if secret := os.Getenv("NOVACRON_MIGRATION_SECRET"); secret != "" {
-		req.Header.Set("X-Migration-Secret", secret)
+	if err := setNodeCredential(req, nodeID); err != nil {
+		return nil, err
 	}
 	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
@@ -811,22 +901,25 @@ func fetchRemoteJobLogs(addr, vmID string) (map[string]string, error) {
 	return out, nil
 }
 
-// startRemoteJob tells a peer to start a VM it owns.
-func startRemoteJob(addr, vmID string) error {
-	return postInternalVM(addr, "/internal/fabric/vm-start", map[string]string{"vm_id": vmID})
+// startRemoteJob tells peer nodeID at addr to start a VM it owns.
+func startRemoteJob(nodeID, addr, vmID string) error {
+	return postInternalVM(nodeID, addr, "/internal/fabric/vm-start", map[string]string{"vm_id": vmID})
 }
 
-// cancelRemoteJob tells a peer to stop a VM it owns.
-func cancelRemoteJob(addr, vmID string) error {
-	return postInternalVM(addr, "/internal/fabric/vm-stop", map[string]string{"vm_id": vmID})
+// cancelRemoteJob tells peer nodeID at addr to stop a VM it owns.
+func cancelRemoteJob(nodeID, addr, vmID string) error {
+	return postInternalVM(nodeID, addr, "/internal/fabric/vm-stop", map[string]string{"vm_id": vmID})
 }
 
-// deleteRemoteJob tells a peer to delete a VM it owns (rollback path).
-func deleteRemoteJob(addr, vmID string) error {
-	return postInternalVM(addr, "/internal/fabric/vm-delete", map[string]string{"vm_id": vmID})
+// deleteRemoteJob tells peer nodeID at addr to delete a VM it owns (rollback
+// path).
+func deleteRemoteJob(nodeID, addr, vmID string) error {
+	return postInternalVM(nodeID, addr, "/internal/fabric/vm-delete", map[string]string{"vm_id": vmID})
 }
 
-func postInternalVM(addr, path string, payload map[string]string) error {
+// postInternalVM posts payload to path on peer nodeID at addr, authenticated
+// with nodeID's own credential.
+func postInternalVM(nodeID, addr, path string, payload map[string]string) error {
 	body, _ := json.Marshal(payload)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -835,8 +928,8 @@ func postInternalVM(addr, path string, payload map[string]string) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if secret := os.Getenv("NOVACRON_MIGRATION_SECRET"); secret != "" {
-		req.Header.Set("X-Migration-Secret", secret)
+	if err := setNodeCredential(req, nodeID); err != nil {
+		return err
 	}
 	resp, err := netutil.PeerHTTPClient().Do(req)
 	if err != nil {
@@ -902,7 +995,7 @@ func registerFabricNodeRPCs(root *mux.Router, db *sql.DB, vmManager *core_vm.VMM
 		// driver-truth reconcile reports the killed process as failed.
 		if db != nil {
 			if _, err := db.ExecContext(ctx,
-				`UPDATE fabric_jobs SET status = $1, updated_at = NOW() WHERE vm_id = $2 AND status <> $3`,
+				sqlCancelFabricJobsByVM,
 				jobStatusCancelled, req.VMID, jobStatusCancelled); err != nil {
 				log.Printf("cancel marking failed for vm %s: %v", logSafe(req.VMID), err)
 			}
@@ -946,3 +1039,12 @@ func registerFabricNodeRPCs(root *mux.Router, db *sql.DB, vmManager *core_vm.VMM
 		writeJSON(w, http.StatusOK, localVMStatus(vmManager, mux.Vars(r)["id"]))
 	}).Methods(http.MethodGet)
 }
+
+// Fabric job row writes (named so the real-Postgres test runs the same text).
+const (
+	sqlInsertFabricJob = `
+		INSERT INTO fabric_jobs (id, vm_id, node_id, command, name, status, placed_by, organization_id, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, NULLIF($5, ''), $6, $7, NULLIF($8, '')::uuid, NOW(), NOW())`
+	sqlSetFabricJobStatus   = `UPDATE fabric_jobs SET status = $1, updated_at = NOW() WHERE id = $2`
+	sqlCancelFabricJobsByVM = `UPDATE fabric_jobs SET status = $1, updated_at = NOW() WHERE vm_id = $2 AND status <> $3`
+)
