@@ -1,7 +1,8 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import {
   marketplaceApi,
+  type ListPage,
   type OfferFilter,
   type OfferInput,
   type OfferStatus,
@@ -10,6 +11,10 @@ import {
   type OperatorStatus,
   type OrderInput,
   type OrderRole,
+  type MarketplaceOperator,
+  type Offer,
+  type Order,
+  type Payout,
 } from '@/lib/api/marketplace';
 
 // Every marketplace query key starts with 'marketplace' so a mutation can
@@ -24,18 +29,59 @@ export const marketplaceKeys = {
   orders: (role: OrderRole) => [...ROOT, 'orders', role] as const,
   operator: () => [...ROOT, 'operator', 'me'] as const,
   operators: () => [...ROOT, 'operators'] as const,
+  allOperators: () => [...ROOT, 'operators', 'all'] as const,
   earnings: () => [...ROOT, 'earnings'] as const,
   payouts: () => [...ROOT, 'payouts'] as const,
   nodes: () => [...ROOT, 'nodes'] as const,
   adminStats: () => [...ROOT, 'admin', 'stats'] as const,
 };
 
-export function useOffers(filter: OfferFilter) {
-  return useQuery({
-    queryKey: marketplaceKeys.offers(filter),
-    queryFn: () => marketplaceApi.listOffers(filter),
+// PagedList is a list read page by page: `data` holds every page loaded so far
+// (undefined until the first arrives); while `hasMore` is true, `loadMore()`
+// appends the next page.
+export type PagedList<T> = {
+  data: T[] | undefined;
+  isLoading: boolean;
+  isSuccess: boolean;
+  isError: boolean;
+  error: unknown;
+  refetch: () => Promise<unknown>;
+  hasMore: boolean;
+  loadMore: () => Promise<unknown>;
+  isLoadingMore: boolean;
+};
+
+function usePagedList<T>(
+  queryKey: readonly unknown[],
+  fetchPage: (offset: number) => Promise<ListPage<T>>,
+  options: { enabled?: boolean; keepPreviousData?: boolean } = {},
+): PagedList<T> {
+  const query = useInfiniteQuery({
+    queryKey,
+    queryFn: ({ pageParam }) => fetchPage(typeof pageParam === 'number' ? pageParam : 0),
+    getNextPageParam: (last: ListPage<T>) =>
+      last.hasMore && last.items.length > 0 ? last.offset + last.items.length : undefined,
     staleTime: STALE_TIME,
-    // Keep the current cards on screen while a changed filter loads.
+    enabled: options.enabled ?? true,
+    keepPreviousData: options.keepPreviousData ?? false,
+  });
+
+  return {
+    data: query.data ? query.data.pages.flatMap((page) => page.items) : undefined,
+    isLoading: query.isLoading,
+    isSuccess: query.isSuccess,
+    isError: query.isError,
+    error: query.error,
+    refetch: () => query.refetch(),
+    hasMore: Boolean(query.hasNextPage),
+    loadMore: () => query.fetchNextPage(),
+    isLoadingMore: query.isFetchingNextPage,
+  };
+}
+
+export function useOffers(filter: OfferFilter): PagedList<Offer> {
+  // Keep the current cards on screen while a changed filter loads.
+  return usePagedList(marketplaceKeys.offers(filter), (offset) => marketplaceApi.listOffers(filter, offset), {
     keepPreviousData: true,
   });
 }
@@ -49,27 +95,31 @@ export function useOffer(id: string) {
   });
 }
 
-export function useOrders(role: OrderRole, enabled = true) {
+export function useOrders(role: OrderRole, enabled = true): PagedList<Order> {
+  return usePagedList(marketplaceKeys.orders(role), (offset) => marketplaceApi.listOrders(role, offset), { enabled });
+}
+
+// useOperatorProfile reads the caller's operator profile (operator role and
+// above; the server answers 403 to other roles, so pass enabled=false for them).
+export function useOperatorProfile(enabled = true) {
   return useQuery({
-    queryKey: marketplaceKeys.orders(role),
-    queryFn: () => marketplaceApi.listOrders(role),
+    queryKey: marketplaceKeys.operator(),
+    queryFn: () => marketplaceApi.getOperatorProfile(),
     staleTime: STALE_TIME,
     enabled,
   });
 }
 
-export function useOperatorProfile() {
-  return useQuery({
-    queryKey: marketplaceKeys.operator(),
-    queryFn: () => marketplaceApi.getOperatorProfile(),
-    staleTime: STALE_TIME,
-  });
+export function useOperators(enabled = true): PagedList<MarketplaceOperator> {
+  return usePagedList(marketplaceKeys.operators(), (offset) => marketplaceApi.listOperators(offset), { enabled });
 }
 
-export function useOperators(enabled = true) {
+// useAllOperators reads every operator page, for pickers and lookups that need
+// the whole set rather than a browsable list.
+export function useAllOperators(enabled = true) {
   return useQuery({
-    queryKey: marketplaceKeys.operators(),
-    queryFn: () => marketplaceApi.listOperators(),
+    queryKey: marketplaceKeys.allOperators(),
+    queryFn: () => marketplaceApi.listAllOperators(),
     staleTime: STALE_TIME,
     enabled,
   });
@@ -84,13 +134,8 @@ export function useEarnings(enabled = true) {
   });
 }
 
-export function usePayouts(enabled = true) {
-  return useQuery({
-    queryKey: marketplaceKeys.payouts(),
-    queryFn: () => marketplaceApi.listPayouts(),
-    staleTime: STALE_TIME,
-    enabled,
-  });
+export function usePayouts(enabled = true): PagedList<Payout> {
+  return usePagedList(marketplaceKeys.payouts(), (offset) => marketplaceApi.listPayouts(offset), { enabled });
 }
 
 export function useMarketplaceNodes(enabled = true) {

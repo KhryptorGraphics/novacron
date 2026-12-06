@@ -12,6 +12,11 @@ jest.mock('../../lib/api/security', () => ({
   },
 }));
 
+let mockIsAdmin = true;
+jest.mock('@/lib/roles', () => ({
+  isAdminRole: () => mockIsAdmin,
+}));
+
 jest.mock('../../components/ui/use-toast', () => ({
   useToast: () => ({
     toast: jest.fn(),
@@ -21,6 +26,21 @@ jest.mock('../../components/ui/use-toast', () => ({
 describe('useSecurity hooks', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockIsAdmin = true;
+  });
+
+  it('requests nothing for a non-admin and reports the hooks as restricted', () => {
+    mockIsAdmin = false;
+
+    const { result: events, unmount: unmountEvents } = renderHook(() => useSecurityEvents(true, 10));
+    const { result: compliance, unmount: unmountCompliance } = renderHook(() => useCompliance());
+
+    expect(events.current).toMatchObject({ restricted: true, loading: false, error: null, events: [] });
+    expect(compliance.current).toMatchObject({ restricted: true, loading: false, error: null });
+    expect(securityAPI.getSecurityEvents).not.toHaveBeenCalled();
+    expect(securityAPI.getComplianceRequirements).not.toHaveBeenCalled();
+    unmountEvents();
+    unmountCompliance();
   });
 
   it('returns an honest empty state when security events fail to load', async () => {

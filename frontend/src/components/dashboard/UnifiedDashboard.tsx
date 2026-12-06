@@ -6,6 +6,7 @@ import {
   Activity,
   ArrowRight,
   Database,
+  LogOut,
   HardDrive,
   Network,
   Server,
@@ -17,15 +18,25 @@ import {
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { ThemeToggle } from '@/components/theme/theme-toggle';
+import { useAuth } from '@/hooks/useAuth';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Progress } from '@/components/ui/progress';
 import { buildApiV1Url } from '@/lib/api/origin';
 import { adminApi } from '@/lib/api/admin';
 import { networkApi } from '@/lib/api/networks';
+import { SECURITY_ADMIN_ONLY } from '@/lib/api/security';
 import { useSecurityMetrics } from '@/hooks/useSecurity';
-import { useVolumes } from '@/hooks/useVolumes';
+import { VOLUMES_ADMIN_ONLY, useVolumes } from '@/hooks/useVolumes';
 import { useVMs } from '@/lib/api/hooks/useVMs';
 import { authService } from '@/lib/auth';
+import { isAdminRole } from '@/lib/roles';
+
+// Shown on tiles whose API only admins may read (the server answers 403 to
+// everyone else, so the dashboard does not ask).
+const ADMINS_ONLY = 'Admins only';
+const USERS_ADMIN_ONLY = 'User management is limited to administrators.';
 
 type MonitoringSummary = {
   currentCpuUsage: number | null;
@@ -68,18 +79,26 @@ function OverviewCard({
 }
 
 export default function UnifiedDashboard() {
-  const { items: vms, isLoading: vmsLoading, error: vmsError } = useVMs({ page: 1, pageSize: 100 });
-  const { volumes, loading: volumesLoading, error: volumesError } = useVolumes();
-  const { metrics: securityMetrics, loading: securityLoading, error: securityError } = useSecurityMetrics();
+  const { logout } = useAuth();
+  const { items: vms, isLoading: vmsLoading, error: vmsError } = useVMs({ limit: 100 });
+  const [isAdmin] = useState(isAdminRole);
+  const { volumes, restricted: volumesRestricted, loading: volumesLoading, error: volumesError } = useVolumes();
+  const {
+    metrics: securityMetrics,
+    restricted: securityRestricted,
+    loading: securityLoading,
+    error: securityError,
+  } = useSecurityMetrics();
   const [monitoring, setMonitoring] = useState<MonitoringSummary | null>(null);
   const [monitoringError, setMonitoringError] = useState<string | null>(null);
   const [networkCount, setNetworkCount] = useState<number | null>(null);
   const [userCount, setUserCount] = useState<number | null>(null);
+  const [countsLoaded, setCountsLoaded] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
 
-    async function loadOverview() {
+    async function loadMonitoring() {
       try {
         const token = authService.getToken();
         const metricsResponse = await fetch(
@@ -90,16 +109,8 @@ export default function UnifiedDashboard() {
           throw new Error(`Monitoring request failed with ${metricsResponse.status}`);
         }
         const metricsPayload = (await metricsResponse.json()) as MonitoringSummary;
-
-        const [networks, users] = await Promise.all([
-          networkApi.listNetworks().catch(() => []),
-          adminApi.users.list({ page: 1, page_size: 1 }).catch(() => null),
-        ]);
-
         if (!cancelled) {
           setMonitoring(metricsPayload);
-          setNetworkCount(Array.isArray(networks) ? networks.length : null);
-          setUserCount(users?.total ?? null);
         }
       } catch (requestError) {
         if (!cancelled) {
@@ -112,11 +123,26 @@ export default function UnifiedDashboard() {
       }
     }
 
-    void loadOverview();
+    // Each tile loads on its own so one failing API does not leave the others
+    // waiting; a failed count shows "N/A" rather than a spinner.
+    async function loadCounts() {
+      const [networks, users] = await Promise.all([
+        networkApi.listNetworks().catch(() => null),
+        isAdmin ? adminApi.users.list({ page: 1, page_size: 1 }).catch(() => null) : Promise.resolve(null),
+      ]);
+      if (!cancelled) {
+        setNetworkCount(Array.isArray(networks) ? networks.length : null);
+        setUserCount(typeof users?.total === 'number' ? users.total : null);
+        setCountsLoaded(true);
+      }
+    }
+
+    void loadMonitoring();
+    void loadCounts();
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [isAdmin]);
 
   const vmSummary = useMemo(() => {
     const total = vms.length;
@@ -135,7 +161,7 @@ export default function UnifiedDashboard() {
 
   const statusNotes = [
     vmsError instanceof Error ? `VMs: ${vmsError.message}` : null,
-    volumesError ? `Storage: ${volumesError}` : null,
+    volumesError && !volumesRestricted ? `Storage: ${volumesError}` : null,
     securityError ? `Security: ${securityError}` : null,
     monitoringError ? `Monitoring: ${monitoringError}` : null,
   ].filter(Boolean) as string[];
@@ -162,7 +188,14 @@ export default function UnifiedDashboard() {
             Live operational overview for the release-candidate surface.
           </p>
         </div>
-        <Badge variant="outline">No Mock Data</Badge>
+        <div className="flex items-center gap-2">
+          <Badge variant="outline">No Mock Data</Badge>
+          <ThemeToggle />
+          <Button variant="outline" onClick={() => void logout()}>
+            <LogOut className="mr-2 h-4 w-4" aria-hidden="true" />
+            Sign out
+          </Button>
+        </div>
       </div>
 
       {statusNotes.length > 0 && (
@@ -181,23 +214,43 @@ export default function UnifiedDashboard() {
         />
         <OverviewCard
           title="Monitoring"
-          value={monitoring ? `${formatMetric(monitoring.currentCpuUsage)} CPU` : '…'}
-          description={monitoring ? `${formatMetric(monitoring.currentMemoryUsage)} memory in use` : 'Loading canonical metrics'}
+          value={monitoring ? `${formatMetric(monitoring.currentCpuUsage)} CPU` : monitoringError ? 'N/A' : '…'}
+          description={
+            monitoring
+              ? `${formatMetric(monitoring.currentMemoryUsage)} memory in use`
+              : monitoringError
+                ? 'Monitoring metrics are unavailable.'
+                : 'Loading canonical metrics'
+          }
           icon={<Activity className="h-4 w-4 text-muted-foreground" />}
         />
         <OverviewCard
           title="Storage"
-          value={volumesLoading ? '…' : `${storageSummary.total} volumes`}
-          description={`${storageSummary.provisioned.toLocaleString()} GiB provisioned`}
+          value={volumesRestricted ? ADMINS_ONLY : volumesLoading ? '…' : `${storageSummary.total} volumes`}
+          description={
+            volumesRestricted ? VOLUMES_ADMIN_ONLY : `${storageSummary.provisioned.toLocaleString()} GiB provisioned`
+          }
           icon={<HardDrive className="h-4 w-4 text-muted-foreground" />}
         />
         <OverviewCard
           title="Security"
-          value={securityLoading || !securityMetrics ? '…' : `${securityMetrics.securityScore}%`}
+          value={
+            securityRestricted
+              ? ADMINS_ONLY
+              : securityMetrics
+                ? `${securityMetrics.securityScore}%`
+                : securityLoading
+                  ? '…'
+                  : 'N/A'
+          }
           description={
-            securityMetrics
-              ? `${securityMetrics.activeThreats} active threats, ${securityMetrics.complianceScore}% compliance`
-              : 'Loading security posture'
+            securityRestricted
+              ? SECURITY_ADMIN_ONLY
+              : securityMetrics
+                ? `${securityMetrics.activeThreats} active threats, ${securityMetrics.complianceScore}% compliance`
+                : securityLoading
+                  ? 'Loading security posture'
+                  : 'Security posture is unavailable.'
           }
           icon={<Shield className="h-4 w-4 text-muted-foreground" />}
         />
@@ -213,25 +266,32 @@ export default function UnifiedDashboard() {
             <div className="space-y-2">
               <div className="flex items-center justify-between text-sm">
                 <span>CPU usage</span>
-                <span>{monitoring ? formatMetric(monitoring.currentCpuUsage) : 'Loading…'}</span>
+                <span>{monitoring ? formatMetric(monitoring.currentCpuUsage) : monitoringError ? 'N/A' : 'Loading…'}</span>
               </div>
               <Progress value={metricProgress(monitoring?.currentCpuUsage)} />
             </div>
             <div className="space-y-2">
               <div className="flex items-center justify-between text-sm">
                 <span>Memory usage</span>
-                <span>{monitoring ? formatMetric(monitoring.currentMemoryUsage) : 'Loading…'}</span>
+                <span>{monitoring ? formatMetric(monitoring.currentMemoryUsage) : monitoringError ? 'N/A' : 'Loading…'}</span>
               </div>
               <Progress value={metricProgress(monitoring?.currentMemoryUsage)} />
             </div>
             <div className="grid gap-3 md:grid-cols-2">
               <div className="rounded-lg border p-4">
                 <div className="text-sm font-medium text-muted-foreground">Networks</div>
-                <div className="mt-2 text-2xl font-semibold">{networkCount ?? '…'}</div>
+                <div className="mt-2 text-2xl font-semibold">{networkCount ?? (countsLoaded ? 'N/A' : '…')}</div>
               </div>
               <div className="rounded-lg border p-4">
                 <div className="text-sm font-medium text-muted-foreground">Users</div>
-                <div className="mt-2 text-2xl font-semibold">{userCount ?? '…'}</div>
+                {isAdmin ? (
+                  <div className="mt-2 text-2xl font-semibold">{userCount ?? (countsLoaded ? 'N/A' : '…')}</div>
+                ) : (
+                  <>
+                    <div className="mt-2 text-2xl font-semibold">{ADMINS_ONLY}</div>
+                    <p className="mt-1 text-xs text-muted-foreground">{USERS_ADMIN_ONLY}</p>
+                  </>
+                )}
               </div>
             </div>
           </CardContent>

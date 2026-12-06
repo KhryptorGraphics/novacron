@@ -3,11 +3,21 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { securityAPI, SecurityEvent, ComplianceRequirement, VulnerabilityScan, SecurityMetrics, ThreatTrend, ComplianceByCategory } from '@/lib/api/security';
 import { useToast } from '@/components/ui/use-toast';
+import { isAdminRole } from '@/lib/roles';
+
+// The server limits every /api/security/* route to admin/super-admin. For any
+// other role these hooks issue no request, report `restricted: true` and stop
+// loading, so callers can show SECURITY_ADMIN_ONLY instead of a 403.
+function useSecurityRestricted(): boolean {
+  const [restricted] = useState(() => !isAdminRole());
+  return restricted;
+}
 
 export function useSecurityEvents(autoRefresh = true, refreshInterval = 30000) {
   const [events, setEvents] = useState<SecurityEvent[]>([]);
   const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const restricted = useSecurityRestricted();
+  const [loading, setLoading] = useState(!restricted);
   const [error, setError] = useState<string | null>(null);
   const { toast } = useToast();
   const intervalRef = useRef<NodeJS.Timeout>();
@@ -19,6 +29,7 @@ export function useSecurityEvents(autoRefresh = true, refreshInterval = 30000) {
     type?: string,
     timeRange?: string
   ) => {
+    if (restricted) return;
     try {
       setLoading(true);
       setError(null);
@@ -33,7 +44,7 @@ export function useSecurityEvents(autoRefresh = true, refreshInterval = 30000) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [restricted]);
 
   const acknowledgeEvent = useCallback(async (eventId: string) => {
     try {
@@ -54,6 +65,7 @@ export function useSecurityEvents(autoRefresh = true, refreshInterval = 30000) {
   }, [fetchEvents, toast]);
 
   useEffect(() => {
+    if (restricted) return undefined;
     fetchEvents();
 
     if (autoRefresh) {
@@ -67,9 +79,10 @@ export function useSecurityEvents(autoRefresh = true, refreshInterval = 30000) {
         clearInterval(intervalRef.current);
       }
     };
-  }, [fetchEvents, autoRefresh, refreshInterval]);
+  }, [fetchEvents, autoRefresh, refreshInterval, restricted]);
 
   return {
+    restricted,
     events,
     total,
     loading,
@@ -82,11 +95,13 @@ export function useSecurityEvents(autoRefresh = true, refreshInterval = 30000) {
 export function useCompliance() {
   const [requirements, setRequirements] = useState<ComplianceRequirement[]>([]);
   const [categoryBreakdown, setCategoryBreakdown] = useState<ComplianceByCategory[]>([]);
-  const [loading, setLoading] = useState(true);
+  const restricted = useSecurityRestricted();
+  const [loading, setLoading] = useState(!restricted);
   const [error, setError] = useState<string | null>(null);
   const { toast } = useToast();
 
   const fetchRequirements = useCallback(async () => {
+    if (restricted) return;
     try {
       setLoading(true);
       setError(null);
@@ -104,7 +119,7 @@ export function useCompliance() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [restricted]);
 
   const triggerComplianceCheck = useCallback(async (requirementId?: string) => {
     try {
@@ -125,10 +140,12 @@ export function useCompliance() {
   }, [fetchRequirements, toast]);
 
   useEffect(() => {
-    fetchRequirements();
-  }, [fetchRequirements]);
+    if (restricted) return;
+    void fetchRequirements();
+  }, [fetchRequirements, restricted]);
 
   return {
+    restricted,
     requirements,
     categoryBreakdown,
     loading,
@@ -140,11 +157,13 @@ export function useCompliance() {
 
 export function useVulnerabilityScans() {
   const [scans, setScans] = useState<VulnerabilityScan[]>([]);
-  const [loading, setLoading] = useState(true);
+  const restricted = useSecurityRestricted();
+  const [loading, setLoading] = useState(!restricted);
   const [error, setError] = useState<string | null>(null);
   const { toast } = useToast();
 
   const fetchScans = useCallback(async () => {
+    if (restricted) return;
     try {
       setLoading(true);
       setError(null);
@@ -157,7 +176,7 @@ export function useVulnerabilityScans() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [restricted]);
 
   const startScan = useCallback(async (target: string, scanType: string) => {
     try {
@@ -178,10 +197,12 @@ export function useVulnerabilityScans() {
   }, [fetchScans, toast]);
 
   useEffect(() => {
-    fetchScans();
-  }, [fetchScans]);
+    if (restricted) return;
+    void fetchScans();
+  }, [fetchScans, restricted]);
 
   return {
+    restricted,
     scans,
     loading,
     error,
@@ -193,11 +214,13 @@ export function useVulnerabilityScans() {
 export function useSecurityMetrics(autoRefresh = true, refreshInterval = 60000) {
   const [metrics, setMetrics] = useState<SecurityMetrics | null>(null);
   const [threatTrends, setThreatTrends] = useState<ThreatTrend[]>([]);
-  const [loading, setLoading] = useState(true);
+  const restricted = useSecurityRestricted();
+  const [loading, setLoading] = useState(!restricted);
   const [error, setError] = useState<string | null>(null);
   const intervalRef = useRef<NodeJS.Timeout>();
 
   const fetchMetrics = useCallback(async () => {
+    if (restricted) return;
     try {
       setLoading(true);
       setError(null);
@@ -215,9 +238,10 @@ export function useSecurityMetrics(autoRefresh = true, refreshInterval = 60000) 
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [restricted]);
 
   useEffect(() => {
+    if (restricted) return undefined;
     fetchMetrics();
 
     if (autoRefresh) {
@@ -231,9 +255,10 @@ export function useSecurityMetrics(autoRefresh = true, refreshInterval = 60000) 
         clearInterval(intervalRef.current);
       }
     };
-  }, [fetchMetrics, autoRefresh, refreshInterval]);
+  }, [fetchMetrics, autoRefresh, refreshInterval, restricted]);
 
   return {
+    restricted,
     metrics,
     threatTrends,
     loading,

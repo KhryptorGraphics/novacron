@@ -7,6 +7,7 @@ import { useSearchParams } from 'next/navigation';
 import { Activity, ArrowLeftRight, DollarSign, Gauge, HardDrive, Loader2, Receipt, RefreshCw } from 'lucide-react';
 
 import AuthGuard from '@/components/auth/AuthGuard';
+import { LoadMoreButton } from '@/components/marketplace/LoadMoreButton';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -16,16 +17,9 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { buildApiUrl } from '@/lib/api/origin';
 import { authService } from '@/lib/auth';
 import { billingApi, type Invoice, type InvoiceLine } from '@/lib/api/billing';
+import { isAdminRole } from '@/lib/roles';
 
 const USAGE_SUMMARY_PATH = '/api/billing/usage/summary';
-
-// An admin (or super-admin) may generate invoices and mark them paid; the
-// server enforces the same gate, this check only hides the controls.
-function isAdminRole(): boolean {
-  const user = authService.getCurrentUser();
-  const roles = [user?.role, ...(user?.roles ?? [])].filter((r): r is string => typeof r === 'string');
-  return roles.some((r) => r === 'admin' || r === 'super-admin');
-}
 
 // formatCents renders an integer-cents money value as USD.
 function formatCents(cents: number | null | undefined): string {
@@ -209,17 +203,24 @@ export default function BillingPage() {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [invoicesLoading, setInvoicesLoading] = useState(true);
   const [invoicesError, setInvoicesError] = useState<string | null>(null);
+  const [invoicesHasMore, setInvoicesHasMore] = useState(false);
+  const [loadingMoreInvoices, setLoadingMoreInvoices] = useState(false);
   const [payError, setPayError] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [detail, setDetail] = useState<Invoice | null>(null);
   const paidNotice = searchParams.get('paid') === '1';
 
+  // GET /api/billing/invoices is paged: the first page loads here and
+  // "Load more invoices" appends the next one while the server has more.
   const loadInvoices = useCallback(async () => {
     try {
-      setInvoices(await billingApi.listInvoices());
+      const page = await billingApi.listInvoices();
+      setInvoices(page.items);
+      setInvoicesHasMore(page.hasMore && page.items.length > 0);
       setInvoicesError(null);
     } catch (loadError) {
       setInvoices([]);
+      setInvoicesHasMore(false);
       setInvoicesError(
         `Failed to load invoices: ${loadError instanceof Error ? loadError.message : 'unknown error'}`,
       );
@@ -227,6 +228,22 @@ export default function BillingPage() {
       setInvoicesLoading(false);
     }
   }, []);
+
+  const loadMoreInvoices = async () => {
+    setLoadingMoreInvoices(true);
+    try {
+      const page = await billingApi.listInvoices({ offset: invoices.length });
+      setInvoices((prev) => [...prev, ...page.items]);
+      setInvoicesHasMore(page.hasMore && page.items.length > 0);
+      setInvoicesError(null);
+    } catch (loadError) {
+      setInvoicesError(
+        `Failed to load more invoices: ${loadError instanceof Error ? loadError.message : 'unknown error'}`,
+      );
+    } finally {
+      setLoadingMoreInvoices(false);
+    }
+  };
 
   const loadSummary = useCallback(async () => {
     try {
@@ -392,7 +409,9 @@ export default function BillingPage() {
               />
             </div>
 
-            <div className="grid gap-4 lg:grid-cols-2">
+            {/* grid-cols-1 (minmax(0, 1fr)) lets the cards shrink to a phone's
+                width; the rate card's table then scrolls inside its card. */}
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
               <Card>
                 <CardHeader>
                   <CardTitle>Window</CardTitle>
@@ -403,15 +422,15 @@ export default function BillingPage() {
                 <CardContent className="space-y-3">
                   <div className="flex items-center justify-between gap-4 rounded-lg border p-4">
                     <div className="text-sm text-muted-foreground">From</div>
-                    <div className="font-mono text-sm">{summary.from}</div>
+                    <div className="min-w-0 break-all text-right font-mono text-sm">{summary.from}</div>
                   </div>
                   <div className="flex items-center justify-between gap-4 rounded-lg border p-4">
                     <div className="text-sm text-muted-foreground">To</div>
-                    <div className="font-mono text-sm">{summary.to}</div>
+                    <div className="min-w-0 break-all text-right font-mono text-sm">{summary.to}</div>
                   </div>
                   <div className="flex items-center justify-between gap-4 rounded-lg border p-4">
                     <div className="text-sm text-muted-foreground">Scope</div>
-                    <div className="font-mono text-sm">{summary.org_id ?? 'all organizations (admin scope)'}</div>
+                    <div className="min-w-0 break-all text-right font-mono text-sm">{summary.org_id ?? 'all organizations (admin scope)'}</div>
                   </div>
                   {summary.note ? <p className="text-xs text-muted-foreground">{summary.note}</p> : null}
                 </CardContent>
@@ -546,6 +565,14 @@ export default function BillingPage() {
                 </TableBody>
               </Table>
             )}
+            {!invoicesLoading ? (
+              <LoadMoreButton
+                hasMore={invoicesHasMore}
+                loading={loadingMoreInvoices}
+                onLoadMore={loadMoreInvoices}
+                label="Load more invoices"
+              />
+            ) : null}
           </CardContent>
         </Card>
 

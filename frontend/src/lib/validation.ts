@@ -294,3 +294,13 @@ export function debounce<T extends (...args: any[]) => any>(
     timeout = setTimeout(() => func(...args), wait);
   };
 }
+
+// The server answers 403 "registration is disabled" unless
+// NOVACRON_ALLOW_REGISTRATION is set; say so plainly instead of "try again".
+export function describeRegistrationError(error: unknown): string {
+  const message = error instanceof Error ? error.message.trim() : '';
+  if (/registration is disabled/i.test(message)) {
+    return 'Self-registration is disabled on this server. Ask an administrator to create your account.';
+  }
+  return message || 'Registration failed. Please try again.';
+}

@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Loader2, Play, RefreshCw, Server, XCircle } from 'lucide-react';
 
 import AuthGuard from '@/components/auth/AuthGuard';
+import { isAdminRole, isOperatorRole } from '@/lib/roles';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -218,6 +219,9 @@ function buildJobRequest(form: JobFormState): BuildJobRequestResult {
 }
 
 export default function FabricPage() {
+  // Cosmetic gates; the server enforces both (admin for submit, operator+ to cancel).
+  const [canSubmitJobs] = useState(isAdminRole);
+  const [canCancelJobs] = useState(isOperatorRole);
   const { toast } = useToast();
   const [nodes, setNodes] = useState<FabricNode[]>([]);
   const [jobs, setJobs] = useState<FabricJob[]>([]);
@@ -489,7 +493,7 @@ export default function FabricPage() {
                     <TableRow key={node.node_id}>
                       <TableCell>
                         <div className="font-medium">{node.node_id}</div>
-                        <div className="text-xs text-muted-foreground">{node.addr}</div>
+                        {node.addr ? <div className="text-xs text-muted-foreground">{node.addr}</div> : null}
                       </TableCell>
                       <TableCell>
                         <Badge variant="outline">{node.arch || '—'}</Badge>
@@ -505,7 +509,7 @@ export default function FabricPage() {
                         <div>{node.storage_free_gb} GB free</div>
                         <div className="text-xs text-muted-foreground">{node.storage_total_gb} GB total</div>
                       </TableCell>
-                      <TableCell>{node.vm_count}</TableCell>
+                      <TableCell>{node.vm_count ?? '—'}</TableCell>
                       <TableCell>
                         <Badge variant={node.reachable ? 'success' : 'destructive'}>
                           {node.reachable ? 'reachable' : 'unreachable'}
@@ -540,6 +544,7 @@ export default function FabricPage() {
           </CardContent>
         </Card>
 
+        {canSubmitJobs ? (
         <Card>
           <CardHeader>
             <CardTitle>Submit a job</CardTitle>
@@ -639,6 +644,11 @@ export default function FabricPage() {
             </Button>
           </CardContent>
         </Card>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            Job submission runs native commands on fabric nodes and is restricted to admins.
+          </p>
+        )}
 
         <Card>
           <CardHeader>
@@ -715,7 +725,7 @@ export default function FabricPage() {
                     variant="outline"
                     size="sm"
                     onClick={cancelSelectedJob}
-                    disabled={cancelling || !selectedJobIsActive}
+                    disabled={!canCancelJobs || cancelling || !selectedJobIsActive}
                   >
                     {cancelling ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <XCircle className="mr-2 h-4 w-4" />}
                     Cancel job

@@ -6,7 +6,7 @@ export const dynamic = 'force-dynamic';
 import { useState } from 'react';
 import Link from 'next/link';
 import { RegistrationWizard } from '@/components/auth/RegistrationWizard';
-import { RegistrationData } from '@/lib/validation';
+import { RegistrationData, describeRegistrationError } from '@/lib/validation';
 import { authService } from '@/lib/auth';
 import { useToast } from '@/components/ui/use-toast';
 
@@ -25,10 +25,9 @@ export default function RegisterPage() {
         password: data.password,
       });
     } catch (error) {
-      console.error('Registration error:', error);
       toast({
         title: 'Registration Failed',
-        description: 'Unable to create your account. Please try again.',
+        description: describeRegistrationError(error),
         variant: 'destructive',
       });
       throw error; // Re-throw to be handled by the wizard

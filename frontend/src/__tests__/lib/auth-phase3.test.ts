@@ -65,7 +65,7 @@ describe('authService canonical phase 3 auth flows', () => {
   it('uses the authenticated user for 2FA setup and status routes', async () => {
     const token = authenticateUser();
     mockFetch
-      .mockResolvedValueOnce(okJson({ qr_code: 'qr', secret: 'secret', backup_codes: ['A'] }))
+      .mockResolvedValueOnce(okJson({ qr_code_url: 'otpauth://totp/x', secret: 'secret', backup_codes: ['A'], manual_entry_key: 'SECRET' }))
       .mockResolvedValueOnce(okJson({ enabled: true, setup: true, setup_at: '2026-04-18T00:00:00Z' }));
 
     await authService.setup2FA();
@@ -116,8 +116,8 @@ describe('authService canonical phase 3 auth flows', () => {
 
     await authService.verify2FASetup({ user_id: 'user-7', code: '123456' });
     await authService.enable2FA('123456');
-    await authService.disable2FA();
-    await authService.generateBackupCodes();
+    await authService.disable2FA({ password: 'pw', code: '654321' });
+    await authService.generateBackupCodes({ password: 'pw', code: 'ABCD-EFGH', isBackupCode: true });
 
     expect(mockFetch).toHaveBeenNthCalledWith(
       1,
@@ -158,9 +158,7 @@ describe('authService canonical phase 3 auth flows', () => {
         headers: expect.objectContaining({
           Authorization: `Bearer ${token}`,
         }),
-        body: JSON.stringify({
-          user_id: 'user-7',
-        }),
+        body: JSON.stringify({ password: 'pw', code: '654321', is_backup_code: false }),
       }),
     );
 
@@ -172,11 +170,20 @@ describe('authService canonical phase 3 auth flows', () => {
         headers: expect.objectContaining({
           Authorization: `Bearer ${token}`,
         }),
-        body: JSON.stringify({
-          user_id: 'user-7',
-        }),
+        body: JSON.stringify({ password: 'pw', code: 'ABCD-EFGH', is_backup_code: true }),
       }),
     );
+  });
+
+  it('reads the remaining backup-code count without receiving codes', async () => {
+    authenticateUser();
+    mockFetch
+      .mockResolvedValueOnce(okJson({ backup_codes_remaining: 7 }))
+      .mockResolvedValueOnce(okJson({ enabled: true, backup_codes_remaining: 3 }));
+
+    await expect(authService.getBackupCodesRemaining()).resolves.toBe(7);
+    await expect(authService.get2FAStatus()).resolves.toMatchObject({ enabled: true, backup_codes_remaining: 3 });
+    expect(mockFetch).toHaveBeenNthCalledWith(1, expect.stringContaining('/api/auth/2fa/backup-codes'), expect.objectContaining({ method: 'GET' }));
   });
 
   it('uses the canonical login verification route for 2FA challenge completion', async () => {

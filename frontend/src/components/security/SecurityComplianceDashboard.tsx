@@ -21,12 +21,12 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { useToast } from '@/components/ui/use-toast';
 import { PieChart, Pie, Cell, BarChart, Bar, RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, Area, AreaChart } from 'recharts';
 import { useSecurityEvents, useCompliance, useVulnerabilityScans, useSecurityMetrics } from '@/hooks/useSecurity';
-import RBACGuard from '@/components/auth/RBACGuard';
+import { isAdminRole } from '@/lib/roles';
 
 // Import types from the API service
-import { securityAPI, securityCapabilities, type VulnerabilityFinding } from '@/lib/api/security';
+import { SECURITY_ADMIN_ONLY, securityAPI, securityCapabilities, type VulnerabilityFinding } from '@/lib/api/security';
 
-const SecurityComplianceDashboard: React.FC = () => {
+const SecurityComplianceContent: React.FC = () => {
   const { toast } = useToast();
   const [selectedTimeRange, setSelectedTimeRange] = useState('24h');
   const [searchQuery, setSearchQuery] = useState('');
@@ -202,15 +202,14 @@ const SecurityComplianceDashboard: React.FC = () => {
   }
 
   return (
-    <RBACGuard requiredPermissions={[{resource: 'security', action: 'read'}]}>
       <div className="p-6 space-y-6">
       {/* Header */}
-      <div className="flex justify-between items-center">
+      <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
         <div>
           <h1 className="text-3xl font-bold">Security & Compliance</h1>
           <p className="text-muted-foreground">Monitor security posture and compliance status</p>
         </div>
-        <div className="flex items-center gap-4">
+        <div className="flex flex-wrap items-center gap-4">
           <div className="flex items-center gap-2">
             <Switch
               checked={autoRefresh}
@@ -779,8 +778,35 @@ const SecurityComplianceDashboard: React.FC = () => {
         </TabsContent>
       </Tabs>
     </div>
-    </RBACGuard>
   );
+};
+
+// Every /api/security/* route is admin-only on the server. Other roles see an
+// explanation and the data hooks are never mounted, so nothing is requested.
+const SecurityComplianceDashboard: React.FC = () => {
+  const [isAdmin] = useState(isAdminRole);
+
+  if (!isAdmin) {
+    return (
+      <div className="p-6 space-y-6">
+        <div>
+          <h1 className="text-3xl font-bold">Security & Compliance</h1>
+          <p className="text-muted-foreground">Monitor security posture and compliance status</p>
+        </div>
+        <Card className="max-w-2xl">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <Shield className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+              Administrators only
+            </CardTitle>
+            <CardDescription>{SECURITY_ADMIN_ONLY}</CardDescription>
+          </CardHeader>
+        </Card>
+      </div>
+    );
+  }
+
+  return <SecurityComplianceContent />;
 };
 
 export default SecurityComplianceDashboard;

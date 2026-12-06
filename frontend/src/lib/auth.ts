@@ -101,10 +101,12 @@ interface OAuthAuthorizationUrlResponse {
   authorizationUrl: string;
 }
 
+// Mirrors auth.TwoFactorSetupResponse (backend/core/auth/two_factor_service.go).
 interface TwoFactorSetupResponse {
-  qr_code: string;
   secret: string;
+  qr_code_url: string;
   backup_codes: string[];
+  manual_entry_key: string;
 }
 
 interface TwoFactorVerifyRequest {
@@ -128,6 +130,42 @@ const AUTH_MEMBERSHIPS_KEY = 'authMemberships';
 const SELECTED_CLUSTER_KEY = 'selectedCluster';
 const AUTH_SESSION_KEY = 'authSession';
 const TEMP_TOKEN_KEY = 'tempToken';
+const OAUTH_STATE_KEY = 'novacron_oauth_state';
+
+/** Query parameter that carries the OAuth state through `redirect_to`. */
+export const OAUTH_STATE_PARAM = 'oauth_state';
+
+/**
+ * Returns `path` when it is an absolute path on this origin, else null.
+ * Rejects scheme URLs (`javascript:`, `https://`), protocol-relative `//host`,
+ * backslash forms browsers normalise to `//host`, and control characters.
+ */
+export function safeRedirectPath(path: string | null | undefined): string | null {
+  if (!path || !path.startsWith('/') || path.startsWith('//')) {
+    return null;
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[\\\u0000-\u001f\u007f]/.test(path)) {
+    return null;
+  }
+  const base = 'http://novacron.invalid';
+  try {
+    return new URL(path, base).origin === base ? path : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Step-up proof the server requires before changing an enabled 2FA. */
+export interface TwoFactorStepUp {
+  password: string;
+  code: string;
+  isBackupCode?: boolean;
+}
+
+function stepUpBody(stepUp: TwoFactorStepUp) {
+  return { password: stepUp.password, code: stepUp.code, is_backup_code: Boolean(stepUp.isBackupCode) };
+}
 
 class AuthService {
   private normalizeRoles(
@@ -412,13 +450,6 @@ class AuthService {
     });
   }
 
-  async submitEdgeMetrics(clusterId: string, latencyMs: number, bandwidthMbps: number): Promise<AdmissionResponse[]> {
-    return this.request<AdmissionResponse[]>('/api/cluster/edge-metrics', {
-      method: 'POST',
-      body: JSON.stringify({ clusterId, latencyMs, bandwidthMbps }),
-    });
-  }
-
   async restoreSession(): Promise<CurrentUserResponse | null> {
     try {
       const current = await this.getCurrentSession();
@@ -452,6 +483,20 @@ class AuthService {
 
   async getServerInfo(): Promise<ServerInfoResponse> {
     return this.request<ServerInfoResponse>('/api/info', { method: 'GET' });
+  }
+
+  async verifyEmail(token: string): Promise<{ success: boolean }> {
+    return this.request<{ success: boolean }>('/api/auth/verify-email', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    });
+  }
+
+  async resendVerificationEmail(email: string): Promise<{ success: boolean }> {
+    return this.request<{ success: boolean }>('/api/auth/resend-verification', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    });
   }
 
   async forgotPassword(data: ForgotPasswordRequest): Promise<{ message: string }> {
@@ -580,8 +625,9 @@ class AuthService {
       return '/clusters/select';
     }
 
-    if (requestedPath && requestedPath !== '/dashboard') {
-      return requestedPath;
+    const safeRequestedPath = safeRedirectPath(requestedPath);
+    if (safeRequestedPath && safeRequestedPath !== '/dashboard') {
+      return safeRequestedPath;
     }
 
     return '/dashboard';
@@ -595,7 +641,8 @@ class AuthService {
     return this.getActiveMemberships().length > 0;
   }
 
-  async setup2FA(): Promise<TwoFactorSetupResponse> {
+  /** Starts 2FA setup; replacing an already enabled 2FA needs `stepUp`. */
+  async setup2FA(stepUp?: TwoFactorStepUp): Promise<TwoFactorSetupResponse> {
     const user = this.getCurrentUser();
     if (!user) {
       throw new Error('User not authenticated');
@@ -605,8 +652,21 @@ class AuthService {
       body: JSON.stringify({
         user_id: user.id,
         account_name: user.email,
+        ...(stepUp ? { password: stepUp.password, code: stepUp.code } : {}),
       }),
     });
+  }
+
+  /** PNG of the pending 2FA secret, rendered by the server (GET /api/auth/2fa/qr). */
+  async get2FAQRCode(): Promise<Blob> {
+    const response = await fetch(buildApiUrl('/api/auth/2fa/qr'), {
+      credentials: 'include',
+      headers: this.withAuthorization(),
+    });
+    if (!response.ok) {
+      throw new Error(`QR code request failed (HTTP ${response.status})`);
+    }
+    return response.blob();
   }
 
   async verify2FASetup(data: TwoFactorVerifyRequest): Promise<TwoFactorVerifyResponse> {
@@ -650,16 +710,10 @@ class AuthService {
     });
   }
 
-  async disable2FA(): Promise<{ success: boolean; message: string }> {
-    const user = this.getCurrentUser();
-    if (!user) {
-      throw new Error('User not authenticated');
-    }
+  async disable2FA(stepUp: TwoFactorStepUp): Promise<{ success: boolean; message: string }> {
     return this.request<{ success: boolean; message: string }>('/api/auth/2fa/disable', {
       method: 'POST',
-      body: JSON.stringify({
-        user_id: user.id,
-      }),
+      body: JSON.stringify(stepUpBody(stepUp)),
     });
   }
 
@@ -668,29 +722,32 @@ class AuthService {
     if (!user) {
       throw new Error('User not authenticated');
     }
-    const response = await this.request<{ enabled: boolean; setup?: boolean; setup_at?: string; last_used?: string }>(`/api/auth/2fa/status?user_id=${  user.id}`, {
+    const response = await this.request<{ enabled: boolean; backup_codes_remaining?: number; setup?: boolean; setup_at?: string; last_used?: string }>(`/api/auth/2fa/status?user_id=${  user.id}`, {
       method: 'GET',
     });
     return {
       enabled: response.enabled,
-      backup_codes_remaining: 0,
+      backup_codes_remaining: response.backup_codes_remaining ?? 0,
       ...(typeof response.setup !== 'undefined' ? { setup: response.setup } : {}),
       ...(response.setup_at ? { setup_at: response.setup_at } : {}),
       ...(response.last_used ? { last_used: response.last_used } : {}),
     };
   }
 
-  async generateBackupCodes(): Promise<{ backup_codes: string[] }> {
-    const user = this.getCurrentUser();
-    if (!user) {
-      throw new Error('User not authenticated');
-    }
+  /** Replaces every backup code; the new codes are returned only by this call. */
+  async generateBackupCodes(stepUp: TwoFactorStepUp): Promise<{ backup_codes: string[] }> {
     return this.request<{ backup_codes: string[] }>('/api/auth/2fa/backup-codes', {
       method: 'POST',
-      body: JSON.stringify({
-        user_id: user.id,
-      }),
+      body: JSON.stringify(stepUpBody(stepUp)),
     });
+  }
+
+  /** How many unused backup codes remain; the codes themselves are never re-sent. */
+  async getBackupCodesRemaining(): Promise<number> {
+    const response = await this.request<{ backup_codes_remaining?: number }>('/api/auth/2fa/backup-codes', {
+      method: 'GET',
+    });
+    return response.backup_codes_remaining ?? 0;
   }
 
   setTempToken(tempToken: string) {
@@ -720,6 +777,9 @@ class AuthService {
     selectedCluster?: ClusterSummaryResponse;
     session: SessionResponse;
   }) {
+    // Replace, never merge: a callback without a refresh token must not leave
+    // an earlier account's refresh token behind.
+    this.removeToken();
     this.setSession({
       token: payload.token,
       ...(payload.refreshToken ? { refreshToken: payload.refreshToken } : {}),
@@ -732,6 +792,25 @@ class AuthService {
       ...(payload.selectedCluster ? { selectedCluster: payload.selectedCluster } : {}),
       session: payload.session,
     });
+  }
+
+  /** Starts an OAuth round trip: a random value kept in this tab only. */
+  beginOAuthState(): string {
+    const bytes = new Uint8Array(32);
+    window.crypto.getRandomValues(bytes);
+    const state = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+    window.sessionStorage.setItem(OAUTH_STATE_KEY, state);
+    return state;
+  }
+
+  /** True only when `received` equals the value this tab stored; single use. */
+  consumeOAuthState(received: string | null | undefined): boolean {
+    if (typeof window === 'undefined') {
+      return false;
+    }
+    const stored = window.sessionStorage.getItem(OAUTH_STATE_KEY);
+    window.sessionStorage.removeItem(OAUTH_STATE_KEY);
+    return Boolean(stored && received && stored === received);
   }
 }
 

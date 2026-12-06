@@ -1,40 +1,77 @@
 'use client';
 
-import { useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery } from '@tanstack/react-query';
 import { listVMs, type ListVMsParams } from '../vms';
 import type { VM } from '../types';
 
-export function useVMs(params?: ListVMsParams) {
-  const { data, isLoading, error } = useQuery({
-    queryKey: ['vms', params],
-    queryFn: () => listVMs(params),
+type ParsedPage = {
+  items: VM[];
+  offset: number;
+  hasMore: boolean;
+  error: Error | null;
+};
+
+// GET /vms answers {vms, limit, offset, has_more}. apiGet never throws: a
+// failure comes back as { data: null, error }, which is surfaced as the
+// page's error instead of an empty inventory. A bare array or a { data }
+// envelope (older servers, test doubles) is read as one complete page.
+function parsePage(payload: unknown, offset: number): ParsedPage {
+  if (Array.isArray(payload)) {
+    return { items: payload as VM[], offset, hasMore: false, error: null };
+  }
+  if (typeof payload === 'object' && payload !== null) {
+    const body = payload as Record<string, unknown>;
+    if (Array.isArray(body.vms)) {
+      return {
+        items: body.vms as VM[],
+        offset: typeof body.offset === 'number' ? body.offset : offset,
+        hasMore: body.has_more === true,
+        error: null,
+      };
+    }
+    if (Array.isArray(body.data)) {
+      return { items: body.data as VM[], offset, hasMore: false, error: null };
+    }
+    const err = body.error as { message?: string; code?: string } | null | undefined;
+    if (err) {
+      return {
+        items: [],
+        offset,
+        hasMore: false,
+        error: new Error(err.message || err.code || 'Failed to load virtual machines'),
+      };
+    }
+  }
+  return { items: [], offset, hasMore: false, error: null };
+}
+
+/**
+ * Pages through GET /vms. `items` holds every page loaded so far; while
+ * `hasMore` is true, `loadMore()` fetches the next `limit` VMs.
+ */
+export function useVMs(params: ListVMsParams = {}) {
+  const { limit, state, q } = params;
+  const query = useInfiniteQuery({
+    queryKey: ['vms', { limit, state, q }],
+    queryFn: async ({ pageParam }) => {
+      const offset = typeof pageParam === 'number' ? pageParam : 0;
+      return parsePage(await listVMs({ limit, state, q, offset }), offset);
+    },
+    getNextPageParam: (last: ParsedPage) =>
+      last.hasMore && !last.error ? last.offset + last.items.length : undefined,
     staleTime: 5_000,
   });
 
-  // The canonical client assumes an { data, error } envelope, but the backend
-  // VM endpoints return a bare array. Accept both so real inventory renders
-  // instead of silently showing an empty list.
-  // ponytail: tolerate both shapes here, not in the shared apiGet helper.
-  const payload = data as any;
-  const items: VM[] = Array.isArray(payload)
-    ? (payload as VM[])
-    : Array.isArray(payload?.data)
-      ? (payload.data as VM[])
-      : [];
-
-  // apiGet never throws — it returns { data: null, error } on HTTP/network
-  // failure — so useQuery.error stays null. Surface that envelope error, or a
-  // 401/500 would render as an empty inventory instead of the error state.
-  const envelopeError =
-    !Array.isArray(payload) && payload?.error
-      ? new Error(payload.error.message || payload.error.code || 'Failed to load virtual machines')
-      : null;
+  const pages = query.data?.pages ?? [];
+  const items = pages.flatMap((page) => page.items);
+  const pageError = pages.find((page) => page.error)?.error ?? null;
 
   return {
     items,
-    pagination: data?.pagination || { page: 1, pageSize: 10, total: 0, totalPages: 0 },
-    isLoading,
-    error: error ?? envelopeError,
+    hasMore: Boolean(query.hasNextPage),
+    loadMore: () => query.fetchNextPage(),
+    isLoadingMore: query.isFetchingNextPage,
+    isLoading: query.isLoading,
+    error: (query.error as Error | null) ?? pageError,
   };
 }
-

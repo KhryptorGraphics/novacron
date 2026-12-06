@@ -14,7 +14,7 @@ import { Icons } from '@/components/ui/icons';
 import Link from 'next/link';
 import { useAuth } from '@/hooks/useAuth';
 import TwoFactorLogin from '@/components/auth/TwoFactorLogin';
-import { authService } from '@/lib/auth';
+import { OAUTH_STATE_PARAM, authService } from '@/lib/auth';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -91,7 +91,13 @@ export default function LoginPage() {
     setIsGitHubLoading(true);
 
     try {
-      const response = await authService.getGitHubAuthorizationUrl('/dashboard');
+      // The state rides back inside redirect_to (the server echoes that path
+      // into the callback fragment); the callback page rejects a fragment
+      // that does not carry the value this tab stored.
+      const state = authService.beginOAuthState();
+      const response = await authService.getGitHubAuthorizationUrl(
+        `/dashboard?${OAUTH_STATE_PARAM}=${state}`,
+      );
       window.location.assign(response.authorizationUrl);
     } catch (error) {
       console.error('GitHub login error:', error);
@@ -106,7 +112,7 @@ export default function LoginPage() {
 
   if (requires2FA && tempToken) {
     return (
-      <div className="container flex h-screen w-screen flex-col items-center justify-center">
+      <div className="flex min-h-screen w-full flex-col items-center justify-center px-4 py-8">
         <TwoFactorLogin
           onSuccess={handle2FASuccess}
           onCancel={handle2FACancel}
@@ -116,7 +122,7 @@ export default function LoginPage() {
   }
 
   return (
-    <div className="container flex h-screen w-screen flex-col items-center justify-center">
+    <div className="flex min-h-screen w-full flex-col items-center justify-center px-4 py-8">
       <Card className="w-full max-w-md">
         <CardHeader className="space-y-1">
           <CardTitle className="text-2xl text-center">Login</CardTitle>

@@ -1,12 +1,15 @@
 import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 
 import LoginPage from '@/app/auth/login/page';
 import { authService } from '@/lib/auth';
 
 jest.mock('@/lib/auth', () => ({
+  OAUTH_STATE_PARAM: 'oauth_state',
   authService: {
     getServerInfo: jest.fn(),
     getGitHubAuthorizationUrl: jest.fn(),
+    beginOAuthState: jest.fn(() => 'a'.repeat(64)),
   },
 }));
 
@@ -71,5 +74,22 @@ describe('LoginPage', () => {
 
     await waitFor(() => expect(authService.getServerInfo).toHaveBeenCalled());
     expect(screen.queryByRole('button', { name: /continue with github/i })).toBeNull();
+  });
+
+  it('starts GitHub login with this tab\'s OAuth state inside redirect_to', async () => {
+    (authService.getServerInfo as jest.Mock).mockResolvedValue({
+      name: 'NovaCron API',
+      version: '1.0.0',
+      description: '',
+      auth: { providers: ['password', 'github'] },
+    });
+    // A rejection keeps the page from navigating away under jsdom.
+    (authService.getGitHubAuthorizationUrl as jest.Mock).mockRejectedValue(new Error('not configured'));
+
+    render(<LoginPage />);
+    await userEvent.click(await screen.findByRole('button', { name: /continue with github/i }));
+
+    expect(authService.beginOAuthState).toHaveBeenCalledTimes(1);
+    expect(authService.getGitHubAuthorizationUrl).toHaveBeenCalledWith(`/dashboard?oauth_state=${'a'.repeat(64)}`);
   });
 });

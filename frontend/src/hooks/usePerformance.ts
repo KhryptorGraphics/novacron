@@ -151,30 +151,6 @@ export function usePerformance() {
   };
 }
 
-// Hook for measuring component render performance
-export function useRenderPerformance(componentName: string) {
-  const [renderTime, setRenderTime] = useState<number | null>(null);
-  const [renderCount, setRenderCount] = useState(0);
-
-  useEffect(() => {
-    const startTime = performance.now();
-    setRenderCount(prev => prev + 1);
-
-    return () => {
-      const endTime = performance.now();
-      const duration = endTime - startTime;
-      setRenderTime(duration);
-      
-      // Log slow renders in development
-      if (process.env.NODE_ENV === 'development' && duration > 16) {
-        console.warn(`Slow render detected in ${componentName}: ${duration.toFixed(2)}ms`);
-      }
-    };
-  });
-
-  return { renderTime, renderCount };
-}
-
 // Hook for memory usage monitoring
 export function useMemoryMonitoring() {
   const [memoryInfo, setMemoryInfo] = useState<{

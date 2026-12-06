@@ -24,9 +24,9 @@ import {
   formatMemory,
   formatPrice,
   formatThroughput,
-  isOperatorRole,
   type Offer,
 } from '@/lib/api/marketplace';
+import { isOperatorRole } from '@/lib/roles';
 
 function Figure({ label, value }: { label: string; value: string }) {
   return (

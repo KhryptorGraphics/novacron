@@ -7,6 +7,7 @@ import Link from 'next/link';
 import { Loader2, ShoppingBag } from 'lucide-react';
 
 import AuthGuard from '@/components/auth/AuthGuard';
+import { LoadMoreButton } from '@/components/marketplace/LoadMoreButton';
 import { RatingStars } from '@/components/marketplace/RatingStars';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge, type BadgeProps } from '@/components/ui/badge';
@@ -33,6 +34,7 @@ import {
   type OrderAction,
 } from '@/lib/api/hooks/useMarketplace';
 import { formatDate, formatMemory, type Order, type OrderRole, type OrderStatus } from '@/lib/api/marketplace';
+import { isOperatorRole } from '@/lib/roles';
 
 const MAX_COMMENT = 2000;
 
@@ -78,15 +80,16 @@ function OrdersTable({ side, enabled, onCancel, onReview }: OrdersTableProps) {
       </div>
     );
   }
-  if (orders.isError) {
-    return (
-      <Alert variant="destructive">
-        <AlertTitle>Orders could not be loaded</AlertTitle>
-        <AlertDescription>{errorText(orders.error)}</AlertDescription>
-      </Alert>
-    );
-  }
   const list = orders.data ?? [];
+  const loadError = orders.isError ? (
+    <Alert variant="destructive">
+      <AlertTitle>Orders could not be loaded</AlertTitle>
+      <AlertDescription>{errorText(orders.error)}</AlertDescription>
+    </Alert>
+  ) : null;
+  if (list.length === 0 && loadError) {
+    return loadError;
+  }
   if (list.length === 0) {
     return (
       <div className="flex flex-col items-center gap-3 py-10 text-center">
@@ -169,13 +172,23 @@ function OrdersTable({ side, enabled, onCancel, onReview }: OrdersTableProps) {
           ))}
         </TableBody>
       </Table>
+      {loadError}
+      <LoadMoreButton
+        hasMore={orders.hasMore}
+        loading={orders.isLoadingMore}
+        onLoadMore={orders.loadMore}
+        label="Load more orders"
+      />
     </div>
   );
 }
 
 function OrdersBody() {
   const { toast } = useToast();
-  const profile = useOperatorProfile();
+  // Only the operator role can hold an operator profile (the server answers 403
+  // to others), so buyers without it never ask for one.
+  const [canSell] = useState(isOperatorRole);
+  const profile = useOperatorProfile(canSell);
   const action = useOrderAction();
   const review = useReviewOrder();
   const [cancelling, setCancelling] = useState<Order | null>(null);

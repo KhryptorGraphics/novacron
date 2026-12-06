@@ -4,10 +4,11 @@ export const dynamic = 'force-dynamic';
 
 import { useState, type FormEvent } from 'react';
 import Link from 'next/link';
-import { Banknote, Clock, Loader2, Pencil, Plus, Server, Store, Wallet } from 'lucide-react';
+import { Banknote, Clock, Loader2, Pencil, Plus, Server, ShieldAlert, Store, Wallet } from 'lucide-react';
 
 import AuthGuard from '@/components/auth/AuthGuard';
 import { EarningsChart } from '@/components/marketplace/EarningsChart';
+import { LoadMoreButton } from '@/components/marketplace/LoadMoreButton';
 import { OfferFormDialog } from '@/components/marketplace/OfferFormDialog';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge, type BadgeProps } from '@/components/ui/badge';
@@ -46,6 +47,7 @@ import {
   type OfferStatus,
   type OperatorInput,
 } from '@/lib/api/marketplace';
+import { isOperatorRole } from '@/lib/roles';
 
 const MINE = { mine: true } as const;
 
@@ -244,7 +246,7 @@ function OperatorDashboard({ profile }: { profile: MarketplaceOperator }) {
         />
         <StatCard
           title="Active offers"
-          value={offers.data ? String(activeCount) : '—'}
+          value={offers.data ? `${activeCount}${offers.hasMore ? '+' : ''}` : '—'}
           icon={<Server className="h-4 w-4 text-muted-foreground" aria-hidden="true" />}
         />
       </div>
@@ -341,6 +343,12 @@ function OperatorDashboard({ profile }: { profile: MarketplaceOperator }) {
               </Table>
             </div>
           ) : null}
+          <LoadMoreButton
+            hasMore={offers.hasMore}
+            loading={offers.isLoadingMore}
+            onLoadMore={offers.loadMore}
+            label="Load more offers"
+          />
         </CardContent>
       </Card>
 
@@ -356,7 +364,7 @@ function OperatorDashboard({ profile }: { profile: MarketplaceOperator }) {
               <AlertDescription>{errorText(payouts.error)}</AlertDescription>
             </Alert>
           ) : null}
-          {payouts.isSuccess && payouts.data.length === 0 ? (
+          {payouts.isSuccess && (payouts.data ?? []).length === 0 ? (
             <p className="py-4 text-sm text-muted-foreground">No payouts yet.</p>
           ) : null}
           {payouts.data && payouts.data.length > 0 ? (
@@ -391,6 +399,12 @@ function OperatorDashboard({ profile }: { profile: MarketplaceOperator }) {
               </Table>
             </div>
           ) : null}
+          <LoadMoreButton
+            hasMore={payouts.hasMore}
+            loading={payouts.isLoadingMore}
+            onLoadMore={payouts.loadMore}
+            label="Load more payouts"
+          />
         </CardContent>
       </Card>
 
@@ -443,7 +457,44 @@ function OperatorDashboard({ profile }: { profile: MarketplaceOperator }) {
   );
 }
 
+// SellNeedsOperatorRole explains why a viewer cannot sell: every operator route
+// needs the operator role, so the page asks nothing of the server.
+function SellNeedsOperatorRole() {
+  return (
+    <div className="space-y-6 p-4 sm:p-6">
+      <div>
+        <h1 className="text-3xl font-bold tracking-tight">Sell capacity</h1>
+        <p className="text-muted-foreground">
+          Operators list fabric nodes in the marketplace and earn from the guests buyers run on them.
+        </p>
+      </div>
+      <Card className="max-w-2xl">
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <ShieldAlert className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+            Selling needs the operator role
+          </CardTitle>
+          <CardDescription>
+            Your account can browse and rent capacity, but registering as an operator and creating offers requires the
+            operator role. Ask an administrator of your organization to grant it.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          <Button asChild variant="outline">
+            <Link href="/marketplace">Browse the marketplace</Link>
+          </Button>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}
+
 function SellBody() {
+  const [canSell] = useState(isOperatorRole);
+  return canSell ? <OperatorSellBody /> : <SellNeedsOperatorRole />;
+}
+
+function OperatorSellBody() {
   const { toast } = useToast();
   const profile = useOperatorProfile();
   const register = useRegisterOperator();

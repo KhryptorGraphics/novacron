@@ -1,88 +1,97 @@
-/* NovaCron Design Tokens - Enterprise VM Management Design System */
+/* NovaCron Design Tokens - Enterprise VM Management Design System
+ *
+ * Colour convention: every --color-* token holds bare HSL channels
+ * ("217 91% 60%"), never a complete colour. Consumers wrap it once:
+ * `hsl(var(--color-primary-600))`, or `hsl(var(--color-primary-600) / 0.5)`
+ * for transparency. tailwind.config.js wraps the shadcn bridge tokens in
+ * globals.css the same way (`hsl(var(--primary) / <alpha-value>)`).
+ *
+ * The dark theme is selected by the `dark` class that next-themes puts on
+ * <html> (ThemeProvider attribute="class", Tailwind darkMode "class").
+ */
 
 :root {
   /* ===== COLOR PALETTE ===== */
   
   /* Primary - Blue (Trust, Technology, Reliability) */
-  --color-primary-50: hsl(214, 100%, 97%);
-  --color-primary-100: hsl(214, 95%, 93%);
-  --color-primary-200: hsl(213, 97%, 87%);
-  --color-primary-300: hsl(212, 96%, 78%);
-  --color-primary-400: hsl(213, 94%, 68%);
-  --color-primary-500: hsl(217, 91%, 60%);  /* Main brand color */
-  --color-primary-600: hsl(221, 83%, 53%);
-  --color-primary-700: hsl(224, 76%, 48%);
-  --color-primary-800: hsl(226, 71%, 40%);
-  --color-primary-900: hsl(224, 64%, 33%);
-  --color-primary-950: hsl(226, 57%, 21%);
+  --color-primary-50: 214 100% 97%;
+  --color-primary-100: 214 95% 93%;
+  --color-primary-200: 213 97% 87%;
+  --color-primary-300: 212 96% 78%;
+  --color-primary-400: 213 94% 68%;
+  --color-primary-500: 217 91% 60%;  /* Main brand color */
+  --color-primary-600: 221 83% 53%;
+  --color-primary-700: 224 76% 48%;
+  --color-primary-800: 226 71% 40%;
+  --color-primary-900: 224 64% 33%;
+  --color-primary-950: 226 57% 21%;
   
   /* Secondary - Indigo (Premium, Professional) */
-  --color-secondary-50: hsl(226, 100%, 97%);
-  --color-secondary-100: hsl(226, 100%, 94%);
-  --color-secondary-200: hsl(228, 96%, 89%);
-  --color-secondary-300: hsl(230, 94%, 82%);
-  --color-secondary-400: hsl(234, 89%, 74%);
-  --color-secondary-500: hsl(239, 84%, 67%);
-  --color-secondary-600: hsl(243, 75%, 59%);
-  --color-secondary-700: hsl(245, 58%, 51%);
-  --color-secondary-800: hsl(244, 55%, 41%);
-  --color-secondary-900: hsl(242, 47%, 34%);
-  --color-secondary-950: hsl(244, 47%, 20%);
+  --color-secondary-50: 226 100% 97%;
+  --color-secondary-100: 226 100% 94%;
+  --color-secondary-200: 228 96% 89%;
+  --color-secondary-300: 230 94% 82%;
+  --color-secondary-400: 234 89% 74%;
+  --color-secondary-500: 239 84% 67%;
+  --color-secondary-600: 243 75% 59%;
+  --color-secondary-700: 245 58% 51%;
+  --color-secondary-800: 244 55% 41%;
+  --color-secondary-900: 242 47% 34%;
+  --color-secondary-950: 244 47% 20%;
   
   /* Neutral - Gray (UI Foundation) */
-  --color-gray-50: hsl(210, 20%, 98%);
-  --color-gray-100: hsl(210, 20%, 96%);
-  --color-gray-200: hsl(214, 17%, 92%);
-  --color-gray-300: hsl(213, 12%, 84%);
-  --color-gray-400: hsl(215, 9%, 64%);
-  --color-gray-500: hsl(215, 8%, 47%);
-  --color-gray-600: hsl(215, 9%, 37%);
-  --color-gray-700: hsl(215, 11%, 28%);
-  --color-gray-800: hsl(217, 14%, 20%);
-  --color-gray-900: hsl(218, 15%, 14%);
-  --color-gray-950: hsl(220, 20%, 9%);
+  --color-gray-50: 210 20% 98%;
+  --color-gray-100: 210 20% 96%;
+  --color-gray-200: 214 17% 92%;
+  --color-gray-300: 213 12% 84%;
+  --color-gray-400: 215 9% 64%;
+  --color-gray-500: 215 8% 47%;
+  --color-gray-600: 215 9% 37%;
+  --color-gray-700: 215 11% 28%;
+  --color-gray-800: 217 14% 20%;
+  --color-gray-900: 218 15% 14%;
+  --color-gray-950: 220 20% 9%;
   
   /* Success - Green */
-  --color-success-50: hsl(138, 76%, 97%);
-  --color-success-100: hsl(141, 84%, 93%);
-  --color-success-200: hsl(141, 79%, 85%);
-  --color-success-300: hsl(142, 77%, 73%);
-  --color-success-400: hsl(142, 69%, 58%);
-  --color-success-500: hsl(142, 71%, 45%);
-  --color-success-600: hsl(142, 76%, 36%);
-  --color-success-700: hsl(142, 72%, 29%);
-  --color-success-800: hsl(143, 64%, 24%);
-  --color-success-900: hsl(144, 61%, 20%);
+  --color-success-50: 138 76% 97%;
+  --color-success-100: 141 84% 93%;
+  --color-success-200: 141 79% 85%;
+  --color-success-300: 142 77% 73%;
+  --color-success-400: 142 69% 58%;
+  --color-success-500: 142 71% 45%;
+  --color-success-600: 142 76% 36%;
+  --color-success-700: 142 72% 29%;
+  --color-success-800: 143 64% 24%;
+  --color-success-900: 144 61% 20%;
   
   /* Warning - Amber */
-  --color-warning-50: hsl(48, 100%, 96%);
-  --color-warning-100: hsl(48, 96%, 89%);
-  --color-warning-200: hsl(48, 97%, 77%);
-  --color-warning-300: hsl(46, 97%, 65%);
-  --color-warning-400: hsl(43, 96%, 56%);
-  --color-warning-500: hsl(38, 92%, 50%);
-  --color-warning-600: hsl(32, 95%, 44%);
-  --color-warning-700: hsl(26, 90%, 37%);
-  --color-warning-800: hsl(23, 83%, 31%);
-  --color-warning-900: hsl(22, 78%, 26%);
+  --color-warning-50: 48 100% 96%;
+  --color-warning-100: 48 96% 89%;
+  --color-warning-200: 48 97% 77%;
+  --color-warning-300: 46 97% 65%;
+  --color-warning-400: 43 96% 56%;
+  --color-warning-500: 38 92% 50%;
+  --color-warning-600: 32 95% 44%;
+  --color-warning-700: 26 90% 37%;
+  --color-warning-800: 23 83% 31%;
+  --color-warning-900: 22 78% 26%;
   
   /* Error - Red */
-  --color-error-50: hsl(0, 86%, 97%);
-  --color-error-100: hsl(0, 93%, 94%);
-  --color-error-200: hsl(0, 96%, 89%);
-  --color-error-300: hsl(0, 94%, 82%);
-  --color-error-400: hsl(0, 91%, 71%);
-  --color-error-500: hsl(0, 84%, 60%);
-  --color-error-600: hsl(0, 72%, 51%);
-  --color-error-700: hsl(0, 74%, 42%);
-  --color-error-800: hsl(0, 70%, 35%);
-  --color-error-900: hsl(0, 63%, 31%);
+  --color-error-50: 0 86% 97%;
+  --color-error-100: 0 93% 94%;
+  --color-error-200: 0 96% 89%;
+  --color-error-300: 0 94% 82%;
+  --color-error-400: 0 91% 71%;
+  --color-error-500: 0 84% 60%;
+  --color-error-600: 0 72% 51%;
+  --color-error-700: 0 74% 42%;
+  --color-error-800: 0 70% 35%;
+  --color-error-900: 0 63% 31%;
   
   /* ===== SEMANTIC COLORS ===== */
   --color-background: var(--color-gray-50);
-  --color-surface: white;
-  --color-surface-elevated: white;
-  --color-surface-overlay: rgba(0, 0, 0, 0.05);
+  --color-surface: 0 0% 100%;
+  --color-surface-elevated: 0 0% 100%;
   --color-border: var(--color-gray-200);
   --color-border-strong: var(--color-gray-300);
   
@@ -90,7 +99,7 @@
   --color-text-secondary: var(--color-gray-600);
   --color-text-tertiary: var(--color-gray-500);
   --color-text-disabled: var(--color-gray-400);
-  --color-text-inverse: white;
+  --color-text-inverse: 0 0% 100%;
   
   --color-link: var(--color-primary-600);
   --color-link-hover: var(--color-primary-700);
@@ -230,12 +239,11 @@
 }
 
 /* ===== DARK MODE ===== */
-[data-theme="dark"] {
+.dark {
   /* Dark mode overrides */
   --color-background: var(--color-gray-950);
   --color-surface: var(--color-gray-900);
   --color-surface-elevated: var(--color-gray-800);
-  --color-surface-overlay: rgba(255, 255, 255, 0.05);
   --color-border: var(--color-gray-800);
   --color-border-strong: var(--color-gray-700);
   
@@ -286,26 +294,4 @@
 @keyframes spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
-}
-
-/* Component-specific tokens */
-.button-primary {
-  background-color: var(--color-primary-600);
-  color: white;
-  transition: var(--transition-colors);
-}
-
-.button-primary:hover {
-  background-color: var(--color-primary-700);
-}
-
-.button-primary:focus {
-  box-shadow: var(--shadow-focus);
-}
-
-.card {
-  background-color: var(--color-surface);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-sm);
 }

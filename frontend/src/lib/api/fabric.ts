@@ -17,16 +17,17 @@ export type FabricLinkProfile = {
   stale: boolean;
 };
 
+// addr and vm_count are sent to admins only.
 export type FabricNode = {
   node_id: string;
-  addr: string;
+  addr?: string;
   arch: string;
   cores: number;
   mem_total_mb: number;
   mem_allocated_mb: number;
   storage_total_gb: number;
   storage_free_gb: number;
-  vm_count: number;
+  vm_count?: number;
   reachable: boolean;
   link: FabricLinkProfile | null;
 };

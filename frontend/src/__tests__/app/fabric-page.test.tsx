@@ -139,8 +139,51 @@ function mockFabricFetch() {
 }
 
 describe('FabricPage', () => {
+  beforeEach(() => {
+    // Job submission is shown to admins only (the server enforces the same gate).
+    window.localStorage.setItem('authUser', JSON.stringify({ id: 'u1', email: 'admin@test.local', role: 'admin' }));
+  });
+
   afterEach(() => {
     jest.clearAllMocks();
+    window.localStorage.clear();
+  });
+
+  it('renders nodes without the admin-only addr and vm_count fields', async () => {
+    window.localStorage.setItem('authUser', JSON.stringify({ id: 'u2', email: 'viewer@test.local', role: 'viewer' }));
+    const fetchMock = mockFabricFetch();
+    const base = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await base(input, init);
+      if (!String(input).includes('/api/cluster/nodes')) {
+        return response;
+      }
+      const payload = await response.json();
+      const strip = (node: Record<string, unknown>) => {
+        const { addr: _addr, vm_count: _vmCount, ...rest } = node;
+        return rest;
+      };
+      const stripped = Array.isArray(payload) ? payload.map(strip) : { ...payload, nodes: payload.nodes.map(strip) };
+      return jsonResponse(stripped);
+    });
+    render(<FabricPage />);
+
+    expect(await screen.findByText('arm64')).toBeInTheDocument();
+    expect(screen.queryByText('10.0.0.5:18090')).toBeNull();
+    expect(screen.getAllByText('—').length).toBeGreaterThan(0);
+  });
+
+  it('hides job submission and disables cancel for a viewer', async () => {
+    window.localStorage.setItem('authUser', JSON.stringify({ id: 'u2', email: 'viewer@test.local', role: 'viewer' }));
+    mockFabricFetch();
+    const user = userEvent.setup();
+    render(<FabricPage />);
+
+    expect(await screen.findByRole('button', { name: 'job-1' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /submit job/i })).toBeNull();
+    expect(screen.getByText(/restricted to admins/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'job-1' }));
+    expect(await screen.findByRole('button', { name: /cancel job/i })).toBeDisabled();
   });
 
   it('renders live nodes, their link profiles, jobs and transfers', async () => {

@@ -4,6 +4,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { axe, toHaveNoViolations } from 'jest-axe';
 
 import MarketplaceOrdersPage from '@/app/marketplace/orders/page';
+import { defaultQueryRetry } from '@/providers/query-provider';
+
+type QueryRetry = false | ((failureCount: number, error: unknown) => boolean);
 
 expect.extend(toHaveNoViolations);
 
@@ -17,10 +20,12 @@ jest.mock('next/navigation', () => ({
   usePathname: () => '/marketplace/orders',
 }));
 
+let mockRole = 'operator';
+
 jest.mock('@/lib/auth', () => ({
   authService: {
     getToken: () => 'test-token',
-    getCurrentUser: () => ({ role: 'operator', roles: [] }),
+    getCurrentUser: () => ({ role: mockRole, roles: [] }),
   },
 }));
 
@@ -107,19 +112,84 @@ function ordersFetch(calls: Call[], options: { cancelStatus?: number } = {}) {
   }) as unknown as typeof fetch;
 }
 
-function renderPage() {
+function renderPage(retry: QueryRetry = false) {
   const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
+    defaultOptions: { queries: { retry, retryDelay: 0 } },
     logger: { log: () => undefined, warn: () => undefined, error: () => undefined },
   });
-  return render(
-    <QueryClientProvider client={client}>
-      <MarketplaceOrdersPage />
-    </QueryClientProvider>,
-  );
+  return {
+    client,
+    ...render(
+      <QueryClientProvider client={client}>
+        <MarketplaceOrdersPage />
+      </QueryClientProvider>,
+    ),
+  };
 }
 
 describe('MarketplaceOrdersPage', () => {
+  beforeEach(() => {
+    mockRole = 'operator';
+  });
+
+  it('lists a viewer\'s purchases without asking for the operator profile', async () => {
+    mockRole = 'viewer';
+    const calls: Call[] = [];
+    global.fetch = ordersFetch(calls);
+
+    renderPage();
+
+    expect(await screen.findByText('web-1')).toBeInTheDocument();
+    expect(calls.filter((c) => c.url.includes('/operators'))).toEqual([]);
+    expect(screen.queryByRole('tab', { name: 'Sales' })).not.toBeInTheDocument();
+  });
+
+  it('asks for the operator profile once when the server refuses it, even with retries on', async () => {
+    const calls: Call[] = [];
+    const inner = ordersFetch(calls);
+    global.fetch = jest.fn(async (url: string, init: RequestInit = {}) => {
+      if (url.endsWith('/operators/me')) {
+        calls.push({ url, method: init.method ?? 'GET', body: undefined });
+        return jsonResponse({ error: 'operator role required' }, 403);
+      }
+      return inner(url, init);
+    }) as unknown as typeof fetch;
+
+    // The app's own retry policy.
+    const { client } = renderPage(defaultQueryRetry);
+
+    expect(await screen.findByText('web-1')).toBeInTheDocument();
+    // The query reports an error only once its retries are spent.
+    await waitFor(() => expect(client.getQueryState(['marketplace', 'operator', 'me'])?.status).toBe('error'));
+    expect(calls.filter((c) => c.url.endsWith('/operators/me'))).toHaveLength(1);
+  });
+
+  it('appends the next page of purchases with Load more', async () => {
+    const calls: Call[] = [];
+    // One order per page, whatever the limit.
+    global.fetch = jest.fn(async (url: string, init: RequestInit = {}) => {
+      calls.push({ url, method: init.method ?? 'GET', body: undefined });
+      if (url.endsWith('/operators/me')) return jsonResponse({ error: 'operator not registered' }, 404);
+      const offset = Number(new URL(url).searchParams.get('offset') ?? 0);
+      const all = [activeOrder, endedOrder];
+      return jsonResponse({ orders: all.slice(offset, offset + 1), limit: 1, offset, has_more: offset + 1 < all.length });
+    }) as unknown as typeof fetch;
+
+    renderPage();
+
+    expect(await screen.findByText('web-1')).toBeInTheDocument();
+    expect(screen.queryByText('batch-7')).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Load more orders' }));
+
+    expect(await screen.findByText('batch-7')).toBeInTheDocument();
+    expect(calls.map((c) => c.url).filter((u) => u.includes('/orders?'))).toEqual([
+      'http://localhost:8090/api/marketplace/orders?role=buyer&limit=50&offset=0',
+      'http://localhost:8090/api/marketplace/orders?role=buyer&limit=50&offset=1',
+    ]);
+    expect(screen.queryByRole('button', { name: 'Load more orders' })).not.toBeInTheDocument();
+  });
+
   it('lists purchases with status, live VM state and the actions each allows', async () => {
     global.fetch = ordersFetch([]);
 

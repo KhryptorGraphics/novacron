@@ -359,12 +359,14 @@ interface DesktopSidebarProps {
   };
   collapsed?: boolean;
   onCollapse?: (collapsed: boolean) => void;
+  onLogout?: () => void;
 }
 
 export function DesktopSidebar({
   user,
   collapsed = false,
-  onCollapse
+  onCollapse,
+  onLogout,
 }: DesktopSidebarProps) {
   const pathname = usePathname();
 
@@ -448,6 +450,21 @@ export function DesktopSidebar({
               </p>
             </div>
           </div>
+        </div>
+      )}
+
+      {onLogout && (
+        <div className={cn('border-t px-2 py-3 dark:border-gray-800', collapsed && 'flex justify-center')}>
+          <Button
+            variant="ghost"
+            onClick={onLogout}
+            aria-label="Sign out"
+            title={collapsed ? 'Sign out' : undefined}
+            className={cn('w-full justify-start gap-3', collapsed && 'w-auto justify-center px-2')}
+          >
+            <LogOut className="h-5 w-5 flex-shrink-0" aria-hidden="true" />
+            {!collapsed && <span>Sign out</span>}
+          </Button>
         </div>
       )}
     </aside>

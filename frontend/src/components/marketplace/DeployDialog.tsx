@@ -18,6 +18,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useToast } from '@/components/ui/use-toast';
 import { LabeledSlider } from '@/components/marketplace/LabeledSlider';
+import { ImageSelect } from '@/components/vm/ImageSelect';
 import { useCreateOrder } from '@/lib/api/hooks/useMarketplace';
 import { formatMemory, formatPrice, type Offer } from '@/lib/api/marketplace';
 
@@ -79,7 +80,7 @@ export function DeployDialog({ offer, open, onOpenChange }: DeployDialogProps) {
         vcpus: form.vcpus,
         memory_mb: form.memoryMb,
         disk_size_gb: form.diskGb,
-        image: form.image.trim(),
+        image: form.image,
       });
       toast({ title: 'Order placed', description: `${order.name} is ${order.status} on ${order.node_id}.` });
       onOpenChange(false);
@@ -159,15 +160,13 @@ export function DeployDialog({ offer, open, onOpenChange }: DeployDialogProps) {
                 onChange={(e) => setForm({ ...form, diskGb: Number.parseInt(e.target.value, 10) })}
               />
             </div>
-            <div className="space-y-2">
-              <Label htmlFor="deploy-image">Image</Label>
-              <Input
-                id="deploy-image"
-                value={form.image}
-                onChange={(e) => setForm({ ...form, image: e.target.value })}
-                placeholder="path or URL of a disk image"
-              />
-            </div>
+            <ImageSelect
+              id="deploy-image"
+              nodeId={offer.node_id}
+              value={form.image}
+              onChange={(image) => setForm({ ...form, image })}
+              enabled={open}
+            />
           </div>
           <p className="rounded-lg border bg-muted/40 p-3 text-sm">
             Estimated compute: <span className="font-semibold">{formatPrice(hourly)} / hour</span>

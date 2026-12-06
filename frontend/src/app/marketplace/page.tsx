@@ -19,7 +19,9 @@ import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useOffers } from '@/lib/api/hooks/useMarketplace';
-import { isOperatorRole, type Offer, type OfferFilter, type OfferSort } from '@/lib/api/marketplace';
+import { LoadMoreButton } from '@/components/marketplace/LoadMoreButton';
+import { type Offer, type OfferFilter, type OfferSort } from '@/lib/api/marketplace';
+import { isOperatorRole } from '@/lib/roles';
 
 const ANY_ARCH = 'any';
 const MAX_VCPU_FILTER = 64;
@@ -271,6 +273,13 @@ function MarketplaceBrowser() {
           ))}
         </section>
       ) : null}
+
+      <LoadMoreButton
+        hasMore={offers.hasMore}
+        loading={offers.isLoadingMore}
+        onLoadMore={offers.loadMore}
+        label="Load more offers"
+      />
 
       <DeployDialog
         offer={deployOffer}

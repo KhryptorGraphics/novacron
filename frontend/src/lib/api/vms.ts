@@ -1,16 +1,26 @@
 import { apiGet, apiPost } from './client';
-import { buildApiV1Url } from './origin';
+import { buildApiUrl, buildApiV1Url } from './origin';
 import type { VM } from './types';
 
+// GET /vms is paged: ?limit= (1..1000, server default 100) and ?offset=;
+// ?state= filters on the stored state and ?q= on a case-insensitive
+// substring of the name.
 export type ListVMsParams = {
-  page?: number | undefined;
-  pageSize?: number | undefined;
-  sortBy?: 'name' | 'createdAt' | 'state' | undefined;
-  sortDir?: 'asc' | 'desc' | undefined;
+  limit?: number | undefined;
+  offset?: number | undefined;
   state?: string | undefined;
-  nodeId?: string | undefined;
   q?: string | undefined;
 };
+
+export type VMPage = {
+  vms: VM[];
+  limit: number;
+  offset: number;
+  has_more: boolean;
+};
+
+// The largest page GET /vms serves.
+export const VM_PAGE_MAX = 1000;
 
 export type CreateVMBody = {
   name: string;
@@ -23,15 +33,16 @@ export type CreateVMBody = {
   network_id?: string | undefined; // catalog network (GET /networks) to bridge the primary NIC onto
 };
 
-export const listVMs = (params?: ListVMsParams) => apiGet<VM[]>('/vms', params);
+export const listVMs = (params?: ListVMsParams) => apiGet<VMPage>('/vms', params);
 export const getVM = (id: string) => apiGet<VM>(`/vms/${id}`);
 export const createVM = (body: CreateVMBody) => apiPost<VM>('/vms', body, { role: 'operator' });
 export const postVMAction = (id: string, action: 'start' | 'stop' | 'restart' | 'pause' | 'resume', opts?: { role?: 'viewer'|'operator' | undefined }) =>
   apiPost<VM>(`/vms/${id}/${action}`, undefined, opts);
 
 // VM disk backups (backend/cmd/api-server/vm_backups.go): full qcow2 copies of a
-// KVM guest's disk, taken with the guest paused. A backup restores only on the
-// node that holds its file.
+// KVM guest's disk, taken with the guest paused. The node holding a backup
+// restores it locally or streams it to a peer node that restores it there
+// (backend/cmd/api-server/backup_transfer.go).
 export type VMBackupStatus = 'running' | 'completed' | 'failed';
 
 export type VMBackup = {
@@ -57,11 +68,17 @@ export type RestoredVM = {
   restored_from: string;
 };
 
+// A fabric node a backup can be restored on (GET /api/cluster/nodes).
+export type RestoreTargetNode = {
+  node_id: string;
+  reachable: boolean;
+};
+
 // These routes answer bare JSON and `{"error": "..."}` on failure, unlike the
 // enveloped apiGet/apiPost helpers above.
-async function backupRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function backupRequest<T>(path: string, init: RequestInit = {}, url: string = buildApiV1Url(path)): Promise<T> {
   const token = typeof window !== 'undefined' ? window.localStorage.getItem('novacron_token') : null;
-  const response = await fetch(buildApiV1Url(path), {
+  const response = await fetch(url, {
     ...init,
     headers: {
       Accept: 'application/json',
@@ -97,11 +114,23 @@ export const listVMBackups = async (vmId: string): Promise<VMBackup[]> => {
 export const backupVM = (vmId: string) =>
   backupRequest<{ backup_id: string; status: VMBackupStatus }>(`/vms/${encodeURIComponent(vmId)}/backups`, { method: 'POST' });
 
-export const restoreVMBackup = (backupId: string, name: string) =>
+// nodeId empty restores on the node holding the backup; a peer's id has the
+// holder stream the file to that peer, which verifies and restores it.
+export const restoreVMBackup = (backupId: string, name: string, nodeId?: string) =>
   backupRequest<RestoredVM>(`/backups/${encodeURIComponent(backupId)}/restore`, {
     method: 'POST',
-    body: JSON.stringify({ name }),
+    body: JSON.stringify(nodeId ? { name, node_id: nodeId } : { name }),
   });
+
+export const listRestoreTargetNodes = async (): Promise<RestoreTargetNode[]> => {
+  const payload = await backupRequest<{ nodes?: RestoreTargetNode[] } | null>(
+    '/cluster/nodes',
+    {},
+    buildApiUrl('/api/cluster/nodes'),
+  );
+  const nodes = payload?.nodes;
+  return Array.isArray(nodes) ? nodes.map((n) => ({ node_id: n.node_id, reachable: Boolean(n.reachable) })) : [];
+};
 
 export const deleteVMBackup = (backupId: string) =>
   backupRequest<{ id: string; status: string }>(`/backups/${encodeURIComponent(backupId)}`, { method: 'DELETE' });

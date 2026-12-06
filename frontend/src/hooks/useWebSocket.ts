@@ -95,7 +95,7 @@ export function useWebSocket<T = any>(
           const parsedData = JSON.parse(event.data);
           // Ignore pong messages
           if (parsedData.type !== 'pong') {
-            if (options.queue) {
+            if (queue) {
               wsMessageQueue.enqueue(parsedData);
             } else {
               setData(parsedData);
@@ -104,7 +104,7 @@ export function useWebSocket<T = any>(
         } catch (err) {
           // If not JSON, set raw data
           const rawData = event.data;
-          if (options.queue) {
+          if (queue) {
             wsMessageQueue.enqueue(rawData);
           } else {
             setData(rawData);
@@ -143,6 +143,7 @@ export function useWebSocket<T = any>(
   }, [
     enabled,
     candidateUrls,
+    queue,
     reconnect,
     reconnectInterval,
     reconnectAttempts,

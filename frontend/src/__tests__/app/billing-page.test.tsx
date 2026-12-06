@@ -238,6 +238,33 @@ describe('BillingPage', () => {
     expect(screen.getByText('paid')).toBeInTheDocument();
   });
 
+  it('appends the next page of invoices with Load more until the server has no more', async () => {
+    const urls: string[] = [];
+    // One invoice per page, whatever the limit.
+    global.fetch = jest.fn(async (url: string) => {
+      if (url.includes('/billing/usage/summary')) return jsonResponse(summaryFixture);
+      urls.push(url);
+      const offset = Number(new URL(url).searchParams.get('offset') ?? 0);
+      const all = [invoiceFixture, paidInvoiceFixture];
+      return jsonResponse({ invoices: all.slice(offset, offset + 1), limit: 1, offset, has_more: offset + 1 < all.length });
+    }) as unknown as typeof fetch;
+
+    render(<BillingPage />);
+
+    expect(await screen.findByText('INV-202610-ABCDEF01')).toBeInTheDocument();
+    expect(screen.queryByText('INV-202609-ZZZZZZZZ')).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Load more invoices' }));
+
+    expect(await screen.findByText('INV-202609-ZZZZZZZZ')).toBeInTheDocument();
+    expect(screen.getByText('INV-202610-ABCDEF01')).toBeInTheDocument();
+    expect(urls).toEqual([
+      'http://localhost:8090/api/billing/invoices?limit=50&offset=0',
+      'http://localhost:8090/api/billing/invoices?limit=50&offset=1',
+    ]);
+    expect(screen.queryByRole('button', { name: 'Load more invoices' })).not.toBeInTheDocument();
+  });
+
   it('shows the payment-confirmed banner when ?paid=1 is present', async () => {
     global.fetch = routingFetch(summaryFixture, [invoiceFixture]);
 

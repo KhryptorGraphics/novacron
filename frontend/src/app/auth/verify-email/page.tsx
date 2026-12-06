@@ -12,7 +12,7 @@ import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from '@/components/ui/card';
 import { useToast } from '@/components/ui/use-toast';
 import { Icons } from '@/components/ui/icons';
-import { apiService } from '@/lib/api';
+import { authService } from '@/lib/auth';
 
 export default function VerifyEmailPage() {
   const router = useRouter();
@@ -31,7 +31,7 @@ export default function VerifyEmailPage() {
     setIsVerifying(true);
     setVerifyState('idle');
     try {
-      await apiService.verifyEmail(value);
+      await authService.verifyEmail(value);
       setVerifyState('success');
     } catch (error) {
       setVerifyError(error instanceof Error ? error.message : 'This verification link is invalid or has expired.');
@@ -56,7 +56,7 @@ export default function VerifyEmailPage() {
     setIsResending(true);
 
     try {
-      await apiService.resendVerificationEmail(email);
+      await authService.resendVerificationEmail(email);
 
       toast({
         title: 'Success',
@@ -76,7 +76,7 @@ export default function VerifyEmailPage() {
   }
 
   return (
-    <div className="container flex h-screen w-screen flex-col items-center justify-center">
+    <div className="flex min-h-screen w-full flex-col items-center justify-center px-4 py-8">
       <Card className="w-full max-w-md">
         <CardHeader className="space-y-1">
           <CardTitle className="text-2xl text-center">Email Verification</CardTitle>

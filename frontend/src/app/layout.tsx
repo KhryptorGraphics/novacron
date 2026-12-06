@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import { headers } from 'next/headers';
 import './globals.css';
 
 // Import components
@@ -15,17 +16,16 @@ export const metadata: Metadata = {
   description: 'Next-generation distributed cloud hypervisor with advanced monitoring and management',
 };
 
-// PRODUCTION FIX: Force all routes to be dynamic (no static generation)
-// This bypasses SSR errors for urgent production launch
+// Every page renders per request: the CSP nonce (src/middleware.ts) differs
+// on each response, so no HTML may be prerendered with a stale one.
 export const dynamic = 'force-dynamic';
-export const dynamicParams = true;
-export const revalidate = 0;
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
+  const nonce = (await headers()).get('x-nonce') ?? undefined;
   return (
     <html lang="en" suppressHydrationWarning>
       <body className="font-sans antialiased">
@@ -33,7 +33,7 @@ export default function RootLayout({
           <AuthProvider>
             <RBACProvider>
               <QueryProvider>
-                <ThemeProvider attribute="class" defaultTheme="system" enableSystem>
+                <ThemeProvider attribute="class" defaultTheme="system" enableSystem {...(nonce ? { nonce } : {})}>
                   {children}
                   <Toaster />
                 </ThemeProvider>

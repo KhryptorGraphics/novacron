@@ -10,10 +10,16 @@ import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useToast } from '@/components/ui/use-toast';
+import AuthGuard from '@/components/auth/AuthGuard';
+import { useAuth } from '@/hooks/useAuth';
 import { buildApiV1Url } from '@/lib/api/origin';
 import { useVMs } from '@/lib/api/hooks/useVMs';
-import { useState } from 'react';
+import { isOperatorRole } from '@/lib/roles';
+import { useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
+
+// VMs fetched per page of GET /vms; "Load more VMs" fetches the next page.
+const VM_PAGE_SIZE = 100;
 
 function statusClass(state: string) {
   switch (state) {
@@ -39,22 +45,47 @@ async function postVmAction(vmId: string, action: 'start' | 'stop') {
   });
 
   if (!response.ok) {
-    const message = await response.text();
-    throw new Error(message || `Failed to ${action} VM`);
+    const body = await response.text();
+    let message = body;
+    try {
+      const parsed = JSON.parse(body) as { error?: unknown };
+      if (typeof parsed.error === 'string' && parsed.error) {
+        message = parsed.error;
+      }
+    } catch {
+      // Plain-text error bodies are shown as they are.
+    }
+    throw new Error(message || `Failed to ${action} VM (HTTP ${response.status})`);
   }
 }
 
 export default function CanonicalVMsPage() {
+  return (
+    <AuthGuard>
+      <VMInventory />
+    </AuthGuard>
+  );
+}
+
+function VMInventory() {
+  const { user } = useAuth();
+  // VM mutations need operator or above; the server answers 403 otherwise.
+  const canOperate = isOperatorRole(user);
   const { toast } = useToast();
   const queryClient = useQueryClient();
   const [q, setQ] = useState('');
+  const [debouncedQ, setDebouncedQ] = useState('');
   const [state, setState] = useState<string>('all');
   const [busyId, setBusyId] = useState<string | null>(null);
-  const { items, isLoading, error } = useVMs({
-    q: q || undefined,
+  // The server filters by name; wait for typing to pause before asking.
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedQ(q.trim()), 300);
+    return () => clearTimeout(timer);
+  }, [q]);
+  const { items, isLoading, error, hasMore, loadMore, isLoadingMore } = useVMs({
+    q: debouncedQ || undefined,
     state: state === 'all' ? undefined : state,
-    page: 1,
-    pageSize: 50,
+    limit: VM_PAGE_SIZE,
   });
 
   const handleAction = async (vmId: string, action: 'start' | 'stop') => {
@@ -91,7 +122,7 @@ export default function CanonicalVMsPage() {
           </p>
         </div>
         <div className="flex gap-2">
-          <Badge variant="outline">{total} total</Badge>
+          <Badge variant="outline">{hasMore ? `${total} shown, more available` : `${total} total`}</Badge>
           <Badge variant="secondary">{running} running</Badge>
           <Badge variant="secondary">{stopped} stopped</Badge>
         </div>
@@ -105,19 +136,22 @@ export default function CanonicalVMsPage() {
         <CardContent className="flex flex-col gap-4 md:flex-row">
           <Input
             placeholder="Search VMs by name"
+            aria-label="Search VMs by name"
             value={q}
             onChange={(event) => setQ(event.target.value)}
             className="md:max-w-sm"
           />
           <Select value={state} onValueChange={setState}>
-            <SelectTrigger className="md:max-w-[180px]">
+            <SelectTrigger className="md:max-w-[180px]" aria-label="Filter by state">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All states</SelectItem>
               <SelectItem value="running">Running</SelectItem>
               <SelectItem value="stopped">Stopped</SelectItem>
-              <SelectItem value="creating">Creating</SelectItem>
+              <SelectItem value="paused">Paused</SelectItem>
+              <SelectItem value="migrating">Migrating</SelectItem>
+              <SelectItem value="error">Error</SelectItem>
             </SelectContent>
           </Select>
         </CardContent>
@@ -167,6 +201,7 @@ export default function CanonicalVMsPage() {
                     <TableCell>{vm.node_id || '-'}</TableCell>
                     <TableCell>{new Date(vm.created_at).toLocaleString()}</TableCell>
                     <TableCell className="text-right">
+                      {canOperate ? (
                       <div className="flex justify-end gap-2">
                         <Button
                           size="sm"
@@ -187,12 +222,23 @@ export default function CanonicalVMsPage() {
                           Stop
                         </Button>
                       </div>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">View only</span>
+                      )}
                     </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
             </Table>
           )}
+          {!isLoading && !error && hasMore ? (
+            <div className="mt-4 flex justify-center">
+              <Button variant="outline" onClick={() => void loadMore()} disabled={isLoadingMore}>
+                {isLoadingMore ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+                Load more VMs
+              </Button>
+            </div>
+          ) : null}
         </CardContent>
       </Card>
     </div>

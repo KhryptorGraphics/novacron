@@ -4,7 +4,7 @@
 export const dynamic = 'force-dynamic';
 
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import { useParams } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
 
@@ -15,23 +15,30 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { VMBackupsCard } from '@/components/vm/VMBackupsCard';
+import AuthGuard from '@/components/auth/AuthGuard';
+import { useAuth } from '@/hooks/useAuth';
+import { isOperatorRole } from '@/lib/roles';
 
 export default function VMDetailPage() {
+  return (
+    <AuthGuard>
+      <VMDetail />
+    </AuthGuard>
+  );
+}
+
+function VMDetail() {
   const params = useParams<{ id: string }>();
   const id = typeof params?.id === 'string' ? params.id : Array.isArray(params?.id) ? params?.id?.[0] : '';
   const { vm, isLoading, error } = useVM(id);
   const { toast } = useToast();
   const qc = useQueryClient();
 
-  const [role, setRole] = useState<'viewer'|'operator'>('viewer');
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem('coreRole');
-      if (saved === 'viewer' || saved === 'operator') setRole(saved as any);
-    } catch { /* ignore parse/access errors, fall through to default role */ }
-  }, []);
-
-  const disabled = role !== 'operator';
+  const { user } = useAuth();
+  // VM mutations need operator or above; the server answers 403 otherwise.
+  const canOperate = isOperatorRole(user);
+  const role = canOperate ? 'operator' : 'viewer';
+  const disabled = !canOperate;
 
   const start = useVMAction(id, 'start', { role });
   const stop = useVMAction(id, 'stop', { role });
@@ -114,7 +121,7 @@ export default function VMDetailPage() {
                 <Button size="sm" variant="secondary" onClick={()=>restart.mutate()} disabled={disabled || restart.isPending}>Restart</Button>
                 <Button size="sm" variant="secondary" onClick={()=>pause.mutate()} disabled={disabled || pause.isPending}>Pause</Button>
                 <Button size="sm" variant="secondary" onClick={()=>resume.mutate()} disabled={disabled || resume.isPending}>Resume</Button>
-                {disabled && <div className="text-xs text-muted-foreground self-center">Switch to operator on the list page to enable actions</div>}
+                {disabled && <div className="text-xs text-muted-foreground self-center">View only: VM actions need the operator role.</div>}
               </div>
             </div>
           )}

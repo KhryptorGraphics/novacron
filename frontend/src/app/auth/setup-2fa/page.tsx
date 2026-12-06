@@ -1,7 +1,6 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import Image from 'next/image';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
@@ -20,11 +19,14 @@ export default function Setup2FAPage() {
   const [qrCodeUrl, setQrCodeUrl] = useState<string>('');
   const [secret, setSecret] = useState<string>('');
   const [backupCodes, setBackupCodes] = useState<string[]>([]);
+  const [setupError, setSetupError] = useState<string | null>(null);
   const router = useRouter();
   const { toast } = useToast();
 
   // Load 2FA setup data when component mounts
   useEffect(() => {
+    let cancelled = false;
+    let objectUrl: string | null = null;
     const initSetup = async () => {
       try {
         // Check if user is authenticated
@@ -35,29 +37,40 @@ export default function Setup2FAPage() {
 
         setLoadingSetup(true);
         const setupData = await authService.setup2FA();
-        setQrCodeUrl(setupData.qr_code);
-        setSecret(setupData.secret);
-        setBackupCodes(setupData.backup_codes);
+        if (cancelled) {
+          return;
+        }
+        setSecret(setupData.manual_entry_key || setupData.secret);
+        setBackupCodes(setupData.backup_codes || []);
+        const qrCode = await authService.get2FAQRCode();
+        if (cancelled) {
+          return;
+        }
+        objectUrl = URL.createObjectURL(qrCode);
+        setQrCodeUrl(objectUrl);
       } catch (error) {
-        console.error('Failed to initialize 2FA setup:', error);
+        if (cancelled) {
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'Failed to initialize 2FA setup.';
+        setSetupError(message);
         toast({
           title: 'Error',
           description: 'Failed to initialize 2FA setup. Please try again.',
           variant: 'destructive',
         });
-        // Fall back to demo data if API fails
-        setQrCodeUrl('https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=otpauth://totp/NovaCron:demo@demo.local?secret=JBSWY3DPEHPK3PXP&issuer=NovaCron');
-        setSecret('JBSWY3DPEHPK3PXP');
-        setBackupCodes([
-          '1a2b-3c4d', '5e6f-7g8h', '9i0j-1k2l',
-          '3m4n-5o6p', '7q8r-9s0t', '1u2v-3w4x'
-        ]);
       } finally {
         setLoadingSetup(false);
       }
     };
 
     void initSetup();
+    return () => {
+      cancelled = true;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
   }, [router, toast]);
 
   const handleSkip = () => {
@@ -131,10 +144,17 @@ export default function Setup2FAPage() {
                 <div className="flex justify-center py-8">
                   <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-gray-900" />
                 </div>
+              ) : setupError ? (
+                <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
+                  {setupError}
+                </div>
               ) : (
                 <>
                   <div className="flex justify-center">
-                    <Image src={qrCodeUrl} alt="2FA QR code" width={200} height={200} className="w-48 h-48" unoptimized />
+                    {qrCodeUrl && (
+                      // eslint-disable-next-line @next/next/no-img-element -- a blob: URL from the API, not an optimisable asset
+                      <img src={qrCodeUrl} alt="2FA QR code" width={200} height={200} className="w-48 h-48" />
+                    )}
                   </div>
                   <div className="text-center">
                     <p className="text-sm text-gray-600 mb-2">Or enter this code manually:</p>
@@ -153,7 +173,7 @@ export default function Setup2FAPage() {
                 </>
               )}
               <div className="flex gap-2">
-                <Button onClick={() => setStep('verify')} className="flex-1" disabled={loadingSetup}>
+                <Button onClick={() => setStep('verify')} className="flex-1" disabled={loadingSetup || Boolean(setupError)}>
                   Continue to Verification
                 </Button>
                 <Button onClick={handleSkip} variant="outline" disabled={loadingSetup}>

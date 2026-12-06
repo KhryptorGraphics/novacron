@@ -5,8 +5,11 @@
 @tailwind utilities;
 
 @layer base {
+  /* Bridge between design tokens and shadcn/ui. Every value is bare HSL
+   * channels (see design-tokens.css); tailwind.config.js wraps each one as
+   * `hsl(var(--x) / <alpha-value>)`. Foreground/background pairs are chosen
+   * for >= 4.5:1 text contrast, --ring for >= 3:1 against --background. */
   :root {
-    /* Bridge between design tokens and shadcn/ui */
     --background: var(--color-background);
     --foreground: var(--color-text-primary);
     --card: var(--color-surface);
@@ -21,31 +24,31 @@
     --muted-foreground: var(--color-text-secondary);
     --accent: var(--color-primary-50);
     --accent-foreground: var(--color-primary-700);
-    --destructive: var(--color-error-500);
-    --destructive-foreground: var(--color-text-inverse);
+    --destructive: var(--color-error-600);
+    --destructive-foreground: 0 0% 100%;
     --border: var(--color-border);
-    --input: var(--color-border);
-    --ring: var(--color-primary-500);
+    --input: var(--color-border-strong);
+    --ring: var(--color-primary-600);
     --radius: var(--radius-lg);
-    
+
     /* NovaCron specific semantic colors for components */
-    --success: var(--color-success-500);
-    --success-foreground: var(--color-text-inverse);
+    --success: var(--color-success-700);
+    --success-foreground: 0 0% 100%;
     --warning: var(--color-warning-500);
     --warning-foreground: var(--color-warning-900);
-    --info: var(--color-primary-500);
-    --info-foreground: var(--color-text-inverse);
+    --info: var(--color-primary-600);
+    --info-foreground: 0 0% 100%;
   }
 
-  [data-theme="dark"] {
+  .dark {
     --background: var(--color-background);
     --foreground: var(--color-text-primary);
     --card: var(--color-surface);
     --card-foreground: var(--color-text-primary);
     --popover: var(--color-surface-elevated);
     --popover-foreground: var(--color-text-primary);
-    --primary: var(--color-primary-500);
-    --primary-foreground: var(--color-text-inverse);
+    --primary: var(--color-primary-400);
+    --primary-foreground: var(--color-gray-950);
     --secondary: var(--color-secondary-800);
     --secondary-foreground: var(--color-secondary-100);
     --muted: var(--color-gray-800);
@@ -53,15 +56,17 @@
     --accent: var(--color-primary-900);
     --accent-foreground: var(--color-primary-200);
     --destructive: var(--color-error-600);
-    --destructive-foreground: var(--color-text-inverse);
+    --destructive-foreground: 0 0% 100%;
     --border: var(--color-border);
-    --input: var(--color-border);
+    --input: var(--color-border-strong);
     --ring: var(--color-primary-400);
-    
-    /* Dark mode specific overrides */
-    --success: var(--color-success-600);
+
+    --success: var(--color-success-500);
+    --success-foreground: var(--color-gray-950);
     --warning: var(--color-warning-400);
+    --warning-foreground: var(--color-gray-950);
     --info: var(--color-primary-400);
+    --info-foreground: var(--color-gray-950);
   }
 }
 

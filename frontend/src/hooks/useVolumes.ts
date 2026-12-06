@@ -10,6 +10,11 @@ import {
   type VolumeRecord,
   type VolumeTier,
 } from '@/lib/graphql/volumes';
+import { isAdminRole } from '@/lib/roles';
+
+// The server limits the GraphQL volume API to admin/super-admin (403 for
+// everyone else); other roles skip the request and get this explanation.
+export const VOLUMES_ADMIN_ONLY = 'The volume API is limited to administrators.';
 
 export function useVolumes() {
   const { toast } = useToast();
@@ -18,8 +23,15 @@ export function useVolumes() {
   const [creating, setCreating] = useState(false);
   const [changingTier, setChangingTier] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [restricted] = useState(() => !isAdminRole());
 
   const refresh = useCallback(async () => {
+    if (restricted) {
+      setVolumes([]);
+      setError(VOLUMES_ADMIN_ONLY);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     setError(null);
 
@@ -34,7 +46,7 @@ export function useVolumes() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [restricted]);
 
   useEffect(() => {
     void refresh();
@@ -98,6 +110,7 @@ export function useVolumes() {
 
   return {
     volumes,
+    restricted,
     loading,
     creating,
     changingTier,

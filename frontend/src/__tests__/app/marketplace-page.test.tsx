@@ -140,9 +140,34 @@ describe('MarketplacePage', () => {
     expect(screen.getByRole('img', { name: 'Rated 4.5 out of 5 from 2 reviews' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Deploy GPU box' })).toBeEnabled();
     expect(global.fetch).toHaveBeenCalledWith(
-      'http://localhost:8090/api/marketplace/offers?sort=price',
+      'http://localhost:8090/api/marketplace/offers?sort=price&limit=50&offset=0',
       expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer test-token' }) }),
     );
+  });
+
+  it('appends the next page of offers with Load more until the server has no more', async () => {
+    // The fake pages one offer at a time, whatever the limit.
+    const fetchMock = jest.fn(async (url: string) => {
+      const offset = Number(new URL(url, 'http://localhost').searchParams.get('offset') ?? 0);
+      const all = [gpuOffer, plainOffer];
+      return jsonResponse({ offers: all.slice(offset, offset + 1), limit: 1, offset, has_more: offset + 1 < all.length });
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    renderPage();
+
+    expect(await screen.findByText('GPU box')).toBeInTheDocument();
+    expect(screen.queryByText('Plain box')).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Load more offers' }));
+
+    expect(await screen.findByText('Plain box')).toBeInTheDocument();
+    expect(screen.getByText('GPU box')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      'http://localhost:8090/api/marketplace/offers?sort=price&limit=50&offset=1',
+      expect.anything(),
+    );
+    expect(screen.queryByRole('button', { name: 'Load more offers' })).not.toBeInTheDocument();
   });
 
   it('narrows the offers with the search filter and records it in the URL', async () => {
@@ -156,7 +181,7 @@ describe('MarketplacePage', () => {
     await waitFor(() => expect(screen.queryByText('Plain box')).not.toBeInTheDocument());
     expect(screen.getByText('GPU box')).toBeInTheDocument();
     expect(global.fetch).toHaveBeenCalledWith(
-      'http://localhost:8090/api/marketplace/offers?q=gpu&sort=price',
+      'http://localhost:8090/api/marketplace/offers?q=gpu&sort=price&limit=50&offset=0',
       expect.anything(),
     );
     expect(mockReplace).toHaveBeenCalledWith('/marketplace?q=gpu', { scroll: false });
@@ -219,12 +244,13 @@ describe('MarketplacePage', () => {
     renderPage();
     await userEvent.click(await screen.findByRole('button', { name: 'Deploy GPU box' }));
     await userEvent.type(screen.getByLabelText('Name'), 'web-1');
-    await userEvent.type(screen.getByLabelText('Image'), '/images/cirros.qcow2');
+    // Image choice (a bare name from GET /api/images) is covered by DeployDialog.test.tsx;
+    // left unset the order asks for a blank disk.
     await userEvent.click(screen.getByRole('button', { name: 'Place order' }));
 
     await waitFor(() => expect(mockPush).toHaveBeenCalledWith('/marketplace/orders'));
     expect(posted).toEqual([
-      { offer_id: 'offer-gpu', name: 'web-1', vcpus: 1, memory_mb: 1024, disk_size_gb: 10, image: '/images/cirros.qcow2' },
+      { offer_id: 'offer-gpu', name: 'web-1', vcpus: 1, memory_mb: 1024, disk_size_gb: 10, image: '' },
     ]);
   });
 

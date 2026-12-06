@@ -84,12 +84,34 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+export const INVOICE_PAGE_SIZE = 50;
+
+export type InvoicePage = {
+  items: Invoice[];
+  offset: number;
+  hasMore: boolean;
+};
+
 export const billingApi = {
-  listInvoices: async (status?: string): Promise<Invoice[]> => {
-    const query = status ? `?status=${encodeURIComponent(status)}` : '';
-    const payload = await request<{ invoices?: Invoice[] } | null>(`/api/billing/invoices${query}`);
+  // GET /api/billing/invoices is paged: ?limit= (1..500, default 50) and
+  // ?offset=; the answer adds limit, offset and has_more.
+  listInvoices: async (
+    options: { status?: string; offset?: number; limit?: number } = {},
+  ): Promise<InvoicePage> => {
+    const { status, offset = 0, limit = INVOICE_PAGE_SIZE } = options;
+    const params = new URLSearchParams();
+    if (status) params.set('status', status);
+    params.set('limit', String(limit));
+    params.set('offset', String(offset));
+    const payload = await request<{ invoices?: Invoice[]; offset?: number; has_more?: boolean } | null>(
+      `/api/billing/invoices?${params.toString()}`,
+    );
     const invoices = payload?.invoices;
-    return Array.isArray(invoices) ? invoices : [];
+    return {
+      items: Array.isArray(invoices) ? invoices : [],
+      offset: typeof payload?.offset === 'number' ? payload.offset : offset,
+      hasMore: payload?.has_more === true,
+    };
   },
 
   getInvoice: (id: string) => request<Invoice>(`/api/billing/invoices/${encodeURIComponent(id)}`),

@@ -145,6 +145,84 @@ describe('VMBackupsCard', () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 
+  it('offers the cluster nodes, defaults to the holder and restores on the chosen peer', async () => {
+    const calls = mockFetch((call) => {
+      if (call.url === '/api/cluster/nodes') {
+        return respond(200, {
+          nodes: [
+            { node_id: 'node-a', reachable: true, arch: 'x86_64' },
+            { node_id: 'node-b', reachable: true, arch: 'x86_64' },
+            { node_id: 'node-c', reachable: false, arch: 'x86_64' },
+          ],
+        });
+      }
+      if (call.url.endsWith('/restore')) {
+        return respond(201, { id: 'new-vm', name: 'web-01-restore', state: 'running', node_id: 'node-b', restored_from: completed.id });
+      }
+      return respond(200, { backups: [completed] });
+    });
+    const { container } = render(<VMBackupsCard vmId={VM_ID} canOperate />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Restore backup from/ }));
+
+    const dialog = screen.getByRole('dialog');
+    const select = within(dialog).getByLabelText('Restore on node');
+    expect(select).toHaveValue('node-a');
+    expect(await within(dialog).findByRole('option', { name: 'node-b' })).toBeEnabled();
+    expect(within(dialog).getByRole('option', { name: 'node-a (holds the backup)' })).toBeEnabled();
+    expect(within(dialog).getByRole('option', { name: 'node-c (unreachable)' })).toBeDisabled();
+    expect(within(dialog).getByText(/created on node-a, which holds the backup file/)).toBeInTheDocument();
+    expect(await axe(container)).toHaveNoViolations();
+
+    fireEvent.change(select, { target: { value: 'node-b' } });
+    expect(within(dialog).getByText(/copied from node-a to node-b, checked against its SHA-256/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Restore' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    const restore = calls.find((c) => c.url.endsWith('/restore'));
+    expect(JSON.parse(restore?.body ?? '{}')).toEqual({ name: 'web-01-restore', node_id: 'node-b' });
+  });
+
+  it('keeps the dialog open with the transfer error when the peer restore fails', async () => {
+    const transferError =
+      'restore on node node-b failed (502 Bad Gateway): backup transfer failed verification: sha256 0f00, expected ab12';
+    mockFetch((call) => {
+      if (call.url === '/api/cluster/nodes') {
+        return respond(200, { nodes: [{ node_id: 'node-a', reachable: true }, { node_id: 'node-b', reachable: true }] });
+      }
+      if (call.url.endsWith('/restore')) return respond(502, { error: transferError });
+      return respond(200, { backups: [completed] });
+    });
+    const { container } = render(<VMBackupsCard vmId={VM_ID} canOperate />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Restore backup from/ }));
+    const dialog = screen.getByRole('dialog');
+    await within(dialog).findByRole('option', { name: 'node-b' });
+    fireEvent.change(within(dialog).getByLabelText('Restore on node'), { target: { value: 'node-b' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Restore' }));
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(transferError);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Restore' })).toBeEnabled();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('still restores on the holder when the node list cannot be loaded', async () => {
+    const calls = mockFetch((call) => {
+      if (call.url === '/api/cluster/nodes') return respond(503, { error: 'cluster inventory unavailable' });
+      if (call.url.endsWith('/restore')) {
+        return respond(201, { id: 'new-vm', name: 'web-01-restore', state: 'running', node_id: 'node-a', restored_from: completed.id });
+      }
+      return respond(200, { backups: [completed] });
+    });
+    render(<VMBackupsCard vmId={VM_ID} canOperate />);
+    fireEvent.click(await screen.findByRole('button', { name: /^Restore backup from/ }));
+    const dialog = screen.getByRole('dialog');
+    expect(await within(dialog).findByText(/Other nodes could not be listed: cluster inventory unavailable/)).toBeInTheDocument();
+    expect(within(dialog).getAllByRole('option')).toHaveLength(1);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Restore' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(JSON.parse(calls.find((c) => c.url.endsWith('/restore'))?.body ?? '{}')).toEqual({ name: 'web-01-restore' });
+  });
+
   it('deletes a backup after confirmation', async () => {
     let deleted = false;
     const calls = mockFetch((call) => {

@@ -21,7 +21,7 @@ function formatGiB(size: number) {
 }
 
 export default function StorageManagementUI() {
-  const { volumes, loading, error, creating, changingTier, createVolume, changeVolumeTier } = useVolumes();
+  const { volumes, restricted, loading, error, creating, changingTier, createVolume, changeVolumeTier } = useVolumes();
   const [formState, setFormState] = useState({
     name: '',
     size: '100',
@@ -74,8 +74,8 @@ export default function StorageManagementUI() {
       </div>
 
       {error && (
-        <Alert variant="destructive">
-          <AlertTitle>Storage surface unavailable</AlertTitle>
+        <Alert variant={restricted ? 'default' : 'destructive'}>
+          <AlertTitle>{restricted ? 'Administrators only' : 'Storage surface unavailable'}</AlertTitle>
           <AlertDescription>{error}</AlertDescription>
         </Alert>
       )}

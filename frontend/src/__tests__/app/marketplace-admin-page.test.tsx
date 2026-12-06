@@ -141,10 +141,10 @@ function adminFetch(calls: Call[]) {
     const method = init.method ?? 'GET';
     calls.push({ url, method, body: init.body ? JSON.parse(String(init.body)) : undefined });
     if (url.endsWith('/admin/stats')) return jsonResponse(stats);
-    if (url.endsWith('/marketplace/operators')) return jsonResponse({ operators });
+    if (url.includes('/marketplace/operators?')) return jsonResponse({ operators, offset: 0, has_more: false });
     if (url.endsWith('/marketplace/nodes')) return jsonResponse({ nodes });
     if (url.endsWith('/nodes/fab-a')) return jsonResponse({ node_id: 'fab-a', operator_organization_id: 'org-1' });
-    if (url.endsWith('/marketplace/payouts')) return jsonResponse({ payouts });
+    if (url.includes('/marketplace/payouts?')) return jsonResponse({ payouts, offset: 0, has_more: false });
     if (url.endsWith('/payouts/payout-1/pay')) return jsonResponse({ ...payouts[0], status: 'paid' });
     return jsonResponse({});
   }) as unknown as typeof fetch;
@@ -209,6 +209,43 @@ describe('AdminMarketplacePage', () => {
         body: { reference: 'SEPA-42' },
       }),
     );
+  });
+
+  it('pages the operators table with Load more while node pickers read every operator', async () => {
+    const second = { ...operators[0], organization_id: 'org-2', display_name: 'Beta Racks' };
+    const all = [operators[0], second];
+    const calls: Call[] = [];
+    const base = adminFetch(calls);
+    global.fetch = jest.fn(async (url: string, init: RequestInit = {}) => {
+      if (url.includes('/marketplace/operators?')) {
+        calls.push({ url, method: 'GET', body: undefined });
+        const params = new URL(url).searchParams;
+        const offset = Number(params.get('offset'));
+        // The table asks for 50 a page; the fake serves one. The picker asks for 500 and gets all.
+        const size = params.get('limit') === '500' ? all.length : 1;
+        return jsonResponse({ operators: all.slice(offset, offset + size), offset, has_more: offset + size < all.length });
+      }
+      return base(url, init);
+    }) as unknown as typeof fetch;
+
+    renderPage();
+
+    expect(await screen.findByRole('switch', { name: 'Acme Compute active' })).toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: 'Beta Racks active' })).not.toBeInTheDocument();
+    // The node picker already lists both operators from its own full read.
+    await screen.findByRole('option', { name: 'Beta Racks' });
+
+    await userEvent.click(screen.getByRole('button', { name: 'Load more operators' }));
+
+    expect(await screen.findByRole('switch', { name: 'Beta Racks active' })).toBeInTheDocument();
+    expect(calls.map((c) => c.url).filter((u) => u.includes('/operators?'))).toEqual(
+      expect.arrayContaining([
+        'http://localhost:8090/api/marketplace/operators?limit=50&offset=0',
+        'http://localhost:8090/api/marketplace/operators?limit=50&offset=1',
+        'http://localhost:8090/api/marketplace/operators?limit=500&offset=0',
+      ]),
+    );
+    expect(screen.queryByRole('button', { name: 'Load more operators' })).not.toBeInTheDocument();
   });
 
   it('has no detectable accessibility violations', async () => {

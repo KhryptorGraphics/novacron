@@ -243,6 +243,45 @@ function listOf<T>(payload: Record<string, unknown> | null, key: string): T[] {
   return Array.isArray(value) ? (value as T[]) : [];
 }
 
+// The operators, offers, orders and payouts lists are paged: ?limit= (1..500,
+// server default 50) and ?offset=; each answer adds limit, offset, has_more.
+export const MARKETPLACE_PAGE_SIZE = 50;
+export const MARKETPLACE_PAGE_MAX = 500;
+
+export type ListPage<T> = {
+  items: T[];
+  offset: number;
+  hasMore: boolean;
+};
+
+function pageOf<T>(payload: Record<string, unknown> | null, key: string, offset: number): ListPage<T> {
+  return {
+    items: listOf<T>(payload, key),
+    offset: typeof payload?.offset === 'number' ? payload.offset : offset,
+    hasMore: payload?.has_more === true,
+  };
+}
+
+// pagedPath appends limit and offset to a path that may already carry a query.
+function pagedPath(path: string, offset: number, limit: number): string {
+  const separator = path.includes('?') ? '&' : '?';
+  return `${path}${separator}limit=${limit}&offset=${offset}`;
+}
+
+async function fetchPage<T>(path: string, key: string, offset: number, limit: number): Promise<ListPage<T>> {
+  return pageOf<T>(await request<Record<string, unknown> | null>(pagedPath(path, offset, limit)), key, offset);
+}
+
+// fetchAll walks every page of a list (for pickers that need the whole set).
+async function fetchAll<T>(path: string, key: string): Promise<T[]> {
+  const all: T[] = [];
+  for (;;) {
+    const page = await fetchPage<T>(path, key, all.length, MARKETPLACE_PAGE_MAX);
+    all.push(...page.items);
+    if (!page.hasMore || page.items.length === 0) return all;
+  }
+}
+
 function post<T>(path: string, body?: unknown): Promise<T> {
   return request<T>(path, {
     method: 'POST',
@@ -290,8 +329,10 @@ export const marketplaceApi = {
     }
   },
   updateOperatorProfile: (body: OperatorInput) => put<MarketplaceOperator>(`${BASE}/operators/me`, body),
-  listOperators: async (): Promise<MarketplaceOperator[]> =>
-    listOf<MarketplaceOperator>(await request<Record<string, unknown> | null>(`${BASE}/operators`), 'operators'),
+  listOperators: (offset = 0, limit = MARKETPLACE_PAGE_SIZE) =>
+    fetchPage<MarketplaceOperator>(`${BASE}/operators`, 'operators', offset, limit),
+  // listAllOperators reads every page (node assignment and payout lookups need the whole set).
+  listAllOperators: () => fetchAll<MarketplaceOperator>(`${BASE}/operators`, 'operators'),
   setOperatorStatus: (orgId: string, status: OperatorStatus) =>
     put<MarketplaceOperator>(`${BASE}/operators/${id(orgId)}/status`, { status }),
 
@@ -302,8 +343,8 @@ export const marketplaceApi = {
     put<unknown>(`${BASE}/nodes/${id(nodeId)}`, { operator_organization_id: operatorOrganizationId }),
 
   // Offers
-  listOffers: async (filter: OfferFilter = {}): Promise<Offer[]> =>
-    listOf<Offer>(await request<Record<string, unknown> | null>(`${BASE}/offers${offerQuery(filter)}`), 'offers'),
+  listOffers: (filter: OfferFilter = {}, offset = 0, limit = MARKETPLACE_PAGE_SIZE) =>
+    fetchPage<Offer>(`${BASE}/offers${offerQuery(filter)}`, 'offers', offset, limit),
   getOffer: (offerId: string) => request<Offer>(`${BASE}/offers/${id(offerId)}`),
   createOffer: (body: OfferInput) => post<Offer>(`${BASE}/offers`, body),
   updateOffer: (offerId: string, body: OfferUpdate) => put<Offer>(`${BASE}/offers/${id(offerId)}`, body),
@@ -312,8 +353,8 @@ export const marketplaceApi = {
 
   // Orders
   createOrder: (body: OrderInput) => post<Order>(`${BASE}/orders`, body),
-  listOrders: async (role: OrderRole = 'buyer'): Promise<Order[]> =>
-    listOf<Order>(await request<Record<string, unknown> | null>(`${BASE}/orders?role=${role}`), 'orders'),
+  listOrders: (role: OrderRole = 'buyer', offset = 0, limit = MARKETPLACE_PAGE_SIZE) =>
+    fetchPage<Order>(`${BASE}/orders?role=${role}`, 'orders', offset, limit),
   getOrder: (orderId: string) => request<Order>(`${BASE}/orders/${id(orderId)}`),
   stopOrder: (orderId: string) => post<Order>(`${BASE}/orders/${id(orderId)}/stop`),
   startOrder: (orderId: string) => post<Order>(`${BASE}/orders/${id(orderId)}/start`),
@@ -324,28 +365,13 @@ export const marketplaceApi = {
   // Payouts and earnings
   generatePayouts: async (): Promise<Payout[]> =>
     listOf<Payout>(await post<Record<string, unknown> | null>(`${BASE}/payouts/generate`), 'payouts'),
-  listPayouts: async (): Promise<Payout[]> =>
-    listOf<Payout>(await request<Record<string, unknown> | null>(`${BASE}/payouts`), 'payouts'),
+  listPayouts: (offset = 0, limit = MARKETPLACE_PAGE_SIZE) =>
+    fetchPage<Payout>(`${BASE}/payouts`, 'payouts', offset, limit),
   payPayout: (payoutId: string, reference?: string) =>
     post<Payout>(`${BASE}/payouts/${id(payoutId)}/pay`, reference ? { reference } : {}),
   getEarnings: () => request<Earnings>(`${BASE}/earnings`),
   getAdminStats: () => request<AdminStats>(`${BASE}/admin/stats`),
 };
-
-// Role checks only decide which controls are shown; every permission is
-// enforced by the server routes. Same accessor as the billing page.
-function callerRoles(): string[] {
-  const user = authService.getCurrentUser();
-  return [user?.role, ...(user?.roles ?? [])].filter((r): r is string => typeof r === 'string');
-}
-
-export function isAdminRole(): boolean {
-  return callerRoles().some((r) => r === 'admin' || r === 'super-admin');
-}
-
-export function isOperatorRole(): boolean {
-  return callerRoles().some((r) => r === 'operator' || r === 'admin' || r === 'super-admin');
-}
 
 // formatCents renders an integer-cents money value as USD.
 export function formatCents(cents: number | null | undefined): string {

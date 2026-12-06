@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Button } from '@/components/ui/button';
@@ -19,6 +19,7 @@ import {
   validateRegistrationStep,
   validateEmail,
   debounce,
+  describeRegistrationError,
   RegistrationData
 } from '@/lib/validation';
 import { authService } from '@/lib/auth';
@@ -74,31 +75,35 @@ export function RegistrationWizard({ onComplete }: RegistrationWizardProps) {
     return steps;
   };
   
-  // Email availability check
-  const checkEmailAvailability = debounce(async (email: string) => {
-    if (!email || !validateEmail(email).isValid) {
-      setEmailAvailable(null);
-      return;
-    }
-    
-    setCheckingEmail(true);
-    try {
-      const result = await authService.checkEmailAvailability(email);
-      setEmailAvailable(result.available);
-    } catch (error) {
-      console.error('Error checking email:', error);
-      // Fallback for demo - check if email contains "taken"
-      setEmailAvailable(!email.includes('taken'));
-    } finally {
-      setCheckingEmail(false);
-    }
-  }, 500);
-  
+  // Email availability check. Memoised so one debounced instance spans every
+  // keystroke; a fresh debounce per render would fire once per keystroke.
+  const checkEmailAvailability = useMemo(
+    () =>
+      debounce(async (email: string) => {
+        if (!email || !validateEmail(email).isValid) {
+          setEmailAvailable(null);
+          return;
+        }
+
+        setCheckingEmail(true);
+        try {
+          const result = await authService.checkEmailAvailability(email);
+          setEmailAvailable(result.available);
+        } catch {
+          // Availability unknown: the server re-checks on submit.
+          setEmailAvailable(null);
+        } finally {
+          setCheckingEmail(false);
+        }
+      }, 500),
+    [],
+  );
+
   useEffect(() => {
     if (formData.email) {
       checkEmailAvailability(formData.email);
     }
-  }, [formData.email]);
+  }, [formData.email, checkEmailAvailability]);
 
   useEffect(() => {
     if (registrationFlow !== 'success') {
@@ -145,8 +150,7 @@ export function RegistrationWizard({ onComplete }: RegistrationWizardProps) {
           finishRegistration();
         }
       } catch (error) {
-        console.error('Registration error:', error);
-        setErrors(['Registration failed. Please try again.']);
+        setErrors([describeRegistrationError(error)]);
       } finally {
         setIsLoading(false);
       }

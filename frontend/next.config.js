@@ -1,16 +1,11 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  // Image optimization
+  // No remote image hosts: /_next/image only optimises files under public/,
+  // so it cannot be used to make this server fetch arbitrary URLs.
   images: {
-    remotePatterns: [
-      {
-        protocol: 'https',
-        hostname: '**',
-      },
-    ],
+    remotePatterns: [],
   },
 
-  // Basic redirects
   async redirects() {
     return [
       {
@@ -26,42 +21,45 @@ const nextConfig = {
     ];
   },
 
-  // Basic optimizations
+  // The Content-Security-Policy carries a per-request nonce and is set in
+  // src/middleware.ts; these headers are static.
+  async headers() {
+    return [
+      {
+        source: '/:path*',
+        headers: [
+          { key: 'X-Frame-Options', value: 'DENY' },
+          { key: 'X-Content-Type-Options', value: 'nosniff' },
+          { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+          { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=(), payment=()' },
+          { key: 'Cross-Origin-Opener-Policy', value: 'same-origin' },
+        ],
+      },
+    ];
+  },
+
+  // docker/frontend.Dockerfile ships .next/standalone (server.js plus only
+  // the traced runtime dependencies) instead of the whole node_modules tree.
+  output: 'standalone',
+  // Trace from this directory: a lockfile further up (the repo root) would
+  // otherwise nest server.js under that path inside .next/standalone.
+  outputFileTracingRoot: __dirname,
+
   poweredByHeader: false,
   reactStrictMode: true,
-  swcMinify: false, // Disable SWC to avoid crashes
   trailingSlash: false,
 
-  // ESLint configuration
+  // `npm run lint` and `npx tsc --noEmit` are separate CI gates; the build
+  // fails on a type or lint error as well rather than shipping it.
   eslint: {
-    // Warning: This allows production builds to complete even with ESLint errors
-    ignoreDuringBuilds: true,
+    ignoreDuringBuilds: false,
   },
-
-  // TypeScript configuration
   typescript: {
-    // Warning: This allows production builds to complete even with TypeScript errors
-    ignoreBuildErrors: true,
+    ignoreBuildErrors: false,
   },
 
-  // PRODUCTION FIX: Disable static optimization to bypass SSR errors
-  // This makes the build succeed by skipping pre-rendering
-  experimental: {
-    // Force dynamic rendering for all routes
-    isrMemoryCacheSize: 0,
-  },
-
-  // Skip static page generation
-  generateBuildId: async () => {
-    return 'build-' + Date.now()
-  },
-
-  // Runtime environment variables - these take precedence over build-time
-  // NEXT_PUBLIC_* vars when running in a Node.js server context (not static export)
-  runtimeEnv: {
-    NEXT_PUBLIC_API_URL: process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8090',
-    NEXT_PUBLIC_WS_URL: process.env.NEXT_PUBLIC_WS_URL || 'ws://localhost:8091',
-  },
+  // The API origin is NEXT_PUBLIC_API_URL, inlined at build time; unset means
+  // same origin (src/lib/api/origin.ts).
 };
 
 module.exports = nextConfig;

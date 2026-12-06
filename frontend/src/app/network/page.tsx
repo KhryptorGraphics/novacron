@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link2, Loader2, Network, Plus, Trash2, Unplug } from 'lucide-react';
 
 import AuthGuard from '@/components/auth/AuthGuard';
@@ -80,9 +80,14 @@ export default function NetworkPage() {
   const [networkForm, setNetworkForm] = useState(emptyNetworkForm);
   const [interfaceForm, setInterfaceForm] = useState(emptyInterfaceForm);
   const [saving, setSaving] = useState(false);
-  const { items: vms } = useVMs({ page: 1, pageSize: 50 });
+  const { items: vms } = useVMs({ limit: 50 });
 
-  const loadNetworkState = async () => {
+  // Key the reload on the VM ids, not the array: useVMs returns a new array
+  // each render, and the same count can hide a different set of VMs.
+  const vmIdsKey = vms.map((vm) => vm.id).join(',');
+
+  const loadNetworkState = useCallback(async () => {
+    const vmIds = vmIdsKey ? vmIdsKey.split(',') : [];
     setLoading(true);
     setError(null);
 
@@ -90,13 +95,13 @@ export default function NetworkPage() {
       const networkList = await networkApi.listNetworks();
       setNetworks(networkList);
 
-      if (vms.length > 0) {
+      if (vmIds.length > 0) {
         const interfaceEntries = await Promise.all(
-          vms.map(async (vm) => {
+          vmIds.map(async (vmId) => {
             try {
-              return [vm.id, await networkApi.listVmInterfaces(vm.id)] as const;
+              return [vmId, await networkApi.listVmInterfaces(vmId)] as const;
             } catch {
-              return [vm.id, []] as const;
+              return [vmId, []] as const;
             }
           }),
         );
@@ -112,11 +117,11 @@ export default function NetworkPage() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [vmIdsKey]);
 
   useEffect(() => {
     void loadNetworkState();
-  }, [vms.length]);
+  }, [loadNetworkState]);
 
   const stats = useMemo(() => {
     const interfaceCount = Object.values(interfacesByVm).reduce((sum, current) => sum + current.length, 0);

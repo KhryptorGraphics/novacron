@@ -1,13 +1,15 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useCallback, useState, useEffect } from 'react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Icons } from '@/components/ui/icons';
 import { useToast } from '@/components/ui/use-toast';
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Badge } from '@/components/ui/badge';
-import { authService } from '@/lib/auth';
+import { authService, type TwoFactorStepUp } from '@/lib/auth';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 
 interface TwoFactorStatus {
   enabled: boolean;
@@ -20,19 +22,16 @@ interface TwoFactorStatus {
 export default function TwoFactorSettings() {
   const [status, setStatus] = useState<TwoFactorStatus>({ enabled: false, backup_codes_remaining: 0 });
   const [isLoading, setIsLoading] = useState(true);
-  const [_disableCode, setDisableCode] = useState('');
+  const [stepUp, setStepUp] = useState<TwoFactorStepUp>({ password: '', code: '', isBackupCode: false });
+  const [stepUpAction, setStepUpAction] = useState<'disable' | 'regenerate' | null>(null);
+  const [stepUpError, setStepUpError] = useState<string | null>(null);
   const [isDisabling, setIsDisabling] = useState(false);
   const [newBackupCodes, setNewBackupCodes] = useState<string[]>([]);
   const [isGeneratingCodes, setIsGeneratingCodes] = useState(false);
-  const [showDisableDialog, setShowDisableDialog] = useState(false);
   const [showBackupCodesDialog, setShowBackupCodesDialog] = useState(false);
   const { toast } = useToast();
 
-  useEffect(() => {
-    void loadStatus();
-  }, []);
-
-  const loadStatus = async () => {
+  const loadStatus = useCallback(async () => {
     try {
       setIsLoading(true);
       const statusData = await authService.get2FAStatus();
@@ -47,13 +46,29 @@ export default function TwoFactorSettings() {
     } finally {
       setIsLoading(false);
     }
+  }, [toast]);
+
+  useEffect(() => {
+    void loadStatus();
+  }, [loadStatus]);
+
+  const openStepUp = (action: 'disable' | 'regenerate') => {
+    setStepUp({ password: '', code: '', isBackupCode: false });
+    setStepUpError(null);
+    setStepUpAction(action);
+  };
+
+  const closeStepUp = () => {
+    setStepUpAction(null);
+    setStepUp({ password: '', code: '', isBackupCode: false });
+    setStepUpError(null);
   };
 
   const handleDisable2FA = async () => {
     setIsDisabling(true);
 
     try {
-      await authService.disable2FA();
+      await authService.disable2FA(stepUp);
 
       toast({
         title: 'Two-Factor Authentication Disabled',
@@ -61,16 +76,9 @@ export default function TwoFactorSettings() {
       });
 
       setStatus({ enabled: false, backup_codes_remaining: 0 });
-      setShowDisableDialog(false);
-      setDisableCode('');
+      closeStepUp();
     } catch (error) {
-      console.error('Failed to disable 2FA:', error);
-      const errorMessage = error instanceof Error ? error.message : 'Failed to disable 2FA. Please try again.';
-      toast({
-        title: 'Error',
-        description: errorMessage,
-        variant: 'destructive',
-      });
+      setStepUpError(error instanceof Error ? error.message : 'Failed to disable 2FA. Please try again.');
     } finally {
       setIsDisabling(false);
     }
@@ -80,8 +88,9 @@ export default function TwoFactorSettings() {
     setIsGeneratingCodes(true);
 
     try {
-      const response = await authService.generateBackupCodes();
+      const response = await authService.generateBackupCodes(stepUp);
       setNewBackupCodes(response.backup_codes);
+      closeStepUp();
       setShowBackupCodesDialog(true);
 
       // Refresh status to update backup codes count
@@ -92,12 +101,7 @@ export default function TwoFactorSettings() {
         description: 'Your old backup codes are no longer valid. Save the new ones safely.',
       });
     } catch (error) {
-      console.error('Failed to generate backup codes:', error);
-      toast({
-        title: 'Error',
-        description: 'Failed to generate new backup codes. Please try again.',
-        variant: 'destructive',
-      });
+      setStepUpError(error instanceof Error ? error.message : 'Failed to generate new backup codes. Please try again.');
     } finally {
       setIsGeneratingCodes(false);
     }
@@ -176,70 +180,82 @@ Keep these codes safe and secure!`;
             </Button>
           ) : (
             <div className="flex gap-2">
-              <Button
-                onClick={handleGenerateBackupCodes}
-                variant="outline"
-                disabled={isGeneratingCodes}
-              >
-                {isGeneratingCodes ? (
-                  <>
-                    <Icons.spinner className="mr-2 h-4 w-4 animate-spin" />
-                    Generating...
-                  </>
-                ) : (
-                  <>
-                    <Icons.refresh className="mr-2 h-4 w-4" />
-                    New Backup Codes
-                  </>
-                )}
+              <Button onClick={() => openStepUp('regenerate')} variant="outline" disabled={isGeneratingCodes}>
+                <Icons.refresh className="mr-2 h-4 w-4" />
+                New Backup Codes
+              </Button>
+              <Button variant="destructive" onClick={() => openStepUp('disable')} disabled={isDisabling}>
+                <Icons.x className="mr-2 h-4 w-4" />
+                Disable 2FA
               </Button>
 
-              <Dialog open={showDisableDialog} onOpenChange={setShowDisableDialog}>
-                <DialogTrigger asChild>
-                  <Button variant="destructive">
-                    <Icons.x className="mr-2 h-4 w-4" />
-                    Disable 2FA
-                  </Button>
-                </DialogTrigger>
+              <Dialog open={stepUpAction !== null} onOpenChange={(open) => (open ? undefined : closeStepUp())}>
                 <DialogContent>
                   <DialogHeader>
-                    <DialogTitle>Disable Two-Factor Authentication</DialogTitle>
+                    <DialogTitle>
+                      {stepUpAction === 'disable' ? 'Disable Two-Factor Authentication' : 'Generate New Backup Codes'}
+                    </DialogTitle>
                     <DialogDescription>
-                      This will remove the extra security layer from your account.
-                      Enter a verification code from your authenticator app to confirm.
+                      Confirm with your password and a code from your authenticator app (or one unused backup code).
+                      {stepUpAction === 'regenerate' ? ' Your current backup codes stop working.' : ''}
                     </DialogDescription>
                   </DialogHeader>
-
-                  <div className="space-y-2">
-                    <p className="text-sm text-gray-600">
-                      Are you sure you want to disable Two-Factor Authentication?
-                      This will remove the extra security layer from your account.
-                    </p>
-                  </div>
-
-                  <DialogFooter>
-                    <Button
-                      onClick={() => setShowDisableDialog(false)}
-                      variant="outline"
-                      disabled={isDisabling}
-                    >
-                      Cancel
-                    </Button>
-                    <Button
-                      onClick={handleDisable2FA}
-                      variant="destructive"
-                      disabled={isDisabling}
-                    >
-                      {isDisabling ? (
-                        <>
-                          <Icons.spinner className="mr-2 h-4 w-4 animate-spin" />
-                          Disabling...
-                        </>
-                      ) : (
-                        'Disable 2FA'
-                      )}
-                    </Button>
-                  </DialogFooter>
+                  <form
+                    className="space-y-4"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      void (stepUpAction === 'disable' ? handleDisable2FA() : handleGenerateBackupCodes());
+                    }}
+                  >
+                    {stepUpError ? (
+                      <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+                        {stepUpError}
+                      </p>
+                    ) : null}
+                    <div className="space-y-2">
+                      <Label htmlFor="stepup-password">Password</Label>
+                      <Input
+                        id="stepup-password"
+                        type="password"
+                        autoComplete="current-password"
+                        value={stepUp.password}
+                        onChange={(event) => setStepUp({ ...stepUp, password: event.target.value })}
+                        required
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label htmlFor="stepup-code">{stepUp.isBackupCode ? 'Backup code' : 'Authenticator code'}</Label>
+                      <Input
+                        id="stepup-code"
+                        autoComplete="one-time-code"
+                        inputMode={stepUp.isBackupCode ? 'text' : 'numeric'}
+                        value={stepUp.code}
+                        onChange={(event) => setStepUp({ ...stepUp, code: event.target.value.trim() })}
+                        required
+                      />
+                    </div>
+                    <label className="flex items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(stepUp.isBackupCode)}
+                        onChange={(event) => setStepUp({ ...stepUp, isBackupCode: event.target.checked })}
+                      />
+                      Use a backup code instead
+                    </label>
+                    <DialogFooter>
+                      <Button type="button" onClick={closeStepUp} variant="outline" disabled={isDisabling || isGeneratingCodes}>
+                        Cancel
+                      </Button>
+                      <Button
+                        type="submit"
+                        variant={stepUpAction === 'disable' ? 'destructive' : 'default'}
+                        disabled={isDisabling || isGeneratingCodes || !stepUp.password || !stepUp.code}
+                      >
+                        {isDisabling || isGeneratingCodes ? <Icons.spinner className="mr-2 h-4 w-4 animate-spin" /> : null}
+                        {stepUpAction === 'disable' ? 'Disable 2FA' : 'Generate codes'}
+                      </Button>
+                    </DialogFooter>
+                  </form>
                 </DialogContent>
               </Dialog>
             </div>

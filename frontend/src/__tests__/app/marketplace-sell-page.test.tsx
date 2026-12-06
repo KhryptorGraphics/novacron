@@ -17,10 +17,12 @@ jest.mock('next/navigation', () => ({
   usePathname: () => '/marketplace/sell',
 }));
 
+let mockRole = 'operator';
+
 jest.mock('@/lib/auth', () => ({
   authService: {
     getToken: () => 'test-token',
-    getCurrentUser: () => ({ role: 'operator', roles: [] }),
+    getCurrentUser: () => ({ role: mockRole, roles: [] }),
   },
 }));
 
@@ -119,7 +121,7 @@ function sellFetch(calls: Call[], registered: boolean) {
     if (url.includes('/offers?')) return jsonResponse({ offers: [offer] });
     if (url.endsWith('/offers/offer-1/status')) return jsonResponse({ ...offer, status: 'paused' });
     if (url.endsWith('/earnings')) return jsonResponse(earnings);
-    if (url.endsWith('/payouts')) return jsonResponse({ payouts: [payout] });
+    if (url.includes('/payouts?')) return jsonResponse({ payouts: [payout], limit: 50, offset: 0, has_more: false });
     if (url.endsWith('/nodes')) {
       return jsonResponse({
         nodes: [
@@ -154,6 +156,24 @@ function renderPage() {
 }
 
 describe('MarketplaceSellPage', () => {
+  beforeEach(() => {
+    mockRole = 'operator';
+  });
+
+  it('tells a viewer that selling needs the operator role, without asking the server', async () => {
+    mockRole = 'viewer';
+    const calls: Call[] = [];
+    global.fetch = sellFetch(calls, false);
+
+    const { container } = renderPage();
+
+    expect(screen.getByText('Selling needs the operator role')).toBeInTheDocument();
+    expect(screen.queryByText(/could not be loaded/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Browse the marketplace' })).toHaveAttribute('href', '/marketplace');
+    expect(calls).toEqual([]);
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
   it('offers the registration form when the profile request answers 404', async () => {
     const calls: Call[] = [];
     global.fetch = sellFetch(calls, false);

@@ -26,11 +26,11 @@ jest.mock('@/lib/api/admin', () => ({
       list: jest.fn().mockResolvedValue({
         users: [
           {
-            id: 1,
+            id: '7f9c1b9e-0000-4000-8000-000000000001',
             username: 'alice',
             email: 'alice@novacron.test',
             role: 'admin',
-            active: true,
+            status: 'active',
             created_at: '2026-04-18T00:00:00Z',
             updated_at: '2026-04-18T00:00:00Z',
           },

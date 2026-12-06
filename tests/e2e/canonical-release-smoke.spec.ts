@@ -9,13 +9,16 @@ type CanonicalVm = {
   updated_at: string;
 };
 
+// Mirrors CanonicalNetwork in frontend/src/lib/api/networks.ts (GET /api/v1/networks).
 type CanonicalNetwork = {
   id: string;
   name: string;
-  type: string;
-  subnet: string;
-  gateway?: string;
-  status: string;
+  bridge: string;
+  cidr: string;
+  gateway?: string | null;
+  vlan_id?: number | null;
+  mtu: number;
+  vm_count: number;
   created_at: string;
   updated_at: string;
 };
@@ -85,6 +88,16 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
   const now = '2026-04-18T00:00:00Z';
   const token = makeAdminToken();
   let complianceChecks = 0;
+  // Every API call the pages make must have a mock that mirrors the server
+  // contract; an unmocked call means the spec drifted from the app.
+  const unhandledRoutes = new Set<string>();
+  const browserErrors: string[] = [];
+  page.on('console', (message) => {
+    if (message.type() === 'error') {
+      browserErrors.push(`console: ${message.text()}`);
+    }
+  });
+  page.on('pageerror', (error) => browserErrors.push(`pageerror: ${error.message}`));
 
   const vms: CanonicalVm[] = [
     {
@@ -109,10 +122,11 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
     {
       id: 'net-1',
       name: 'Production',
-      type: 'bridged',
-      subnet: '192.168.10.0/24',
+      bridge: 'ncbr-net1',
+      cidr: '192.168.10.0/24',
       gateway: '192.168.10.1',
-      status: 'active',
+      mtu: 1500,
+      vm_count: 1,
       created_at: now,
       updated_at: now,
     },
@@ -162,6 +176,44 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
       updatedAt: now,
     },
   ];
+
+  // Mirrors CurrentUserResponse in backend/cmd/api-server/auth_session.go: one
+  // admitted, selected membership in the local fabric cluster.
+  const localCluster = { id: 'local', name: 'local', currentNodeCount: 2 };
+  const admission = {
+    admitted: true,
+    state: 'active',
+    clusterId: 'local',
+    role: 'admin',
+    source: 'local-fabric',
+    admittedAt: now,
+    tenantId: 'default',
+    selected: true,
+    cluster: localCluster,
+  };
+  const currentSession = {
+    user: {
+      id: 'admin-1',
+      email: 'admin@novacron.dev',
+      firstName: 'Release',
+      lastName: 'Admin',
+      role: 'admin',
+      roles: ['admin'],
+      status: 'active',
+      tenantId: 'default',
+      two_factor_enabled: false,
+    },
+    admission,
+    memberships: [admission],
+    selectedCluster: localCluster,
+    session: {
+      id: 'session-1',
+      expiresAt: '2099-01-01T00:00:00Z',
+      createdAt: now,
+      lastAccessedAt: now,
+      selectedClusterId: 'local',
+    },
+  };
 
   await page.addInitScript((seedToken) => {
     window.localStorage.setItem('novacron_token', seedToken);
@@ -227,12 +279,21 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
       return;
     }
 
+    // The app restores its session from /api/auth/me on every load
+    // (AuthProvider -> authService.restoreSession); without an answer here
+    // AuthGuard sends the browser to /auth/login.
+    if (path === '/api/auth/me' && method === 'GET') {
+      await fulfillJson(currentSession);
+      return;
+    }
+
+    // GET /api/v1/vms is paged (backend/cmd/api-server/vm_list.go):
+    // {vms, limit, offset, has_more}, ?limit= default 100 (max 1000), ?offset=.
     if (path === '/api/v1/vms' && method === 'GET') {
-      await fulfillJson({
-        data: vms,
-        error: null,
-        pagination: { page: 1, pageSize: 50, total: vms.length, totalPages: 1 },
-      });
+      const limit = Number(url.searchParams.get('limit') ?? 100);
+      const offset = Number(url.searchParams.get('offset') ?? 0);
+      const page = vms.slice(offset, offset + limit);
+      await fulfillJson({ vms: page, limit, offset, has_more: offset + page.length < vms.length });
       return;
     }
 
@@ -244,7 +305,8 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
         vm.state = action === 'start' ? 'running' : 'stopped';
         vm.updated_at = now;
       }
-      await fulfillJson({ data: vm, error: null });
+      // The power routes answer {id, state} (backend/cmd/api-server).
+      await fulfillJson({ id: vmId, state: vm?.state ?? 'unknown' });
       return;
     }
 
@@ -301,10 +363,11 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
       const createdNetwork: CanonicalNetwork = {
         id: `net-${networks.length + 1}`,
         name: String(payload.name),
-        type: String(payload.type),
-        subnet: String(payload.subnet),
-        gateway: typeof payload.gateway === 'string' ? payload.gateway : undefined,
-        status: 'active',
+        bridge: `ncbr-net${networks.length + 1}`,
+        cidr: String(payload.cidr),
+        gateway: typeof payload.gateway === 'string' ? payload.gateway : null,
+        mtu: typeof payload.mtu === 'number' ? payload.mtu : 1500,
+        vm_count: 0,
         created_at: now,
         updated_at: now,
       };
@@ -317,10 +380,8 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
     if (networkIdMatch && method === 'DELETE') {
       const [, networkId] = networkIdMatch;
       const index = networks.findIndex((entry) => entry.id === networkId);
-      if (index >= 0) {
-        networks.splice(index, 1);
-      }
-      await route.fulfill({ status: 204, body: '' });
+      const [removed] = index >= 0 ? networks.splice(index, 1) : [];
+      await fulfillJson({ id: networkId, name: removed?.name ?? '', status: 'deleted' });
       return;
     }
 
@@ -547,6 +608,13 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
       return;
     }
 
+    // Get2FAStatus in backend/api/security/handlers.go for a user without 2FA.
+    if (path === '/api/auth/2fa/status' && method === 'GET') {
+      await fulfillJson({ enabled: false, setup: false });
+      return;
+    }
+
+    unhandledRoutes.add(`${method} ${path}`);
     await fulfillJson({ error: `Unhandled route for ${method} ${path}` }, 500);
   });
 
@@ -586,8 +654,8 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
   await expect(page.getByText('Production', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Add Network' }).click();
   await page.getByLabel('Name').fill('Staging');
-  await page.getByLabel('Subnet').fill('10.10.0.0/24');
-  await page.getByLabel('Gateway').fill('10.10.0.1');
+  await page.getByLabel('CIDR').fill('10.10.0.0/24');
+  await page.getByLabel('Gateway (optional)').fill('10.10.0.1');
   await page.getByRole('button', { name: 'Create Network' }).click();
   await expect(page.getByText('Staging', { exact: true })).toBeVisible();
 
@@ -606,4 +674,7 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
 
   await page.goto('/admin');
   await expect(page.getByRole('heading', { name: 'Admin Dashboard' })).toBeVisible();
+
+  expect([...unhandledRoutes].sort()).toEqual([]);
+  expect(browserErrors).toEqual([]);
 });

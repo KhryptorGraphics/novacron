@@ -5,6 +5,10 @@ import { buildApiUrl } from '@/lib/api/origin';
 
 type RawRecord = Record<string, any>;
 
+// Every /api/security/* route is limited to admin/super-admin (403 for everyone
+// else); the hooks skip the requests for other roles and show this instead.
+export const SECURITY_ADMIN_ONLY = 'Security posture and compliance data are limited to administrators.';
+
 export class UnsupportedSecurityFeatureError extends Error {
   readonly code = 'UNSUPPORTED_SECURITY_FEATURE';
 
@@ -317,14 +321,19 @@ class SecurityAPIService {
         if (response.status === 501) {
           unsupportedSecurityFeature('This security capability is not available on the canonical server.');
         }
+        if (response.status === 403) {
+          throw new Error(SECURITY_ADMIN_ONLY);
+        }
 
-        throw new Error(`HTTP error! status: ${response.status}`);
+        throw new Error(`Security request failed with status ${response.status}`);
       }
 
       const data = await response.json();
       return data;
     } catch (error) {
-      console.error(`Security API request failed for ${endpoint}:`, error);
+      console.error(
+        `Security API request failed for ${endpoint}: ${error instanceof Error ? error.message : String(error)}`,
+      );
       throw error;
     }
   }

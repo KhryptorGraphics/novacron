@@ -143,7 +143,7 @@ export default function AdminDashboard() {
   };
 
   const handleLogout = () => {
-    logout();
+    void logout();
     toast({ title: 'Logged out' });
   };
 
@@ -179,7 +179,7 @@ export default function AdminDashboard() {
       <div className="min-h-screen bg-gray-50 dark:bg-gray-900">
         <SkipToMain />
         <MobileNavigation user={navigationUser} onLogout={handleLogout} />
-        <DesktopSidebar user={navigationUser} collapsed={sidebarCollapsed} onCollapse={setSidebarCollapsed} />
+        <DesktopSidebar user={navigationUser} collapsed={sidebarCollapsed} onCollapse={setSidebarCollapsed} onLogout={handleLogout} />
 
         <main
           id="main-content"

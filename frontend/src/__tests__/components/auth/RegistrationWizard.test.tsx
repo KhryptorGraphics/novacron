@@ -241,9 +241,31 @@ describe('RegistrationWizard', () => {
     const completeButton = screen.getByRole('button', { name: /complete registration/i });
     await user.click(completeButton);
 
+    // The server's own message is shown, not a generic "try again".
     await waitFor(() => {
-      expect(screen.getByText('Registration failed. Please try again.')).toBeInTheDocument();
+      expect(screen.getByText('Registration failed')).toBeInTheDocument();
     });
+  });
+
+  it('explains that self-registration is disabled when the server answers 403', async () => {
+    mockOnComplete.mockRejectedValueOnce(new Error('registration is disabled'));
+
+    render(<RegistrationWizard onComplete={mockOnComplete} />);
+
+    await user.click(screen.getByLabelText('Personal Account'));
+    await user.click(screen.getByRole('button', { name: /next/i }));
+    await user.type(screen.getByLabelText('First Name *'), 'John');
+    await user.type(screen.getByLabelText('Last Name *'), 'Doe');
+    await user.type(screen.getByLabelText('Email Address *'), 'john@test.local');
+    await user.click(screen.getByRole('button', { name: /next/i }));
+    await user.type(screen.getByLabelText('Password *'), 'SecurePassword123!');
+    await user.type(screen.getByLabelText('Confirm Password *'), 'SecurePassword123!');
+    await user.click(screen.getByLabelText(/I accept the Terms of Service/));
+    await user.click(screen.getByRole('button', { name: /complete registration/i }));
+
+    expect(
+      await screen.findByText('Self-registration is disabled on this server. Ask an administrator to create your account.'),
+    ).toBeInTheDocument();
   });
 
   it('can navigate back through steps', async () => {

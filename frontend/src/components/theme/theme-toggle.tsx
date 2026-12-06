@@ -23,7 +23,7 @@ export function ThemeToggle() {
 
   if (!mounted) {
     return (
-      <Button variant="ghost" size="icon" disabled>
+      <Button variant="ghost" size="icon" disabled aria-label="Theme">
         <Sun className="h-5 w-5" />
       </Button>
     );
@@ -32,7 +32,7 @@ export function ThemeToggle() {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="ghost" size="icon" className="relative">
+        <Button variant="ghost" size="icon" className="relative" aria-label="Theme">
           <AnimatePresence mode="wait">
             {theme === 'light' && (
               <motion.div
@@ -112,6 +112,7 @@ export function CompactThemeToggle() {
       size="icon"
       onClick={toggleTheme}
       className="relative overflow-hidden"
+      aria-label={`Theme: ${theme ?? 'system'}`}
     >
       <AnimatePresence mode="wait">
         <motion.div

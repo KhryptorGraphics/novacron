@@ -13,8 +13,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Progress } from '@/components/ui/progress';
 import { buildApiV1Url } from '@/lib/api/origin';
 import { networkApi } from '@/lib/api/networks';
+import { SECURITY_ADMIN_ONLY } from '@/lib/api/security';
 import { useSecurityMetrics } from '@/hooks/useSecurity';
-import { useVolumes } from '@/hooks/useVolumes';
+import { VOLUMES_ADMIN_ONLY, useVolumes } from '@/hooks/useVolumes';
 import { useVMs } from '@/lib/api/hooks/useVMs';
 import { authService } from '@/lib/auth';
 
@@ -62,9 +63,11 @@ function MetricPanel({
 }
 
 export default function AnalyticsPage() {
-  const { items: vms, isLoading: vmsLoading } = useVMs({ page: 1, pageSize: 100 });
-  const { volumes, loading: volumesLoading } = useVolumes();
-  const { metrics: securityMetrics, loading: securityLoading } = useSecurityMetrics();
+  const { items: vms, isLoading: vmsLoading } = useVMs({ limit: 100 });
+  // Volumes and security are admin-only APIs; for other roles the hooks skip
+  // the request and the panels say so instead of spinning.
+  const { volumes, restricted: volumesRestricted, loading: volumesLoading } = useVolumes();
+  const { metrics: securityMetrics, restricted: securityRestricted, loading: securityLoading } = useSecurityMetrics();
   const [monitoring, setMonitoring] = useState<MonitoringSummary | null>(null);
   const [networkCount, setNetworkCount] = useState<number | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -165,14 +168,32 @@ export default function AnalyticsPage() {
           />
           <MetricPanel
             title="Storage"
-            value={volumesLoading ? '…' : `${storageSummary.totalVolumes} volumes`}
-            description={`${storageSummary.totalProvisioned.toLocaleString()} GiB provisioned.`}
+            value={volumesRestricted ? 'Admins only' : volumesLoading ? '…' : `${storageSummary.totalVolumes} volumes`}
+            description={
+              volumesRestricted ? VOLUMES_ADMIN_ONLY : `${storageSummary.totalProvisioned.toLocaleString()} GiB provisioned.`
+            }
             icon={<HardDrive className="h-4 w-4 text-muted-foreground" />}
           />
           <MetricPanel
             title="Security"
-            value={securityLoading || !securityMetrics ? '…' : `${securityMetrics.securityScore}%`}
-            description={securityMetrics ? `${securityMetrics.activeThreats} active threats.` : 'Loading live security posture.'}
+            value={
+              securityRestricted
+                ? 'Admins only'
+                : securityMetrics
+                  ? `${securityMetrics.securityScore}%`
+                  : securityLoading
+                    ? '…'
+                    : 'N/A'
+            }
+            description={
+              securityRestricted
+                ? SECURITY_ADMIN_ONLY
+                : securityMetrics
+                  ? `${securityMetrics.activeThreats} active threats.`
+                  : securityLoading
+                    ? 'Loading live security posture.'
+                    : 'Security posture is unavailable.'
+            }
             progress={securityMetrics?.complianceScore}
             icon={<Shield className="h-4 w-4 text-muted-foreground" />}
           />

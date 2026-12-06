@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Loader2, Pencil, Shield, Trash2, UserPlus, Users } from 'lucide-react';
 
 import AuthGuard from '@/components/auth/AuthGuard';
@@ -56,7 +56,7 @@ export default function UsersPage() {
 
   const canManageUsers = isAdminUser(user);
 
-  const loadUsers = async () => {
+  const loadUsers = useCallback(async () => {
     setLoading(true);
     setError(null);
 
@@ -74,7 +74,7 @@ export default function UsersPage() {
     } finally {
       setLoading(false);
     }
-  };
+  }, [search, roleFilter]);
 
   useEffect(() => {
     if (!canManageUsers) {
@@ -83,11 +83,11 @@ export default function UsersPage() {
     }
 
     void loadUsers();
-  }, [canManageUsers, search, roleFilter]);
+  }, [canManageUsers, loadUsers]);
 
   const filteredStats = useMemo(() => ({
     total: users.length,
-    active: users.filter((entry) => entry.active).length,
+    active: users.filter((entry) => entry.status === 'active').length,
     admins: users.filter((entry) => entry.role === 'admin').length,
     operators: users.filter((entry) => entry.role === 'operator').length,
   }), [users]);
@@ -105,7 +105,7 @@ export default function UsersPage() {
       email: selectedUser.email,
       password: '',
       role: selectedUser.role,
-      active: selectedUser.active,
+      active: selectedUser.status === 'active',
     });
     setDialogOpen(true);
   };
@@ -226,7 +226,7 @@ export default function UsersPage() {
                   <Badge variant="secondary">{filteredStats.active}</Badge>
                 </CardHeader>
                 <CardContent>
-                  <div className="text-sm text-muted-foreground">Canonical `active` flag from the admin API.</div>
+                  <div className="text-sm text-muted-foreground">Accounts whose status is `active`.</div>
                 </CardContent>
               </Card>
               <Card>
@@ -317,8 +317,8 @@ export default function UsersPage() {
                             <Badge variant="outline">{entry.role}</Badge>
                           </TableCell>
                           <TableCell>
-                            <Badge variant={entry.active ? 'secondary' : 'destructive'}>
-                              {entry.active ? 'active' : 'inactive'}
+                            <Badge variant={entry.status === 'active' ? 'secondary' : 'destructive'}>
+                              {entry.status}
                             </Badge>
                           </TableCell>
                           <TableCell>{new Date(entry.created_at).toLocaleDateString()}</TableCell>

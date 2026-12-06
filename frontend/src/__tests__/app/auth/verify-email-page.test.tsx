@@ -2,14 +2,14 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 import VerifyEmailPage from '@/app/auth/verify-email/page';
-import { apiService } from '@/lib/api';
+import { authService } from '@/lib/auth';
 
 const mockPush = jest.fn();
 const mockToast = jest.fn();
 const mockSearchParams = new URLSearchParams();
 
-jest.mock('@/lib/api', () => ({
-  apiService: {
+jest.mock('@/lib/auth', () => ({
+  authService: {
     verifyEmail: jest.fn(),
     resendVerificationEmail: jest.fn(),
   },
@@ -32,8 +32,8 @@ describe('VerifyEmailPage', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockSearchParams.delete('token');
-    (apiService.verifyEmail as jest.Mock).mockResolvedValue({ success: true });
-    (apiService.resendVerificationEmail as jest.Mock).mockResolvedValue({ success: true });
+    (authService.verifyEmail as jest.Mock).mockResolvedValue({ success: true });
+    (authService.resendVerificationEmail as jest.Mock).mockResolvedValue({ success: true });
   });
 
   it('calls verifyEmail with the token on mount and shows success', async () => {
@@ -42,7 +42,7 @@ describe('VerifyEmailPage', () => {
     render(<VerifyEmailPage />);
 
     await waitFor(() => {
-      expect(apiService.verifyEmail).toHaveBeenCalledWith('valid-verify-token');
+      expect(authService.verifyEmail).toHaveBeenCalledWith('valid-verify-token');
     });
 
     await waitFor(() => {
@@ -52,14 +52,14 @@ describe('VerifyEmailPage', () => {
 
   it('shows the invalid-link error when verification fails', async () => {
     mockSearchParams.set('token', 'expired-token');
-    (apiService.verifyEmail as jest.Mock).mockRejectedValue(
+    (authService.verifyEmail as jest.Mock).mockRejectedValue(
       new Error('invalid or expired token'),
     );
 
     render(<VerifyEmailPage />);
 
     await waitFor(() => {
-      expect(apiService.verifyEmail).toHaveBeenCalledWith('expired-token');
+      expect(authService.verifyEmail).toHaveBeenCalledWith('expired-token');
     });
 
     await waitFor(() => {
@@ -76,7 +76,7 @@ describe('VerifyEmailPage', () => {
     await user.click(screen.getByRole('button', { name: /resend verification email/i }));
 
     await waitFor(() => {
-      expect(apiService.resendVerificationEmail).toHaveBeenCalledWith('user@example.com');
+      expect(authService.resendVerificationEmail).toHaveBeenCalledWith('user@example.com');
     });
 
     expect(screen.getByText(/verification instructions sent/i)).toBeInTheDocument();

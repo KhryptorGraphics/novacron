@@ -5,6 +5,7 @@ export const dynamic = 'force-dynamic';
 import { useState } from 'react';
 import { Banknote, Loader2, Percent, ShoppingCart, Store, Users } from 'lucide-react';
 
+import { LoadMoreButton } from '@/components/marketplace/LoadMoreButton';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -29,6 +30,7 @@ import {
   useAssignNode,
   useGeneratePayouts,
   useMarketplaceNodes,
+  useAllOperators,
   useOperators,
   usePayPayout,
   usePayouts,
@@ -227,6 +229,12 @@ function OperatorsCard() {
             </Table>
           </div>
         ) : null}
+        <LoadMoreButton
+          hasMore={query.hasMore}
+          loading={query.isLoadingMore}
+          onLoadMore={query.loadMore}
+          label="Load more operators"
+        />
       </CardContent>
     </Card>
   );
@@ -291,7 +299,7 @@ function PayoutsCard({ operators }: { operators: MarketplaceOperator[] }) {
             <AlertDescription>{errorText(payouts.error)}</AlertDescription>
           </Alert>
         ) : null}
-        {payouts.isSuccess && payouts.data.length === 0 ? (
+        {payouts.isSuccess && (payouts.data ?? []).length === 0 ? (
           <p className="text-sm text-muted-foreground">No payouts yet.</p>
         ) : null}
         {payouts.data && payouts.data.length > 0 ? (
@@ -344,6 +352,12 @@ function PayoutsCard({ operators }: { operators: MarketplaceOperator[] }) {
             </Table>
           </div>
         ) : null}
+        <LoadMoreButton
+          hasMore={payouts.hasMore}
+          loading={payouts.isLoadingMore}
+          onLoadMore={payouts.loadMore}
+          label="Load more payouts"
+        />
       </CardContent>
 
       <Dialog open={paying !== null} onOpenChange={(open) => !open && setPaying(null)}>
@@ -390,7 +404,8 @@ function PayoutsCard({ operators }: { operators: MarketplaceOperator[] }) {
 
 export default function AdminMarketplacePage() {
   const stats = useAdminStats();
-  const operatorsQuery = useOperators();
+  // Node assignment and payout lookups need every operator, not one page.
+  const operatorsQuery = useAllOperators();
   const operators = operatorsQuery.data ?? [];
   const orders = stats.data?.orders;
 

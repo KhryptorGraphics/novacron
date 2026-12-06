@@ -1,54 +1,65 @@
-# E2E Test Configuration
+# NovaCron browser tests (Playwright)
 
-## Environment Variables
+Two specs, run by `.github/workflows/e2e-tests.yml` on every push and pull
+request that touches the frontend, the backend, the database or this suite.
+Configuration: `playwright.config.ts` at the repository root (Chromium only, no
+retries, one worker, reports in `tests/e2e/reports/`).
 
-The E2E tests support the following environment variables for configuration:
+| Spec | Backend | What it proves |
+|---|---|---|
+| `canonical-release-smoke.spec.ts` | none: every `/api/*` and `/graphql` call is answered by a route mock that mirrors the server contract | the release pages (dashboard, VMs, analytics, settings, users, network, storage, security, admin) render and their create/update flows call the right endpoints; fails on any unmocked API call and on any browser console error |
+| `live-stack.spec.ts` | a real api-server and Postgres | the seeded admin signs in through the form, sees the dashboard, the VM list from `/api/v1/vms`, the billing usage cards, generates last month's invoice from metered usage, finds a marketplace offer it published through the API, signs out, and the old token is rejected; fails on any browser console error. Skips unless `NOVACRON_E2E_LIVE=1`. |
 
-### API Configuration
-- `E2E_API_URL`: API server URL (default: `http://localhost:8080`)
-- `E2E_MONITORING_URL`: Monitoring server URL (default: `http://localhost:9090`)
-- `E2E_PROMETHEUS_URL`: Prometheus server URL (default: `http://prometheus:9090`)
-- `E2E_API_KEY`: API key for authentication (default: empty)
+## Run locally
 
-### TLS Configuration
-- `E2E_INSECURE_SKIP_TLS`: Skip TLS certificate verification (default: `false`)
+Install the suite once at the repository root:
 
-## Examples
-
-### Basic usage with localhost
 ```bash
-go test ./tests/e2e
+npm ci --ignore-scripts
+npx playwright install --with-deps chromium
 ```
 
-### Using custom endpoints
+### Smoke (no backend)
+
 ```bash
-export E2E_API_URL="https://api.example.com:8443"
-export E2E_MONITORING_URL="https://monitoring.example.com:9090"
-export E2E_PROMETHEUS_URL="https://prometheus.example.com:9090"
-export E2E_API_KEY="your-api-key"
-go test ./tests/e2e
+cd frontend && npm ci && npm run build && npx next start --port 3000 &
+PLAYWRIGHT_BASE_URL=http://127.0.0.1:3000 npm run test:e2e:smoke
 ```
 
-### Using TLS with custom certificates
+### Live stack
+
 ```bash
-export E2E_API_URL="https://secure-api.example.com:8443"
-export E2E_MONITORING_URL="https://secure-monitoring.example.com:9090"
-export E2E_INSECURE_SKIP_TLS="false"
-go test ./tests/e2e
+# Postgres, migrated and seeded
+docker run -d --name e2e-pg -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:15432:5432 postgres:17-alpine
+export DB_URL='postgres://postgres:postgres@127.0.0.1:15432/postgres?sslmode=disable'
+(cd database && bash ./scripts/migrate.sh up)
+for f in database/seeds/01_organizations.sql database/seeds/02_users.sql tests/e2e/fixtures/live-usage.sql; do
+  psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$f"
+done
+
+# api-server (a migration rate above 0 makes the seeded usage billable)
+go build -o /tmp/novacron-api ./backend/cmd/api-server
+AUTH_SECRET=$(openssl rand -hex 32) NOVACRON_MIGRATION_SECRET=$(openssl rand -hex 32) \
+  API_PORT=8090 STORAGE_PATH=/tmp/novacron-e2e/vms CORS_ALLOWED_ORIGINS=http://127.0.0.1:3000 \
+  NOVACRON_RATE_PER_MIGRATION=0.5 DB_URL="$DB_URL" /tmp/novacron-api &
+
+# frontend bundle pointed at that api-server
+(cd frontend && NEXT_PUBLIC_API_URL=http://127.0.0.1:8090 npm run build && npx next start --hostname 127.0.0.1 --port 3000 &)
+
+PLAYWRIGHT_BASE_URL=http://127.0.0.1:3000 NOVACRON_E2E_API_URL=http://127.0.0.1:8090 npm run test:e2e:live
 ```
 
-### Testing with insecure TLS (for development)
-```bash
-export E2E_API_URL="https://dev-api.example.com:8443"
-export E2E_INSECURE_SKIP_TLS="true"
-go test ./tests/e2e
-```
+The smoke also passes against a bundle built with `NEXT_PUBLIC_API_URL`, which is
+how CI runs both specs from one build.
 
-## Test Coverage
+Variables read by the live spec: `NOVACRON_E2E_LIVE` (must be `1`),
+`NOVACRON_E2E_API_URL` (default `http://127.0.0.1:8090`),
+`NOVACRON_E2E_ADMIN_EMAIL` / `NOVACRON_E2E_ADMIN_PASSWORD` (default: the
+`admin@novacron.io` account from `database/seeds/02_users.sql`).
 
-The E2E tests cover:
+The live spec is re-runnable against the same database: the operator profile
+and last month's invoice are reused, and each run publishes one new offer.
 
-- **SupercomputeScenarios**: Scientific computing, ML training, GPU workloads, auto-scaling
-- **CrossClusterOperations**: Federation, migration, resource management, data consistency
+## Notes
 
-Both test suites automatically configure their clients based on the environment variables above.
+- `npm run typecheck:e2e` type-checks the suite and `playwright.config.ts`.

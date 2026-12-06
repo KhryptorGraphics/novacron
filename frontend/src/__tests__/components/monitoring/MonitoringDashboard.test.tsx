@@ -9,8 +9,13 @@ jest.mock('@/components/ui/use-toast', () => ({
   useToast: () => ({ toast: mockToast }),
 }));
 
+let mockRole = 'operator';
+
 jest.mock('@/lib/auth', () => ({
-  authService: { getToken: jest.fn(() => 'test-token') },
+  authService: {
+    getToken: jest.fn(() => 'test-token'),
+    getCurrentUser: () => ({ role: mockRole, roles: [] }),
+  },
 }));
 
 // No sockets or canvases in jsdom: the dashboard's charts and live channels
@@ -23,13 +28,6 @@ jest.mock('react-chartjs-2', () => ({
   Line: () => null,
   Bar: () => null,
   Doughnut: () => null,
-}));
-jest.mock('@/components/visualizations', () => ({
-  HeatmapChart: () => null,
-  NetworkTopology: () => null,
-  PredictiveChart: () => null,
-  ResourceTreemap: () => null,
-  AlertCorrelation: () => null,
 }));
 
 // Radix Tabs mounts only the active panel; render every panel so the alerts
@@ -84,7 +82,7 @@ function mockServer(ackStatus: number) {
       return jsonResponse(200, [storedAlert(acknowledged)]);
     }
     if (url.includes('/monitoring/vms')) {
-      return jsonResponse(200, []);
+      return jsonResponse(200, { vms: [], limit: 100, offset: 0, has_more: false });
     }
     return jsonResponse(200, {});
   });
@@ -104,6 +102,19 @@ function renderDashboard() {
 describe('MonitoringDashboard alert acknowledgement', () => {
   beforeEach(() => {
     mockToast.mockClear();
+    mockRole = 'operator';
+  });
+
+  it('offers no Acknowledge button to a viewer, who may not acknowledge', async () => {
+    mockRole = 'viewer';
+    const fetchMock = mockServer(200);
+    renderDashboard();
+
+    const alertsTab = screen.getByTestId('tab-alerts');
+    await within(alertsTab).findByText('Host CPU above 90%');
+    expect(within(alertsTab).getByText('firing')).toBeInTheDocument();
+    expect(within(alertsTab).queryByRole('button', { name: 'Acknowledge' })).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.some(([, init]) => (init as RequestInit | undefined)?.method === 'POST')).toBe(false);
   });
 
   it('posts the acknowledgement, refetches and shows the alert as acknowledged', async () => {
@@ -145,5 +156,29 @@ describe('MonitoringDashboard alert acknowledgement', () => {
       ),
     );
     expect(within(alertsTab).getByText('firing')).toBeInTheDocument();
+  });
+});
+
+describe('MonitoringDashboard reads', () => {
+  // The monitoring routes sit behind requireAuth: a read without the bearer
+  // token gets 401 and the page shows no metrics or VMs.
+  it('sends the bearer token on the metrics, VM and alert reads', async () => {
+    const fetchMock = mockServer(200);
+    renderDashboard();
+
+    await waitFor(() => {
+      const paths = fetchMock.mock.calls.map(([input]) => String(input));
+      expect(paths.some((p) => p.includes('/monitoring/metrics'))).toBe(true);
+      expect(paths.some((p) => p.includes('/monitoring/vms'))).toBe(true);
+      expect(paths.some((p) => p.includes('/monitoring/alerts'))).toBe(true);
+    });
+    for (const [input, init] of fetchMock.mock.calls) {
+      const url = String(input);
+      if (!/\/monitoring\/(metrics|vms|alerts)/.test(url)) continue;
+      expect([url, (init as RequestInit | undefined)?.headers]).toEqual([
+        url,
+        expect.objectContaining({ Authorization: 'Bearer test-token' }),
+      ]);
+    }
   });
 });

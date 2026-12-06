@@ -21,8 +21,10 @@ import { useToast } from '@/components/ui/use-toast';
 import {
   backupVM,
   deleteVMBackup,
+  listRestoreTargetNodes,
   listVMBackups,
   restoreVMBackup,
+  type RestoreTargetNode,
   type VMBackup,
   type VMBackupStatus,
 } from '@/lib/api/vms';
@@ -69,6 +71,11 @@ export function VMBackupsCard({ vmId, canOperate }: VMBackupsCardProps) {
   const [restoreName, setRestoreName] = useState('');
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
+  // Restore target: the node holding the backup by default; any registered
+  // peer gets the file streamed to it and verified before the VM is built.
+  const [restoreNode, setRestoreNode] = useState('');
+  const [nodes, setNodes] = useState<RestoreTargetNode[]>([]);
+  const [nodesError, setNodesError] = useState<string | null>(null);
 
   const [deleteTarget, setDeleteTarget] = useState<VMBackup | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -119,7 +126,23 @@ export function VMBackupsCard({ vmId, canOperate }: VMBackupsCardProps) {
     setRestoreTarget(backup);
     setRestoreName(`${backup.vm_name}-restore`);
     setRestoreError(null);
+    setRestoreNode(backup.node_id);
+    setNodesError(null);
+    listRestoreTargetNodes()
+      .then((list) => setNodes(list))
+      .catch((err: unknown) => {
+        setNodes([]);
+        setNodesError(errorText(err));
+      });
   };
+
+  // The holder is always offered first, even when the node list is unavailable.
+  const holder = restoreTarget?.node_id ?? '';
+  const targetOptions: RestoreTargetNode[] = [
+    { node_id: holder, reachable: true },
+    ...nodes.filter((n) => n.node_id !== holder),
+  ];
+  const restoringElsewhere = restoreNode !== '' && restoreNode !== holder;
 
   const submitRestore = async () => {
     if (!restoreTarget) return;
@@ -130,8 +153,8 @@ export function VMBackupsCard({ vmId, canOperate }: VMBackupsCardProps) {
     }
     setRestoring(true);
     try {
-      const vm = await restoreVMBackup(restoreTarget.id, name);
-      toast({ title: 'Backup restored', description: `Created VM ${vm.name} (${vm.id}).` });
+      const vm = await restoreVMBackup(restoreTarget.id, name, restoringElsewhere ? restoreNode : undefined);
+      toast({ title: 'Backup restored', description: `Created VM ${vm.name} (${vm.id}) on node ${vm.node_id}.` });
       setRestoreTarget(null);
     } catch (err) {
       setRestoreError(errorText(err));
@@ -163,7 +186,8 @@ export function VMBackupsCard({ vmId, canOperate }: VMBackupsCardProps) {
         <div className="space-y-1.5">
           <CardTitle>Backups</CardTitle>
           <CardDescription>
-            Full copies of this VM&apos;s disk, taken with the guest paused. A backup restores on the node that holds it.
+            Full copies of this VM&apos;s disk, taken with the guest paused. A backup restores on the node that holds it
+            or is copied to another node and verified there.
           </CardDescription>
         </div>
         <Button size="sm" onClick={() => void startBackup()} disabled={!canOperate || starting || anyRunning}>
@@ -238,7 +262,7 @@ export function VMBackupsCard({ vmId, canOperate }: VMBackupsCardProps) {
           <DialogHeader>
             <DialogTitle>Restore backup</DialogTitle>
             <DialogDescription>
-              Creates a new VM on node {restoreTarget?.node_id} from this backup. The original VM is not changed.
+              Creates a new VM from this backup. The original VM is not changed.
             </DialogDescription>
           </DialogHeader>
           <form
@@ -256,6 +280,34 @@ export function VMBackupsCard({ vmId, canOperate }: VMBackupsCardProps) {
                 onChange={(event) => setRestoreName(event.target.value)}
               />
             </div>
+            <div className="space-y-2">
+              <Label htmlFor="restore-target-node">Restore on node</Label>
+              <select
+                id="restore-target-node"
+                className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
+                value={restoreNode}
+                onChange={(event) => setRestoreNode(event.target.value)}
+                aria-describedby="restore-target-help"
+              >
+                {targetOptions.map((n) => (
+                  <option key={n.node_id} value={n.node_id} disabled={!n.reachable}>
+                    {n.node_id === holder
+                      ? `${n.node_id} (holds the backup)`
+                      : n.reachable
+                        ? n.node_id
+                        : `${n.node_id} (unreachable)`}
+                  </option>
+                ))}
+              </select>
+              <p id="restore-target-help" className="text-xs text-muted-foreground">
+                {restoringElsewhere
+                  ? `The backup file (${formatBytes(restoreTarget?.size_bytes ?? 0)}) is copied from ${holder} to ${restoreNode}, checked against its SHA-256 and removed once the VM is built.`
+                  : `The VM is created on ${holder}, which holds the backup file.`}
+              </p>
+              {nodesError ? (
+                <p className="text-xs text-muted-foreground">Other nodes could not be listed: {nodesError}</p>
+              ) : null}
+            </div>
             {restoreError ? (
               <Alert variant="destructive">
                 <AlertDescription>{restoreError}</AlertDescription>
@@ -266,7 +318,7 @@ export function VMBackupsCard({ vmId, canOperate }: VMBackupsCardProps) {
                 Cancel
               </Button>
               <Button type="submit" disabled={restoring}>
-                {restoring ? 'Restoring...' : 'Restore'}
+                {restoring ? (restoringElsewhere ? 'Copying and restoring...' : 'Restoring...') : 'Restore'}
               </Button>
             </DialogFooter>
           </form>
