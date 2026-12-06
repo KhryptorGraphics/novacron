@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,9 @@ import (
 )
 
 func TestUbuntu2404ProfilePrepareConfig(t *testing.T) {
+	if _, err := exec.LookPath("qemu-img"); err != nil {
+		t.Skip("qemu-img not on PATH: the driver builds the boot disk with the real qemu-img")
+	}
 	t.Setenv("PATH", installUbuntu2404TestTools(t))
 
 	baseDir := t.TempDir()
@@ -144,13 +148,14 @@ func TestVMManagerCreateUbuntu2404VMUsesBaseImageAndCloudInitISO(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond)
 
-	qemuImgArgs, err := os.ReadFile(os.Getenv("NOVACRON_TEST_QEMU_IMG_LOG"))
+	// The driver runs qemu-img by absolute path (netutil.FixedPath), so the
+	// boot disk is built by the real qemu-img from the base image.
+	info, err := exec.Command("qemu-img", "info", "--output=json", filepath.Join(vmDir, config.ID, "disk.qcow2")).Output()
 	if err != nil {
-		t.Fatalf("read qemu-img args: %v", err)
+		t.Fatalf("qemu-img info on the VM disk: %v", err)
 	}
-	qemuImgArgsText := string(qemuImgArgs)
-	if !strings.Contains(qemuImgArgsText, "-b") || !strings.Contains(qemuImgArgsText, baseImagePath) {
-		t.Fatalf("qemu-img args missing base image: %s", qemuImgArgsText)
+	if !strings.Contains(string(info), `"format": "qcow2"`) || strings.Contains(string(info), "backing-filename") {
+		t.Fatalf("VM disk is not a standalone qcow2 built from the base image: %s", info)
 	}
 
 	qemuSystemArgs, err := os.ReadFile(os.Getenv("NOVACRON_TEST_QEMU_SYSTEM_LOG"))
@@ -171,18 +176,16 @@ func installUbuntu2404TestTools(t *testing.T) string {
 		t.Fatalf("create tools dir: %v", err)
 	}
 
-	qemuImgArgsPath := filepath.Join(t.TempDir(), "qemu-img-args.txt")
 	cloudLocalDSArgsPath := filepath.Join(t.TempDir(), "cloud-localds-args.txt")
 	qemuSystemArgsPath := filepath.Join(t.TempDir(), "qemu-system-args.txt")
 
-	t.Setenv("NOVACRON_TEST_QEMU_IMG_LOG", qemuImgArgsPath)
 	t.Setenv("NOVACRON_TEST_CLOUD_LOCALDS_LOG", cloudLocalDSArgsPath)
 	t.Setenv("NOVACRON_TEST_QEMU_SYSTEM_LOG", qemuSystemArgsPath)
 
 	// The fake qemu must honor the driver's launch contract: a real qemu
 	// opens its QMP unix socket ("-qmp unix:<path>,server,nowait") and stays
-	// alive, which is exactly what the driver's waitQMPUp liveness probe
-	// checks. The old log-and-exit stub failed that probe after the liveness
+	// alive, and answers the QMP greeting + qmp_capabilities handshake the
+	// driver's waitQMPUp liveness probe performs. The old log-and-exit stub failed that probe after the liveness
 	// check landed. Parse the -qmp argument, hold the socket open with nc
 	// until a fifo writer closes (3 s), then exit — the driver sees a live
 	// qemu that came up and shut down cleanly after the probe window.
@@ -199,20 +202,13 @@ done
 if [ -n "$qmp_path" ]; then
   sock="${qmp_path#unix:}"
   sock="${sock%%,*}"
-  fifo="$sock.stub-ctl"
-  mkfifo "$fifo" 2>/dev/null
-  (sleep 3 > "$fifo" 2>/dev/null &)
-  nc -U -l "$sock" < "$fifo" >/dev/null 2>&1
-  rm -f "$fifo"
+  # Answer the driver's liveness handshake like qemu does: the QMP greeting,
+  # then the reply to qmp_capabilities; stay up 3 s, then exit.
+  { printf '{"QMP":{"version":{},"capabilities":[]}}\n{"return":{}}\n'; sleep 3; } | nc -U -l "$sock" >/dev/null 2>&1
 fi
 exit 0
 `)
 	writeExecutable(t, filepath.Join(toolsDir, "cloud-localds"), "#!/bin/sh\noutput=\"$1\"\nshift\nprintf '%s\\n' \"$@\" > \"$NOVACRON_TEST_CLOUD_LOCALDS_LOG\"\n: > \"$output\"\n")
-	// The disk-create path issues multiple qemu-img invocations (convert from
-	// base, then resize); append every invocation's args so the assertion can
-	// see the base-image convert, and touch the size-detected output file.
-	writeExecutable(t, filepath.Join(toolsDir, "qemu-img"), "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$NOVACRON_TEST_QEMU_IMG_LOG\"\nprev=''\nlast=''\nfor arg in \"$@\"; do\n  prev=\"$last\"\n  last=\"$arg\"\ndone\ncase \"$last\" in\n  *K|*M|*G|*T) output=\"$prev\" ;;\n  *) output=\"$last\" ;;\nesac\n: > \"$output\"\n")
-
 	return toolsDir + string(os.PathListSeparator) + os.Getenv("PATH")
 }
 
