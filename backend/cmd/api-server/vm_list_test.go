@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -123,7 +124,7 @@ func TestListVMsFilters(t *testing.T) {
 	}
 	defer db.Close()
 	const org = "11111111-1111-1111-1111-111111111111"
-	mock.ExpectQuery(regexp.QuoteMeta(vmListColumns+` WHERE organization_id = $1 AND state = $2 AND name ILIKE $3 ESCAPE '\'`+vmListOrder+` LIMIT $4 OFFSET $5`)).
+	mock.ExpectQuery(regexp.QuoteMeta(sqlListVMsOrgFiltered)).
 		WithArgs(org, "running", `%web\_1\%%`, vmListDefaultLimit+1, 0).WillReturnRows(vmListRows(0))
 	rec := httptest.NewRecorder()
 	listVMsHandler(db, nil)(rec, vmListRequest("/vms?state=running&q=web_1%25", "user", org))
@@ -192,5 +193,90 @@ func TestListVMsAgainstPostgres(t *testing.T) {
 	}
 	if rec.Code != http.StatusOK || len(body.VMs) != 1 || body.VMs[0].Name != "web_1" {
 		t.Fatalf("q=WEB_: %d %+v, want only web_1", rec.Code, body.VMs)
+	}
+}
+
+// Against Postgres: every list and /monitoring/vms statement runs with each
+// scope and filter combination and returns exactly the rows its predicate
+// names (NULL filter arguments disable the filter).
+func TestVMListStatementsAgainstPostgres(t *testing.T) {
+	db := openTestDB(t)
+	const orgB = "bbbbbbbb-7777-4000-8000-00000000000b"
+	if _, err := db.Exec(`INSERT INTO organizations (id, name, slug) VALUES ($1, 'org-b', 'org-b')`, orgB); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []struct {
+		name, state string
+		org         interface{}
+	}{
+		{"a-web_1", "running", defaultOrganizationID},
+		{"a-webX1", "stopped", defaultOrganizationID},
+		{"a-db", "running", defaultOrganizationID},
+		{"b-web_1", "running", orgB},
+		{"legacy-web_1", "running", nil},
+		{"legacy-db", "stopped", nil},
+	} {
+		if _, err := db.Exec(`INSERT INTO vms (name, state, cpu_cores, memory_mb, disk_gb, node_id, organization_id) VALUES ($1, $2, 1, 512, 1, 'itest-node', $3)`,
+			v.name, v.state, v.org); err != nil {
+			t.Fatal(err)
+		}
+	}
+	web := "%" + likeEscaper.Replace("web_1") + "%"
+	for _, tc := range []struct {
+		name  string
+		query string
+		args  []interface{}
+		want  []string
+	}{
+		{"all", sqlListVMsAll, []interface{}{100, 0}, []string{"a-web_1", "a-webX1", "a-db", "b-web_1", "legacy-web_1", "legacy-db"}},
+		{"org", sqlListVMsOrg, []interface{}{defaultOrganizationID, 100, 0}, []string{"a-web_1", "a-webX1", "a-db"}},
+		{"null org", sqlListVMsNullOrg, []interface{}{100, 0}, []string{"legacy-web_1", "legacy-db"}},
+		{"all state", sqlListVMsAllFiltered, []interface{}{"stopped", nil, 100, 0}, []string{"a-webX1", "legacy-db"}},
+		{"all q", sqlListVMsAllFiltered, []interface{}{nil, web, 100, 0}, []string{"a-web_1", "b-web_1", "legacy-web_1"}},
+		{"all state+q", sqlListVMsAllFiltered, []interface{}{"running", web, 100, 0}, []string{"a-web_1", "b-web_1", "legacy-web_1"}},
+		{"org state", sqlListVMsOrgFiltered, []interface{}{defaultOrganizationID, "running", nil, 100, 0}, []string{"a-web_1", "a-db"}},
+		{"org q", sqlListVMsOrgFiltered, []interface{}{defaultOrganizationID, nil, web, 100, 0}, []string{"a-web_1"}},
+		{"org state+q", sqlListVMsOrgFiltered, []interface{}{defaultOrganizationID, "stopped", web, 100, 0}, nil},
+		{"null org state", sqlListVMsNullOrgFiltered, []interface{}{"stopped", nil, 100, 0}, []string{"legacy-db"}},
+		{"null org q", sqlListVMsNullOrgFiltered, []interface{}{nil, web, 100, 0}, []string{"legacy-web_1"}},
+		{"monitoring all", sqlMonitoringVMsAll, []interface{}{100, 0}, []string{"a-web_1", "a-webX1", "a-db", "b-web_1", "legacy-web_1", "legacy-db"}},
+		{"monitoring org", sqlMonitoringVMsOrg, []interface{}{orgB, 100, 0}, []string{"b-web_1"}},
+		{"monitoring null org", sqlMonitoringVMsNullOrg, []interface{}{100, 0}, []string{"legacy-web_1", "legacy-db"}},
+		{"page", sqlListVMsAllFiltered, []interface{}{"running", nil, 1, 1}, []string{"any"}},
+	} {
+		rows, err := db.Query(tc.query, tc.args...)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		cols, _ := rows.Columns()
+		var got []string
+		for rows.Next() {
+			dest := make([]interface{}, len(cols))
+			var name string
+			for i := range dest {
+				dest[i] = new(interface{})
+			}
+			dest[1] = &name
+			if err := rows.Scan(dest...); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			got = append(got, name)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if tc.name == "page" {
+			if len(got) != 1 {
+				t.Fatalf("page: got %v, want one row", got)
+			}
+			continue
+		}
+		sort.Strings(got)
+		want := append([]string(nil), tc.want...)
+		sort.Strings(want)
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("%s: got %v, want %v", tc.name, got, want)
+		}
 	}
 }

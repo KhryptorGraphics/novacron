@@ -1199,3 +1199,82 @@ func TestLoginRateLimiterConcurrentAttempts(t *testing.T) {
 		t.Fatalf("allowed = %d of 64 concurrent attempts, want exactly %d", allowed, limit)
 	}
 }
+
+// TestAdminUserStatementsAgainstPostgres drives the admin user list and update
+// handlers on a migrated database: ?search= and ?role= narrow the count and
+// the page alone and together, and an update changes only the fields sent.
+func TestAdminUserStatementsAgainstPostgres(t *testing.T) {
+	db := openTestDB(t)
+	for _, u := range []struct{ name, role string }{
+		{"sqltest-alice", "admin"},
+		{"sqltest-bob", "operator"},
+		{"sqltest-carol", "viewer"},
+		{"other-dave", "operator"},
+	} {
+		if _, err := db.Exec(`INSERT INTO users (username, email, password_hash, role, status) VALUES ($1::text, $1::text || '@example.test', 'x', $2::user_role, 'active')`,
+			u.name, u.role); err != nil {
+			t.Fatalf("seed user: %v", err)
+		}
+	}
+	list := func(query string) canonicalAdminUserListResponse {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		listCanonicalAdminUsers(db)(rec, httptest.NewRequest(http.MethodGet, "/api/admin/users"+query, nil))
+		var out canonicalAdminUserListResponse
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+			t.Fatalf("list %s: %d %s", query, rec.Code, rec.Body.String())
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		query string
+		total int
+	}{
+		{"?search=sqltest", 3},
+		{"?search=sqltest&role=operator", 1},
+		{"?search=EXAMPLE.TEST&role=readonly", 1},
+		{"?search=sqltest&page_size=2", 3},
+	} {
+		out := list(tc.query)
+		wantLen := tc.total
+		if out.PageSize < wantLen {
+			wantLen = out.PageSize
+		}
+		if out.Total != tc.total || len(out.Users) != wantLen {
+			t.Fatalf("%s: total %d with %d users, want %d", tc.query, out.Total, len(out.Users), tc.total)
+		}
+	}
+	if all := list("?role=operator"); all.Total < 2 {
+		t.Fatalf("role=operator without search: total %d, want at least 2", all.Total)
+	}
+	if all := list(""); all.Total < 4 {
+		t.Fatalf("unfiltered: total %d, want at least 4", all.Total)
+	}
+
+	var bobID string
+	if err := db.QueryRow(`SELECT id FROM users WHERE username = 'sqltest-bob'`).Scan(&bobID); err != nil {
+		t.Fatal(err)
+	}
+	update := func(body string) (int, canonicalAdminUser) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPut, "/api/admin/users/"+bobID, strings.NewReader(body))
+		req = mux.SetURLVars(req, map[string]string{"id": bobID})
+		rec := httptest.NewRecorder()
+		updateCanonicalAdminUser(db)(rec, req)
+		var u canonicalAdminUser
+		_ = json.Unmarshal(rec.Body.Bytes(), &u)
+		return rec.Code, u
+	}
+	if code, u := update(`{"role":"super-admin"}`); code != http.StatusOK || u.Role != "admin" || u.Username != "sqltest-bob" || u.Status != "active" {
+		t.Fatalf("role update: %d %+v", code, u)
+	}
+	if code, u := update(`{"email":"bob2@example.test","active":false}`); code != http.StatusOK || u.Email != "bob2@example.test" || u.Status != "inactive" || u.Role != "admin" {
+		t.Fatalf("email/status update: %d %+v", code, u)
+	}
+	if code, u := update(`{"username":"sqltest-robert"}`); code != http.StatusOK || u.Username != "sqltest-robert" || u.Email != "bob2@example.test" {
+		t.Fatalf("username update: %d %+v", code, u)
+	}
+	if code, _ := update(`{}`); code != http.StatusBadRequest {
+		t.Fatalf("empty update: %d, want 400", code)
+	}
+}

@@ -2575,6 +2575,30 @@ type canonicalAdminUpdateUserRequest struct {
 	Active   *bool  `json:"active,omitempty"`
 }
 
+// Admin user statements. $1 is the ?search= ILIKE pattern and $2 the ?role=
+// filter; NULL disables that filter.
+const (
+	sqlCountAdminUsers = `SELECT COUNT(*) FROM users
+		WHERE ($1::text IS NULL OR username ILIKE $1::text OR email ILIKE $1::text)
+		  AND ($2::user_role IS NULL OR role = $2::user_role)`
+	sqlListAdminUsers = `SELECT id, username, email, role, status, created_at, updated_at
+		FROM users
+		WHERE ($1::text IS NULL OR username ILIKE $1::text OR email ILIKE $1::text)
+		  AND ($2::user_role IS NULL OR role = $2::user_role)
+		ORDER BY created_at DESC
+		LIMIT $3 OFFSET $4`
+	// sqlUpdateAdminUser sets each of username ($2), email ($3), role ($4)
+	// and status ($5) that is not NULL.
+	sqlUpdateAdminUser = `UPDATE users
+		SET username = COALESCE($2::text, username),
+		    email = COALESCE($3::text, email),
+		    role = COALESCE($4::user_role, role),
+		    status = COALESCE($5::user_status, status),
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING id, username, email, role, status, created_at, updated_at`
+)
+
 func listCanonicalAdminUsers(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		page := parsePositiveInt(r.URL.Query().Get("page"), 1)
@@ -2595,40 +2619,21 @@ func listCanonicalAdminUsers(db *sql.DB) http.HandlerFunc {
 		}
 
 		offset := (page - 1) * pageSize
-		whereParts := make([]string, 0, 2)
-		args := make([]interface{}, 0, 4)
-
+		var searchArg, roleArg interface{}
 		if search != "" {
-			whereParts = append(whereParts, fmt.Sprintf("(username ILIKE $%d OR email ILIKE $%d)", len(args)+1, len(args)+2))
-			args = append(args, "%"+search+"%", "%"+search+"%")
+			searchArg = "%" + search + "%"
 		}
 		if filterRole != "" {
-			whereParts = append(whereParts, fmt.Sprintf("role = $%d", len(args)+1))
-			args = append(args, filterRole)
-		}
-
-		whereClause := ""
-		if len(whereParts) > 0 {
-			whereClause = " WHERE " + strings.Join(whereParts, " AND ")
+			roleArg = filterRole
 		}
 
 		var total int
-		countQuery := "SELECT COUNT(*) FROM users" + whereClause
-		if err := db.QueryRow(countQuery, args...).Scan(&total); err != nil {
+		if err := db.QueryRow(sqlCountAdminUsers, searchArg, roleArg).Scan(&total); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to count users: %v", err))
 			return
 		}
 
-		listQuery := fmt.Sprintf(`
-			SELECT id, username, email, role, status, created_at, updated_at
-			FROM users
-			%s
-			ORDER BY created_at DESC
-			LIMIT $%d OFFSET $%d
-		`, whereClause, len(args)+1, len(args)+2)
-		listArgs := append(args, pageSize, offset)
-
-		rows, err := db.Query(listQuery, listArgs...)
+		rows, err := db.Query(sqlListAdminUsers, searchArg, roleArg, pageSize, offset)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to list users: %v", err))
 			return
@@ -2734,20 +2739,16 @@ func updateCanonicalAdminUser(db *sql.DB) http.HandlerFunc {
 			return
 		}
 
-		updates := make([]string, 0, 4)
-		args := make([]interface{}, 0, 5)
-
+		var usernameArg, emailArg, roleArg, statusArg interface{}
 		if username := strings.TrimSpace(req.Username); username != "" {
-			updates = append(updates, fmt.Sprintf("username = $%d", len(args)+1))
-			args = append(args, username)
+			usernameArg = username
 		}
 		if email := strings.TrimSpace(req.Email); email != "" {
 			if !strings.Contains(email, "@") {
 				writeJSONError(w, http.StatusBadRequest, "invalid email format")
 				return
 			}
-			updates = append(updates, fmt.Sprintf("email = $%d", len(args)+1))
-			args = append(args, email)
+			emailArg = email
 		}
 		if req.Role != "" {
 			role, ok := canonicalUserRoleForAdmin(req.Role)
@@ -2755,8 +2756,7 @@ func updateCanonicalAdminUser(db *sql.DB) http.HandlerFunc {
 				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid role: %s (valid: admin, operator, viewer; aliases: super-admin, user, readonly)", req.Role))
 				return
 			}
-			updates = append(updates, fmt.Sprintf("role = $%d", len(args)+1))
-			args = append(args, role)
+			roleArg = role
 		}
 		if req.Active != nil {
 			// canonical user_status enum replaces the legacy boolean column
@@ -2764,26 +2764,15 @@ func updateCanonicalAdminUser(db *sql.DB) http.HandlerFunc {
 			if *req.Active {
 				status = "active"
 			}
-			updates = append(updates, fmt.Sprintf("status = $%d", len(args)+1))
-			args = append(args, status)
+			statusArg = status
 		}
-		if len(updates) == 0 {
+		if usernameArg == nil && emailArg == nil && roleArg == nil && statusArg == nil {
 			writeJSONError(w, http.StatusBadRequest, "no fields to update")
 			return
 		}
 
-		updates = append(updates, "updated_at = NOW()")
-		args = append(args, userID)
-
-		query := fmt.Sprintf(`
-			UPDATE users
-			SET %s
-			WHERE id = $%d
-			RETURNING id, username, email, role, status, created_at, updated_at
-		`, strings.Join(updates, ", "), len(args))
-
 		var user canonicalAdminUser
-		err = db.QueryRow(query, args...).Scan(
+		err = db.QueryRow(sqlUpdateAdminUser, userID, usernameArg, emailArg, roleArg, statusArg).Scan(
 			&user.ID,
 			&user.Username,
 			&user.Email,

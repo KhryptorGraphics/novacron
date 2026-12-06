@@ -21,13 +21,24 @@ const (
 // VM list statements. The tenant variants are served by idx_vms_org_created
 // (organization_id, created_at DESC) with an incremental sort on id; id makes
 // the order total so offset pages neither repeat nor skip rows that share a
-// created_at.
+// created_at. The *Filtered variants add ?state= ($n::vm_state, NULL for no
+// filter) and ?q= (an escaped ILIKE pattern, NULL for no filter).
 const (
-	vmListColumns     = `SELECT id, name, state, node_id, organization_id, cpu_cores, memory_mb, disk_gb, created_at, updated_at FROM vms`
-	vmListOrder       = ` ORDER BY created_at DESC, id DESC`
-	sqlListVMsAll     = vmListColumns + vmListOrder + ` LIMIT $1 OFFSET $2`
-	sqlListVMsOrg     = vmListColumns + ` WHERE organization_id = $1` + vmListOrder + ` LIMIT $2 OFFSET $3`
-	sqlListVMsNullOrg = vmListColumns + ` WHERE organization_id IS NULL` + vmListOrder + ` LIMIT $1 OFFSET $2`
+	sqlListVMsAll = `SELECT id, name, state, node_id, organization_id, cpu_cores, memory_mb, disk_gb, created_at, updated_at FROM vms
+		ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2`
+	sqlListVMsOrg = `SELECT id, name, state, node_id, organization_id, cpu_cores, memory_mb, disk_gb, created_at, updated_at FROM vms
+		WHERE organization_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3`
+	sqlListVMsNullOrg = `SELECT id, name, state, node_id, organization_id, cpu_cores, memory_mb, disk_gb, created_at, updated_at FROM vms
+		WHERE organization_id IS NULL ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2`
+	sqlListVMsAllFiltered = `SELECT id, name, state, node_id, organization_id, cpu_cores, memory_mb, disk_gb, created_at, updated_at FROM vms
+		WHERE ($1::vm_state IS NULL OR state = $1::vm_state) AND ($2::text IS NULL OR name ILIKE $2::text ESCAPE '\')
+		ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4`
+	sqlListVMsOrgFiltered = `SELECT id, name, state, node_id, organization_id, cpu_cores, memory_mb, disk_gb, created_at, updated_at FROM vms
+		WHERE organization_id = $1 AND ($2::vm_state IS NULL OR state = $2::vm_state) AND ($3::text IS NULL OR name ILIKE $3::text ESCAPE '\')
+		ORDER BY created_at DESC, id DESC LIMIT $4 OFFSET $5`
+	sqlListVMsNullOrgFiltered = `SELECT id, name, state, node_id, organization_id, cpu_cores, memory_mb, disk_gb, created_at, updated_at FROM vms
+		WHERE organization_id IS NULL AND ($1::vm_state IS NULL OR state = $1::vm_state) AND ($2::text IS NULL OR name ILIKE $2::text ESCAPE '\')
+		ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4`
 )
 
 // vmListStates are the vm_state enum values (migration 000001) ?state= accepts.
@@ -39,36 +50,45 @@ const vmListMaxQuery = 100
 // likeEscaper escapes LIKE metacharacters so ?q= matches literally.
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
-// vmListQuery builds the scoped, filtered, paged list statement. Without
-// filters it is exactly sqlListVMsAll / sqlListVMsOrg / sqlListVMsNullOrg.
-// state filters on the stored state; q matches a case-insensitive substring
-// of the name.
-func vmListQuery(isAdmin bool, scopeOrg, state, q string, limit, offset int) (string, []interface{}) {
-	var where []string
-	var args []interface{}
-	switch {
-	case isAdmin:
-	case scopeOrg != "":
-		args = append(args, scopeOrg)
-		where = append(where, fmt.Sprintf("organization_id = $%d", len(args)))
-	default:
-		where = append(where, "organization_id IS NULL")
+// orgScopeArg is the SQL argument for a requireOrgScope organization: the
+// organization id, or NULL for a claim-less caller.
+func orgScopeArg(scopeOrg string) interface{} {
+	if scopeOrg == "" {
+		return nil
 	}
+	return scopeOrg
+}
+
+// vmListQuery picks the scoped, filtered, paged list statement and its
+// arguments. Without filters it is exactly sqlListVMsAll / sqlListVMsOrg /
+// sqlListVMsNullOrg. state filters on the stored state; q matches a
+// case-insensitive substring of the name.
+func vmListQuery(isAdmin bool, scopeOrg, state, q string, limit, offset int) (string, []interface{}) {
+	if state == "" && q == "" {
+		switch {
+		case isAdmin:
+			return sqlListVMsAll, []interface{}{limit + 1, offset}
+		case scopeOrg != "":
+			return sqlListVMsOrg, []interface{}{scopeOrg, limit + 1, offset}
+		default:
+			return sqlListVMsNullOrg, []interface{}{limit + 1, offset}
+		}
+	}
+	var stateArg, patternArg interface{}
 	if state != "" {
-		args = append(args, state)
-		where = append(where, fmt.Sprintf("state = $%d", len(args)))
+		stateArg = state
 	}
 	if q != "" {
-		args = append(args, "%"+likeEscaper.Replace(q)+"%")
-		where = append(where, fmt.Sprintf(`name ILIKE $%d ESCAPE '\'`, len(args)))
+		patternArg = "%" + likeEscaper.Replace(q) + "%"
 	}
-	query := vmListColumns
-	if len(where) > 0 {
-		query += " WHERE " + strings.Join(where, " AND ")
+	switch {
+	case isAdmin:
+		return sqlListVMsAllFiltered, []interface{}{stateArg, patternArg, limit + 1, offset}
+	case scopeOrg != "":
+		return sqlListVMsOrgFiltered, []interface{}{scopeOrg, stateArg, patternArg, limit + 1, offset}
+	default:
+		return sqlListVMsNullOrgFiltered, []interface{}{stateArg, patternArg, limit + 1, offset}
 	}
-	args = append(args, limit+1, offset)
-	query += vmListOrder + fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args))
-	return query, args
 }
 
 type vmListItem struct {
@@ -157,11 +177,18 @@ func listVMsHandler(db *sql.DB, vmManager *core_vm.VMManager) http.HandlerFunc {
 // vm_metrics sample (idx_vm_metrics_vm_timestamp), in one round trip. The
 // page itself is the same scoped, ordered slice GET /vms serves.
 const (
-	monitoringVMsSelect = `SELECT v.id, v.name, v.state, m.cpu_usage, m.memory_percent FROM (SELECT id, name, state, created_at FROM vms`
-	monitoringVMsJoin   = `) v LEFT JOIN LATERAL (SELECT cpu_usage, memory_percent FROM vm_metrics WHERE vm_id = v.id ORDER BY timestamp DESC LIMIT 1) m ON true ORDER BY v.created_at DESC, v.id DESC`
-	sqlMonitoringVMsAll     = monitoringVMsSelect + vmListOrder + ` LIMIT $1 OFFSET $2` + monitoringVMsJoin
-	sqlMonitoringVMsOrg     = monitoringVMsSelect + ` WHERE organization_id = $1` + vmListOrder + ` LIMIT $2 OFFSET $3` + monitoringVMsJoin
-	sqlMonitoringVMsNullOrg = monitoringVMsSelect + ` WHERE organization_id IS NULL` + vmListOrder + ` LIMIT $1 OFFSET $2` + monitoringVMsJoin
+	sqlMonitoringVMsAll = `SELECT v.id, v.name, v.state, m.cpu_usage, m.memory_percent
+		FROM (SELECT id, name, state, created_at FROM vms ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2) v
+		LEFT JOIN LATERAL (SELECT cpu_usage, memory_percent FROM vm_metrics WHERE vm_id = v.id ORDER BY timestamp DESC LIMIT 1) m ON true
+		ORDER BY v.created_at DESC, v.id DESC`
+	sqlMonitoringVMsOrg = `SELECT v.id, v.name, v.state, m.cpu_usage, m.memory_percent
+		FROM (SELECT id, name, state, created_at FROM vms WHERE organization_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3) v
+		LEFT JOIN LATERAL (SELECT cpu_usage, memory_percent FROM vm_metrics WHERE vm_id = v.id ORDER BY timestamp DESC LIMIT 1) m ON true
+		ORDER BY v.created_at DESC, v.id DESC`
+	sqlMonitoringVMsNullOrg = `SELECT v.id, v.name, v.state, m.cpu_usage, m.memory_percent
+		FROM (SELECT id, name, state, created_at FROM vms WHERE organization_id IS NULL ORDER BY created_at DESC, id DESC LIMIT $1 OFFSET $2) v
+		LEFT JOIN LATERAL (SELECT cpu_usage, memory_percent FROM vm_metrics WHERE vm_id = v.id ORDER BY timestamp DESC LIMIT 1) m ON true
+		ORDER BY v.created_at DESC, v.id DESC`
 )
 
 type monitoringVM struct {

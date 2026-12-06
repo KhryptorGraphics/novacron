@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 	core_vm "github.com/khryptorgraphics/novacron/backend/core/vm"
 	"github.com/khryptorgraphics/novacron/backend/pkg/logger"
 )
@@ -84,7 +85,7 @@ func copyDiskConsistent(ctx context.Context, vmManager *core_vm.VMManager, vmID,
 	partial := dst + ".partial"
 	// -U reads the image without taking qemu's write lock, which the paused
 	// guest's qemu process still holds.
-	out, err := exec.CommandContext(ctx, "qemu-img", "convert", "-U", "-O", "qcow2", src, partial).CombinedOutput()
+	out, err := exec.CommandContext(ctx, netutil.FixedPath("qemu-img"), "convert", "-U", "-O", "qcow2", src, partial).CombinedOutput()
 	if err != nil {
 		_ = os.Remove(partial)
 		return fmt.Errorf("qemu-img convert: %w: %s", err, strings.TrimSpace(string(out)))
@@ -127,10 +128,7 @@ func runBackup(db *sql.DB, vmManager *core_vm.VMManager, storagePath, backupID, 
 		logger.Warn("backup failed", "backup_id", backupID, "vm_id", vmID, "error", err)
 		return
 	}
-	b, uerr := scanVMBackup(db.QueryRowContext(ctx,
-		`UPDATE vm_backups SET status = 'completed', size_bytes = $2, sha256 = $3, completed_at = NOW() WHERE id = $1
-		 RETURNING `+vmBackupColumns,
-		backupID, size, sum))
+	b, uerr := scanVMBackup(db.QueryRowContext(ctx, sqlCompleteVMBackup, backupID, size, sum))
 	if uerr != nil {
 		logger.Error("backup: record completion", "backup_id", backupID, "error", uerr)
 		return
@@ -198,7 +196,25 @@ type vmBackup struct {
 	CompletedAt sql.NullTime
 }
 
-const vmBackupColumns = `id, vm_id, vm_name, organization_id, node_id, path, size_bytes, sha256, vm_config, status, error, created_at, completed_at`
+// vm_backups statements. Each SELECT/RETURNING list is the column order
+// scanVMBackup reads.
+const (
+	sqlVMBackupByID = `SELECT id, vm_id, vm_name, organization_id, node_id, path, size_bytes, sha256, vm_config, status, error, created_at, completed_at
+		FROM vm_backups WHERE id = $1`
+	sqlCompletedVMBackupsOnNode = `SELECT id, vm_id, vm_name, organization_id, node_id, path, size_bytes, sha256, vm_config, status, error, created_at, completed_at
+		FROM vm_backups WHERE status = 'completed' AND node_id = $1`
+	sqlCompleteVMBackup = `UPDATE vm_backups SET status = 'completed', size_bytes = $2, sha256 = $3, completed_at = NOW() WHERE id = $1
+		RETURNING id, vm_id, vm_name, organization_id, node_id, path, size_bytes, sha256, vm_config, status, error, created_at, completed_at`
+	// sqlScopedVMBackups lists backups newest first: $1 true (admin) sees
+	// every organization; otherwise $2 is the caller's organization, NULL
+	// meaning the unattributed rows only (requireOrgScope's predicate). $3,
+	// when not NULL, narrows to one VM; $4 is the row limit.
+	sqlScopedVMBackups = `SELECT id, vm_id, vm_name, organization_id, node_id, path, size_bytes, sha256, vm_config, status, error, created_at, completed_at
+		FROM vm_backups
+		WHERE ($1::boolean OR organization_id = $2::uuid OR ($2::uuid IS NULL AND organization_id IS NULL))
+		  AND ($3::uuid IS NULL OR vm_id = $3::uuid)
+		ORDER BY created_at DESC, id DESC LIMIT $4`
+)
 
 func scanVMBackup(s rowScanner) (vmBackup, error) {
 	var b vmBackup
@@ -240,8 +256,7 @@ func loadVisibleBackup(r *http.Request, db *sql.DB) (vmBackup, bool, bool, error
 	if err != nil {
 		return vmBackup{}, isAdmin, false, nil
 	}
-	b, err := scanVMBackup(db.QueryRowContext(r.Context(),
-		`SELECT `+vmBackupColumns+` FROM vm_backups WHERE id = $1`, id.String()))
+	b, err := scanVMBackup(db.QueryRowContext(r.Context(), sqlVMBackupByID, id.String()))
 	if errors.Is(err, sql.ErrNoRows) {
 		return vmBackup{}, isAdmin, false, nil
 	}
@@ -275,28 +290,12 @@ func backupListLimit(r *http.Request) int {
 // rows match.
 func queryScopedBackups(ctx context.Context, db *sql.DB, vmID string, limit int) (out []vmBackup, isAdmin, truncated bool, err error) {
 	scopeOrg, isAdmin, _ := requireOrgScope(ctx, nil, "")
-	// Fixed statements per scope (no SQL is assembled from request data);
-	// the scoped variants mirror requireOrgScope's org predicate. One row
-	// past the limit is read to tell a full page from a truncated one.
-	const sel = `SELECT ` + vmBackupColumns + ` FROM vm_backups`
-	order := ` ORDER BY created_at DESC, id DESC LIMIT ` + strconv.Itoa(limit+1)
-	var q string
-	var args []interface{}
-	switch {
-	case isAdmin && vmID == "":
-		q = sel + order
-	case isAdmin:
-		q, args = sel+` WHERE vm_id = $1`+order, []interface{}{vmID}
-	case scopeOrg != "" && vmID == "":
-		q, args = sel+` WHERE organization_id = $1`+order, []interface{}{scopeOrg}
-	case scopeOrg != "":
-		q, args = sel+` WHERE vm_id = $1 AND organization_id = $2`+order, []interface{}{vmID, scopeOrg}
-	case vmID == "":
-		q = sel + ` WHERE organization_id IS NULL` + order
-	default:
-		q, args = sel+` WHERE vm_id = $1 AND organization_id IS NULL`+order, []interface{}{vmID}
+	// One row past the limit is read to tell a full page from a truncated one.
+	var vmArg interface{}
+	if vmID != "" {
+		vmArg = vmID
 	}
-	rows, err := db.QueryContext(ctx, q, args...)
+	rows, err := db.QueryContext(ctx, sqlScopedVMBackups, isAdmin, orgScopeArg(scopeOrg), vmArg, limit+1)
 	if err != nil {
 		return nil, isAdmin, false, err
 	}

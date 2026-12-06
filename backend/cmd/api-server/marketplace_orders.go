@@ -117,14 +117,48 @@ type marketplaceOrder struct {
 	operatorOrg string
 }
 
-const orderSelect = `
+// Order statements. Each SELECT list is the column order scanOrder reads;
+// the lists are newest first, one page ($n LIMIT, $n+1 OFFSET).
+const (
+	sqlOrderByID = `
 	SELECT o.id::text, o.offer_id::text, f.title, f.node_id, f.operator_organization_id::text,
 	       o.buyer_organization_id::text, o.name, o.vcpus, o.memory_mb, o.disk_gb, o.image,
 	       COALESCE(o.vm_id::text, ''), o.usd_per_vcpu_hour, o.usd_per_gb_egress, o.usd_per_migration,
 	       o.take_rate, o.status, o.error, (rv.id IS NOT NULL), o.created_at, o.started_at, o.ended_at
 	FROM marketplace_orders o
 	JOIN marketplace_offers f ON f.id = o.offer_id
-	LEFT JOIN marketplace_reviews rv ON rv.order_id = o.id`
+	LEFT JOIN marketplace_reviews rv ON rv.order_id = o.id
+	WHERE o.id = $1`
+	sqlOrdersPage = `
+	SELECT o.id::text, o.offer_id::text, f.title, f.node_id, f.operator_organization_id::text,
+	       o.buyer_organization_id::text, o.name, o.vcpus, o.memory_mb, o.disk_gb, o.image,
+	       COALESCE(o.vm_id::text, ''), o.usd_per_vcpu_hour, o.usd_per_gb_egress, o.usd_per_migration,
+	       o.take_rate, o.status, o.error, (rv.id IS NOT NULL), o.created_at, o.started_at, o.ended_at
+	FROM marketplace_orders o
+	JOIN marketplace_offers f ON f.id = o.offer_id
+	LEFT JOIN marketplace_reviews rv ON rv.order_id = o.id
+	ORDER BY o.created_at DESC, o.id LIMIT $1 OFFSET $2`
+	sqlBuyerOrdersPage = `
+	SELECT o.id::text, o.offer_id::text, f.title, f.node_id, f.operator_organization_id::text,
+	       o.buyer_organization_id::text, o.name, o.vcpus, o.memory_mb, o.disk_gb, o.image,
+	       COALESCE(o.vm_id::text, ''), o.usd_per_vcpu_hour, o.usd_per_gb_egress, o.usd_per_migration,
+	       o.take_rate, o.status, o.error, (rv.id IS NOT NULL), o.created_at, o.started_at, o.ended_at
+	FROM marketplace_orders o
+	JOIN marketplace_offers f ON f.id = o.offer_id
+	LEFT JOIN marketplace_reviews rv ON rv.order_id = o.id
+	WHERE o.buyer_organization_id = $1
+	ORDER BY o.created_at DESC, o.id LIMIT $2 OFFSET $3`
+	sqlOperatorOrdersPage = `
+	SELECT o.id::text, o.offer_id::text, f.title, f.node_id, f.operator_organization_id::text,
+	       o.buyer_organization_id::text, o.name, o.vcpus, o.memory_mb, o.disk_gb, o.image,
+	       COALESCE(o.vm_id::text, ''), o.usd_per_vcpu_hour, o.usd_per_gb_egress, o.usd_per_migration,
+	       o.take_rate, o.status, o.error, (rv.id IS NOT NULL), o.created_at, o.started_at, o.ended_at
+	FROM marketplace_orders o
+	JOIN marketplace_offers f ON f.id = o.offer_id
+	LEFT JOIN marketplace_reviews rv ON rv.order_id = o.id
+	WHERE f.operator_organization_id = $1
+	ORDER BY o.created_at DESC, o.id LIMIT $2 OFFSET $3`
+)
 
 func scanOrder(s rowScanner) (marketplaceOrder, error) {
 	var o marketplaceOrder
@@ -148,7 +182,7 @@ func (m *marketplace) loadOrder(ctx context.Context, id string) (marketplaceOrde
 	if !isUUID(id) {
 		return marketplaceOrder{}, false, nil
 	}
-	o, err := scanOrder(m.db.QueryRowContext(ctx, orderSelect+` WHERE o.id = $1`, id))
+	o, err := scanOrder(m.db.QueryRowContext(ctx, sqlOrderByID, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return o, false, nil
 	}
@@ -361,7 +395,7 @@ func (m *marketplace) createOrder(w http.ResponseWriter, r *http.Request) {
 func (m *marketplace) listOrders(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	role := strings.TrimSpace(r.URL.Query().Get("role"))
-	query := orderSelect
+	query := sqlOrdersPage
 	args := []interface{}{}
 	switch {
 	case mpIsAdmin(ctx) && (role == "" || role == "all"):
@@ -372,9 +406,9 @@ func (m *marketplace) listOrders(w http.ResponseWriter, r *http.Request) {
 		}
 		args = append(args, orgID)
 		if role == "operator" {
-			query += ` WHERE f.operator_organization_id = $1`
+			query = sqlOperatorOrdersPage
 		} else {
-			query += ` WHERE o.buyer_organization_id = $1`
+			query = sqlBuyerOrdersPage
 		}
 	default:
 		writeJSONError(w, http.StatusBadRequest, `role must be "buyer" or "operator"`)
@@ -384,7 +418,6 @@ func (m *marketplace) listOrders(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	query += fmt.Sprintf(` ORDER BY o.created_at DESC, o.id LIMIT $%d OFFSET $%d`, len(args)+1, len(args)+2)
 	args = append(args, limit+1, offset)
 	rows, err := m.db.QueryContext(ctx, query, args...)
 	if err != nil {

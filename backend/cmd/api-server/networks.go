@@ -79,10 +79,6 @@ func registerNetworkRoutes(router *mux.Router, db *sql.DB, prov provision.Provis
 	router.Handle("/networks/{id}", adminOnly(deleteNetworkHandler(db, prov))).Methods(http.MethodDelete)
 }
 
-// networkColumns is the SELECT list scanned by scanNetwork; the vm_count
-// column is appended by networkVMCount.
-const networkColumns = `n.id, n.name, n.bridge, n.cidr::text, host(n.gateway), n.vlan_id, n.mtu, n.organization_id::text, n.shared, n.created_by, n.created_at, n.updated_at`
-
 type networkRecord struct {
 	ID, Name, Bridge, CIDR string
 	Gateway, CreatedBy     sql.NullString
@@ -131,49 +127,58 @@ func (n networkRecord) spec() (provision.Spec, error) {
 	return provision.NewSpec(n.ID, n.CIDR, n.Gateway.String, int(n.VLANID.Int64), n.MTU)
 }
 
-// networkVMCount returns the vm_count select expression for the caller's
-// tenancy scope (see requireOrgScope): admins count every VM on the network,
-// everyone else only the VMs of their own org, so the catalog never reveals
-// another org's footprint. The expression's parameter is $argIndex.
-func networkVMCount(ctx context.Context, argIndex int) (string, []interface{}) {
-	scopeOrg, isAdmin, _ := requireOrgScope(ctx, nil, "")
-	switch {
-	case isAdmin:
-		return `(SELECT count(*) FROM vms v WHERE v.network_id = n.id)`, nil
-	case scopeOrg != "":
-		return fmt.Sprintf(`(SELECT count(*) FROM vms v WHERE v.network_id = n.id AND v.organization_id = $%d)`, argIndex), []interface{}{scopeOrg}
-	default:
-		return `(SELECT count(*) FROM vms v WHERE v.network_id = n.id AND v.organization_id IS NULL)`, nil
-	}
-}
-
-// networkVisibility returns the WHERE predicate limiting the catalog to the
-// caller's scope: admins see every network (empty predicate), everyone else
-// the shared networks plus those of their own organization. A claim-less or
-// legacy caller (scope "") sees only shared networks: a network always has an
-// owning organization, so there is no unattributed network to match. The
-// predicate's parameter is $argIndex.
-func networkVisibility(ctx context.Context, argIndex int) (string, []interface{}) {
-	scopeOrg, isAdmin, _ := requireOrgScope(ctx, nil, "")
-	switch {
-	case isAdmin:
-		return "", nil
-	case scopeOrg != "":
-		return fmt.Sprintf(`(n.shared OR n.organization_id = $%d)`, argIndex), []interface{}{scopeOrg}
-	default:
-		return `n.shared`, nil
-	}
-}
+// Network catalog statements per tenancy scope (see requireOrgScope). The
+// SELECT list is the one scanNetwork reads, ending in vm_count. Admins see
+// every network and count every VM on it; everyone else sees the shared
+// networks plus those of their own organization ($1 in the org variants) and
+// counts only their own organization's VMs, so the catalog never reveals
+// another org's footprint. A claim-less or legacy caller sees only shared
+// networks (a network always has an owning organization, so there is no
+// unattributed network to match) and counts only unattributed VMs.
+const (
+	sqlListNetworksAll = `SELECT n.id, n.name, n.bridge, n.cidr::text, host(n.gateway), n.vlan_id, n.mtu, n.organization_id::text, n.shared, n.created_by, n.created_at, n.updated_at,
+		(SELECT count(*) FROM vms v WHERE v.network_id = n.id)
+		FROM networks n ORDER BY n.created_at DESC, n.name`
+	sqlListNetworksOrg = `SELECT n.id, n.name, n.bridge, n.cidr::text, host(n.gateway), n.vlan_id, n.mtu, n.organization_id::text, n.shared, n.created_by, n.created_at, n.updated_at,
+		(SELECT count(*) FROM vms v WHERE v.network_id = n.id AND v.organization_id = $1)
+		FROM networks n WHERE (n.shared OR n.organization_id = $1) ORDER BY n.created_at DESC, n.name`
+	sqlListNetworksNullOrg = `SELECT n.id, n.name, n.bridge, n.cidr::text, host(n.gateway), n.vlan_id, n.mtu, n.organization_id::text, n.shared, n.created_by, n.created_at, n.updated_at,
+		(SELECT count(*) FROM vms v WHERE v.network_id = n.id AND v.organization_id IS NULL)
+		FROM networks n WHERE n.shared ORDER BY n.created_at DESC, n.name`
+	sqlGetNetworkAll = `SELECT n.id, n.name, n.bridge, n.cidr::text, host(n.gateway), n.vlan_id, n.mtu, n.organization_id::text, n.shared, n.created_by, n.created_at, n.updated_at,
+		(SELECT count(*) FROM vms v WHERE v.network_id = n.id)
+		FROM networks n WHERE n.id = $1`
+	sqlGetNetworkOrg = `SELECT n.id, n.name, n.bridge, n.cidr::text, host(n.gateway), n.vlan_id, n.mtu, n.organization_id::text, n.shared, n.created_by, n.created_at, n.updated_at,
+		(SELECT count(*) FROM vms v WHERE v.network_id = n.id AND v.organization_id = $2)
+		FROM networks n WHERE n.id = $1 AND (n.shared OR n.organization_id = $2)`
+	sqlGetNetworkNullOrg = `SELECT n.id, n.name, n.bridge, n.cidr::text, host(n.gateway), n.vlan_id, n.mtu, n.organization_id::text, n.shared, n.created_by, n.created_at, n.updated_at,
+		(SELECT count(*) FROM vms v WHERE v.network_id = n.id AND v.organization_id IS NULL)
+		FROM networks n WHERE n.id = $1 AND n.shared`
+	// sqlLockNetworkCounted locks one network for a sharing change; vm_count
+	// counts every VM on it.
+	sqlLockNetworkCounted = `SELECT n.id, n.name, n.bridge, n.cidr::text, host(n.gateway), n.vlan_id, n.mtu, n.organization_id::text, n.shared, n.created_by, n.created_at, n.updated_at,
+		(SELECT count(*) FROM vms v WHERE v.network_id = n.id)
+		FROM networks n WHERE n.id = $1 FOR UPDATE`
+	// sqlLockNetwork locks one network for deletion; vm_count is not needed.
+	sqlLockNetwork = `SELECT n.id, n.name, n.bridge, n.cidr::text, host(n.gateway), n.vlan_id, n.mtu, n.organization_id::text, n.shared, n.created_by, n.created_at, n.updated_at, 0
+		FROM networks n WHERE n.id = $1 FOR UPDATE`
+	sqlAllNetworksForReconcile = `SELECT n.id, n.name, n.bridge, n.cidr::text, host(n.gateway), n.vlan_id, n.mtu, n.organization_id::text, n.shared, n.created_by, n.created_at, n.updated_at, 0
+		FROM networks n ORDER BY n.created_at`
+)
 
 func listNetworksHandler(db *sql.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		countExpr, args := networkVMCount(r.Context(), 1)
-		where, visArgs := networkVisibility(r.Context(), len(args)+1)
-		if where != "" {
-			where = ` WHERE ` + where
+		scopeOrg, isAdmin, _ := requireOrgScope(r.Context(), nil, "")
+		var rows *sql.Rows
+		var err error
+		switch {
+		case isAdmin:
+			rows, err = db.QueryContext(r.Context(), sqlListNetworksAll)
+		case scopeOrg != "":
+			rows, err = db.QueryContext(r.Context(), sqlListNetworksOrg, scopeOrg)
+		default:
+			rows, err = db.QueryContext(r.Context(), sqlListNetworksNullOrg)
 		}
-		args = append(args, visArgs...)
-		rows, err := db.QueryContext(r.Context(), `SELECT `+networkColumns+`, `+countExpr+` FROM networks n`+where+` ORDER BY n.created_at DESC, n.name`, args...)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "failed to query networks")
 			return
@@ -203,14 +208,17 @@ func getNetworkHandler(db *sql.DB) http.HandlerFunc {
 			writeJSONError(w, http.StatusNotFound, "network not found")
 			return
 		}
-		countExpr, args := networkVMCount(r.Context(), 2)
-		args = append([]interface{}{id}, args...)
-		where, visArgs := networkVisibility(r.Context(), len(args)+1)
-		if where != "" {
-			where = ` AND ` + where
+		scopeOrg, isAdmin, _ := requireOrgScope(r.Context(), nil, "")
+		var row *sql.Row
+		switch {
+		case isAdmin:
+			row = db.QueryRowContext(r.Context(), sqlGetNetworkAll, id)
+		case scopeOrg != "":
+			row = db.QueryRowContext(r.Context(), sqlGetNetworkOrg, id, scopeOrg)
+		default:
+			row = db.QueryRowContext(r.Context(), sqlGetNetworkNullOrg, id)
 		}
-		args = append(args, visArgs...)
-		n, err := scanNetwork(db.QueryRowContext(r.Context(), `SELECT `+networkColumns+`, `+countExpr+` FROM networks n WHERE n.id = $1`+where, args...))
+		n, err := scanNetwork(row)
 		if errors.Is(err, sql.ErrNoRows) {
 			writeJSONError(w, http.StatusNotFound, "network not found")
 			return
@@ -394,7 +402,7 @@ func updateNetworkSharingHandler(db *sql.DB) http.HandlerFunc {
 		}
 		defer tx.Rollback() // no-op after Commit
 
-		n, err := scanNetwork(tx.QueryRowContext(ctx, `SELECT `+networkColumns+`, (SELECT count(*) FROM vms v WHERE v.network_id = n.id) FROM networks n WHERE n.id = $1 FOR UPDATE`, id))
+		n, err := scanNetwork(tx.QueryRowContext(ctx, sqlLockNetworkCounted, id))
 		if errors.Is(err, sql.ErrNoRows) {
 			writeJSONError(w, http.StatusNotFound, "network not found")
 			return
@@ -457,7 +465,7 @@ func deleteNetworkHandler(db *sql.DB, prov provision.Provisioner) http.HandlerFu
 		// FOR UPDATE conflicts with the FK KEY SHARE lock a concurrent VM
 		// create takes on this row, so no VM can attach between the check
 		// below and the DELETE.
-		n, err := scanNetwork(tx.QueryRowContext(ctx, `SELECT `+networkColumns+`, 0 FROM networks n WHERE n.id = $1 FOR UPDATE`, id))
+		n, err := scanNetwork(tx.QueryRowContext(ctx, sqlLockNetwork, id))
 		if errors.Is(err, sql.ErrNoRows) {
 			writeJSONError(w, http.StatusNotFound, "network not found")
 			return
@@ -562,7 +570,7 @@ func undoHostNetwork(op func(context.Context, provision.Spec) error, spec provis
 func reconcileNetworks(db *sql.DB, prov provision.Provisioner) {
 	ctx, cancel := context.WithTimeout(context.Background(), hostNetworkTimeout)
 	defer cancel()
-	rows, err := db.QueryContext(ctx, `SELECT `+networkColumns+`, 0 FROM networks n ORDER BY n.created_at`)
+	rows, err := db.QueryContext(ctx, sqlAllNetworksForReconcile)
 	if err != nil {
 		log.Printf("networks: boot reconcile skipped: %v", err)
 		return

@@ -215,9 +215,9 @@ func TestNetworksListAndGetScopeVMCount(t *testing.T) {
 		t.Fatalf("admin list entry %v", list[0])
 	}
 	// Scoped user: the count is restricted to their org (2nd query arg) and
-	// the row to their org's or shared networks (3rd).
-	mock.ExpectQuery(`SELECT .* v\.organization_id = \$2\) FROM networks n WHERE n\.id = \$1 AND \(n\.shared OR n\.organization_id = \$3\)`).
-		WithArgs(testNetworkID, "7a1f9c40-2222-4d3e-8b4c-000000000002", "7a1f9c40-2222-4d3e-8b4c-000000000002").WillReturnRows(row())
+	// the row to their org's or shared networks (the same arg).
+	mock.ExpectQuery(`SELECT .* v\.organization_id = \$2\)\s+FROM networks n WHERE n\.id = \$1 AND \(n\.shared OR n\.organization_id = \$2\)`).
+		WithArgs(testNetworkID, "7a1f9c40-2222-4d3e-8b4c-000000000002").WillReturnRows(row())
 	rec, out := doNetworks(t, router, "user", http.MethodGet, "/api/networks/"+testNetworkID, "")
 	if rec.Code != http.StatusOK || out["id"] != testNetworkID {
 		t.Fatalf("user get: %d %s", rec.Code, rec.Body)

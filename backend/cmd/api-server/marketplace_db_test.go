@@ -524,6 +524,10 @@ func TestMarketplaceDBListPaging(t *testing.T) {
 	if len(seen) != 3 {
 		t.Fatalf("paging returned %d distinct orders, want 3: %v", len(seen), seen)
 	}
+	code, page = mpCall(t, admin, http.MethodGet, "/api/marketplace/orders?role=all", "")
+	if all, _ := page["orders"].([]interface{}); code != http.StatusOK || len(all) != 3 {
+		t.Fatalf("admin orders = %d %v, want all 3", code, page)
+	}
 	if code, _ := mpCall(t, buyer, http.MethodGet, "/api/marketplace/orders?limit=501", ""); code != http.StatusBadRequest {
 		t.Fatalf("limit=501 = %d, want 400", code)
 	}

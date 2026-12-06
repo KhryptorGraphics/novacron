@@ -13,6 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -330,8 +332,8 @@ func TestVMBackupsReadScope(t *testing.T) {
 	})
 	t.Run("list is filtered by the caller's organization", func(t *testing.T) {
 		db, mock := newBackupMock(t)
-		mock.ExpectQuery(`FROM vm_backups WHERE organization_id = \$1 ORDER BY created_at DESC, id DESC LIMIT 1001$`).
-			WithArgs(backupOrgA).WillReturnRows(backupRow(backupOrgA, selfNodeID(), "completed", "/x"))
+		mock.ExpectQuery(regexp.QuoteMeta(sqlScopedVMBackups)).
+			WithArgs(false, backupOrgA, nil, 1001).WillReturnRows(backupRow(backupOrgA, selfNodeID(), "completed", "/x"))
 		router, authMgr := newBackupRouter(t, db, nil, t.TempDir())
 		rec := doBackupRequest(t, router, orgScopeToken(t, authMgr, "u-1", backupOrgA, "viewer"), http.MethodGet, "/api/backups", nil)
 		var payload struct {
@@ -346,8 +348,8 @@ func TestVMBackupsReadScope(t *testing.T) {
 	})
 	t.Run("per-VM list for a claimless caller sees unattributed rows only", func(t *testing.T) {
 		db, mock := newBackupMock(t)
-		mock.ExpectQuery(`FROM vm_backups WHERE vm_id = \$1 AND organization_id IS NULL ORDER BY created_at DESC, id DESC LIMIT 1001$`).
-			WithArgs(backupVMID).WillReturnRows(sqlmock.NewRows(nil))
+		mock.ExpectQuery(regexp.QuoteMeta(sqlScopedVMBackups)).
+			WithArgs(false, nil, backupVMID, 1001).WillReturnRows(sqlmock.NewRows(nil))
 		router, authMgr := newBackupRouter(t, db, nil, t.TempDir())
 		rec := doBackupRequest(t, router, orgScopeToken(t, authMgr, "u-1", "legacy", "viewer"), http.MethodGet, "/api/vms/"+backupVMID+"/backups", nil)
 		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"backups":[]`) {
@@ -360,23 +362,23 @@ func TestVMBackupsReadScope(t *testing.T) {
 	t.Run("list is bounded by ?limit= and reports truncation", func(t *testing.T) {
 		for _, tc := range []struct {
 			query     string
-			sqlLimit  string
+			sqlLimit  int
 			rows      int
 			wantLen   int
 			truncated bool
 		}{
-			{query: "?limit=2", sqlLimit: "3", rows: 3, wantLen: 2, truncated: true},
-			{query: "?limit=2", sqlLimit: "3", rows: 2, wantLen: 2, truncated: false},
-			{query: "?limit=0", sqlLimit: "1001", rows: 1, wantLen: 1, truncated: false},
-			{query: "?limit=10001", sqlLimit: "1001", rows: 1, wantLen: 1, truncated: false},
+			{query: "?limit=2", sqlLimit: 3, rows: 3, wantLen: 2, truncated: true},
+			{query: "?limit=2", sqlLimit: 3, rows: 2, wantLen: 2, truncated: false},
+			{query: "?limit=0", sqlLimit: 1001, rows: 1, wantLen: 1, truncated: false},
+			{query: "?limit=10001", sqlLimit: 1001, rows: 1, wantLen: 1, truncated: false},
 		} {
 			db, mock := newBackupMock(t)
 			rows := sqlmock.NewRows([]string{"id", "vm_id", "vm_name", "organization_id", "node_id", "path", "size_bytes", "sha256", "vm_config", "status", "error", "created_at", "completed_at"})
 			for i := 0; i < tc.rows; i++ {
 				rows.AddRow(fmt.Sprintf("dddddddd-4444-4444-4444-%012d", i), backupVMID, "web-01", backupOrgA, selfNodeID(), "/x", int64(1), "ab", []byte(`{}`), "completed", "", time.Now(), nil)
 			}
-			mock.ExpectQuery(`FROM vm_backups WHERE organization_id = \$1 ORDER BY created_at DESC, id DESC LIMIT ` + tc.sqlLimit + `$`).
-				WithArgs(backupOrgA).WillReturnRows(rows)
+			mock.ExpectQuery(regexp.QuoteMeta(sqlScopedVMBackups)).
+				WithArgs(false, backupOrgA, nil, tc.sqlLimit).WillReturnRows(rows)
 			router, authMgr := newBackupRouter(t, db, nil, t.TempDir())
 			rec := doBackupRequest(t, router, orgScopeToken(t, authMgr, "u-1", backupOrgA, "viewer"), http.MethodGet, "/api/backups"+tc.query, nil)
 			var payload struct {
@@ -756,5 +758,97 @@ func TestVMBackupsDBRestoreRoundTrip(t *testing.T) {
 	}
 	if name != "restored" || org != backupOrgA || cores != 1 {
 		t.Fatalf("restored row: name=%s org=%s cores=%d", name, org, cores)
+	}
+}
+
+// TestVMBackupStatementsAgainstPostgres runs each vm_backups statement on a
+// migrated database: the scoped list honours every scope and VM filter, the
+// node listing only this node's completed rows, and completion its RETURNING.
+func TestVMBackupStatementsAgainstPostgres(t *testing.T) {
+	db := openTestDB(t)
+	seedBackupOrg(t, db, backupOrgA)
+	seedBackupOrg(t, db, backupOrgB)
+	const vmX, vmY = "eeeeeeee-1111-4000-8000-000000000001", "eeeeeeee-1111-4000-8000-000000000002"
+	insert := func(vmID string, org interface{}, node, status string) string {
+		t.Helper()
+		var id string
+		if err := db.QueryRow(`INSERT INTO vm_backups (vm_id, vm_name, organization_id, node_id, path, vm_config, status)
+			VALUES ($1, 'v', $2, $3, '/p', '{}', $4) RETURNING id`, vmID, org, node, status).Scan(&id); err != nil {
+			t.Fatalf("seed backup: %v", err)
+		}
+		return id
+	}
+	idA := insert(vmX, backupOrgA, selfNodeID(), "completed")
+	insert(vmX, backupOrgB, "node-far", "completed")
+	idNull := insert(vmY, nil, selfNodeID(), "completed")
+	running := insert(vmY, nil, selfNodeID(), "running")
+
+	scoped := func(isAdmin bool, org, vm interface{}, limit int) []string {
+		t.Helper()
+		rows, err := db.Query(sqlScopedVMBackups, isAdmin, org, vm, limit)
+		if err != nil {
+			t.Fatalf("scoped list: %v", err)
+		}
+		defer rows.Close()
+		var ids []string
+		for rows.Next() {
+			b, err := scanVMBackup(rows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, b.ID)
+		}
+		return ids
+	}
+	for _, tc := range []struct {
+		name    string
+		isAdmin bool
+		org, vm interface{}
+		limit   int
+		want    int
+	}{
+		{"admin", true, nil, nil, 10, 4},
+		{"admin one vm", true, nil, vmX, 10, 2},
+		{"admin limit", true, nil, nil, 1, 1},
+		{"org A", false, backupOrgA, nil, 10, 1},
+		{"org A other vm", false, backupOrgA, vmY, 10, 0},
+		{"claim-less", false, nil, nil, 10, 2},
+		{"claim-less one vm", false, nil, vmY, 10, 2},
+		{"claim-less org A's vm", false, nil, vmX, 10, 0},
+	} {
+		if got := scoped(tc.isAdmin, tc.org, tc.vm, tc.limit); len(got) != tc.want {
+			t.Fatalf("%s: got %d rows %v, want %d", tc.name, len(got), got, tc.want)
+		}
+	}
+	if got := scoped(false, backupOrgA, nil, 10); got[0] != idA {
+		t.Fatalf("org A sees %v, want only %s", got, idA)
+	}
+
+	rows, err := db.Query(sqlCompletedVMBackupsOnNode, selfNodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onNode []string
+	for rows.Next() {
+		b, err := scanVMBackup(rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		onNode = append(onNode, b.ID)
+	}
+	rows.Close()
+	sort.Strings(onNode)
+	want := []string{idA, idNull}
+	sort.Strings(want)
+	if strings.Join(onNode, ",") != strings.Join(want, ",") {
+		t.Fatalf("completed on this node = %v, want %v", onNode, want)
+	}
+
+	if b, err := scanVMBackup(db.QueryRow(sqlVMBackupByID, idA)); err != nil || b.OrgID.String != backupOrgA {
+		t.Fatalf("by id: %+v %v", b, err)
+	}
+	b, err := scanVMBackup(db.QueryRow(sqlCompleteVMBackup, running, int64(42), "abc"))
+	if err != nil || b.Status != "completed" || b.SizeBytes != 42 || b.SHA256 != "abc" || !b.CompletedAt.Valid {
+		t.Fatalf("complete: %+v %v", b, err)
 	}
 }

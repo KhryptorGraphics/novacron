@@ -146,7 +146,28 @@ type marketplaceOperator struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 
-const operatorColumns = `organization_id::text, display_name, description, contact_email, stripe_account_id, status, created_at, updated_at`
+// marketplace_operators statements. Each SELECT/RETURNING list is the column
+// order scanOperator reads.
+const (
+	sqlOperatorByOrg = `SELECT organization_id::text, display_name, description, contact_email, stripe_account_id, status, created_at, updated_at
+		FROM marketplace_operators WHERE organization_id = $1`
+	sqlOperatorsPage = `SELECT organization_id::text, display_name, description, contact_email, stripe_account_id, status, created_at, updated_at
+		FROM marketplace_operators ORDER BY created_at DESC, organization_id LIMIT $1 OFFSET $2`
+	sqlInsertOperator = `
+		INSERT INTO marketplace_operators (organization_id, display_name, description, contact_email, stripe_account_id)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (organization_id) DO NOTHING
+		RETURNING organization_id::text, display_name, description, contact_email, stripe_account_id, status, created_at, updated_at`
+	sqlUpdateOperator = `
+		UPDATE marketplace_operators
+		SET display_name = $2, description = $3, contact_email = $4, stripe_account_id = $5, updated_at = NOW()
+		WHERE organization_id = $1
+		RETURNING organization_id::text, display_name, description, contact_email, stripe_account_id, status, created_at, updated_at`
+	sqlSetOperatorStatus = `
+		UPDATE marketplace_operators SET status = $2, updated_at = NOW()
+		WHERE organization_id = $1
+		RETURNING organization_id::text, display_name, description, contact_email, stripe_account_id, status, created_at, updated_at`
+)
 
 func scanOperator(s rowScanner) (marketplaceOperator, error) {
 	var op marketplaceOperator
@@ -185,8 +206,7 @@ func validateOperatorInput(in operatorInput) error {
 
 // loadOperator reads one operator; ok=false when the organization has none.
 func (m *marketplace) loadOperator(ctx context.Context, orgID string) (marketplaceOperator, bool, error) {
-	op, err := scanOperator(m.db.QueryRowContext(ctx,
-		`SELECT `+operatorColumns+` FROM marketplace_operators WHERE organization_id = $1`, orgID))
+	op, err := scanOperator(m.db.QueryRowContext(ctx, sqlOperatorByOrg, orgID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return op, false, nil
 	}
@@ -214,9 +234,7 @@ func (m *marketplace) listOperators(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	rows, err := m.db.QueryContext(r.Context(),
-		`SELECT `+operatorColumns+` FROM marketplace_operators ORDER BY created_at DESC, organization_id LIMIT $1 OFFSET $2`,
-		limit+1, offset)
+	rows, err := m.db.QueryContext(r.Context(), sqlOperatorsPage, limit+1, offset)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "operator query failed")
 		return
@@ -256,11 +274,7 @@ func (m *marketplace) registerOperator(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	op, err := scanOperator(m.db.QueryRowContext(r.Context(), `
-		INSERT INTO marketplace_operators (organization_id, display_name, description, contact_email, stripe_account_id)
-		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (organization_id) DO NOTHING
-		RETURNING `+operatorColumns,
+	op, err := scanOperator(m.db.QueryRowContext(r.Context(), sqlInsertOperator,
 		orgID, in.DisplayName, in.Description, in.ContactEmail, in.StripeAccountID))
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -310,11 +324,7 @@ func (m *marketplace) updateMyOperator(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	op, err := scanOperator(m.db.QueryRowContext(r.Context(), `
-		UPDATE marketplace_operators
-		SET display_name = $2, description = $3, contact_email = $4, stripe_account_id = $5, updated_at = NOW()
-		WHERE organization_id = $1
-		RETURNING `+operatorColumns,
+	op, err := scanOperator(m.db.QueryRowContext(r.Context(), sqlUpdateOperator,
 		orgID, in.DisplayName, in.Description, in.ContactEmail, in.StripeAccountID))
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
@@ -346,10 +356,7 @@ func (m *marketplace) setOperatorStatus(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusNotFound, "operator not found")
 		return
 	}
-	op, err := scanOperator(m.db.QueryRowContext(r.Context(), `
-		UPDATE marketplace_operators SET status = $2, updated_at = NOW()
-		WHERE organization_id = $1
-		RETURNING `+operatorColumns, orgID, in.Status))
+	op, err := scanOperator(m.db.QueryRowContext(r.Context(), sqlSetOperatorStatus, orgID, in.Status))
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		writeJSONError(w, http.StatusNotFound, "operator not found")
@@ -654,7 +661,9 @@ type offerDetail struct {
 	Reviews []offerReview `json:"reviews"`
 }
 
-const offerSelect = `
+// Offer statements. Each SELECT list is the column order scanOffer reads.
+const (
+	sqlOfferByID = `
 	SELECT f.id::text, f.operator_organization_id::text, op.display_name, op.status, f.node_id,
 	       f.title, f.description, f.tags,
 	       f.usd_per_vcpu_hour, f.usd_per_gb_egress, f.usd_per_migration,
@@ -663,7 +672,35 @@ const offerSelect = `
 	FROM marketplace_offers f
 	JOIN marketplace_operators op ON op.organization_id = f.operator_organization_id
 	LEFT JOIN (SELECT offer_id, AVG(rating)::float8 AS avg_rating, COUNT(*) AS cnt
-	           FROM marketplace_reviews GROUP BY offer_id) rv ON rv.offer_id = f.id`
+	           FROM marketplace_reviews GROUP BY offer_id) rv ON rv.offer_id = f.id
+	WHERE f.id = $1`
+	// sqlListedOffers: active offers of active operators.
+	sqlListedOffers = `
+	SELECT f.id::text, f.operator_organization_id::text, op.display_name, op.status, f.node_id,
+	       f.title, f.description, f.tags,
+	       f.usd_per_vcpu_hour, f.usd_per_gb_egress, f.usd_per_migration,
+	       f.max_vcpus, f.max_memory_mb, f.max_disk_gb, f.status, f.created_at, f.updated_at,
+	       COALESCE(rv.avg_rating, 0), COALESCE(rv.cnt, 0)
+	FROM marketplace_offers f
+	JOIN marketplace_operators op ON op.organization_id = f.operator_organization_id
+	LEFT JOIN (SELECT offer_id, AVG(rating)::float8 AS avg_rating, COUNT(*) AS cnt
+	           FROM marketplace_reviews GROUP BY offer_id) rv ON rv.offer_id = f.id
+	WHERE f.status = 'active' AND op.status = 'active'
+	ORDER BY f.created_at DESC`
+	// sqlOperatorOffers: every offer of one operator ($1), in any status.
+	sqlOperatorOffers = `
+	SELECT f.id::text, f.operator_organization_id::text, op.display_name, op.status, f.node_id,
+	       f.title, f.description, f.tags,
+	       f.usd_per_vcpu_hour, f.usd_per_gb_egress, f.usd_per_migration,
+	       f.max_vcpus, f.max_memory_mb, f.max_disk_gb, f.status, f.created_at, f.updated_at,
+	       COALESCE(rv.avg_rating, 0), COALESCE(rv.cnt, 0)
+	FROM marketplace_offers f
+	JOIN marketplace_operators op ON op.organization_id = f.operator_organization_id
+	LEFT JOIN (SELECT offer_id, AVG(rating)::float8 AS avg_rating, COUNT(*) AS cnt
+	           FROM marketplace_reviews GROUP BY offer_id) rv ON rv.offer_id = f.id
+	WHERE f.operator_organization_id = $1
+	ORDER BY f.created_at DESC`
+)
 
 func scanOffer(s rowScanner) (offerView, error) {
 	var o offerView
@@ -685,7 +722,7 @@ func (m *marketplace) loadOffer(ctx context.Context, id string) (offerView, bool
 	if !isUUID(id) {
 		return offerView{}, false, nil
 	}
-	o, err := scanOffer(m.db.QueryRowContext(ctx, offerSelect+` WHERE f.id = $1`, id))
+	o, err := scanOffer(m.db.QueryRowContext(ctx, sqlOfferByID, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return o, false, nil
 	}
@@ -849,17 +886,14 @@ func (m *marketplace) listOffers(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	query := offerSelect + ` WHERE f.status = 'active' AND op.status = 'active'`
-	args := []interface{}{}
+	query, args := sqlListedOffers, []interface{}{}
 	if r.URL.Query().Get("mine") == "1" {
 		orgID, _, ok := m.caller(w, r)
 		if !ok {
 			return
 		}
-		query = offerSelect + ` WHERE f.operator_organization_id = $1`
-		args = append(args, orgID)
+		query, args = sqlOperatorOffers, []interface{}{orgID}
 	}
-	query += ` ORDER BY f.created_at DESC`
 	rows, err := m.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "offer query failed")

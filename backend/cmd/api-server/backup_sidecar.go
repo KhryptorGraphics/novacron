@@ -275,8 +275,7 @@ func importOneBackup(ctx context.Context, db *sql.DB, storagePath, id string, fi
 // node that has none (backups taken before sidecars existed), so they too
 // survive the loss of this node's database.
 func backfillBackupSidecars(ctx context.Context, db *sql.DB, storagePath string) {
-	rows, err := db.QueryContext(ctx,
-		`SELECT `+vmBackupColumns+` FROM vm_backups WHERE status = 'completed' AND node_id = $1`, selfNodeID())
+	rows, err := db.QueryContext(ctx, sqlCompletedVMBackupsOnNode, selfNodeID())
 	if err != nil {
 		logger.Warn("backup: could not list backups for sidecar backfill", "error", err)
 		return

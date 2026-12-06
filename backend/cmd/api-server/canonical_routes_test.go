@@ -1480,13 +1480,8 @@ func TestCanonicalAdminUserUpdateAcceptsSuperAdminAlias(t *testing.T) {
 	expectAuthLookup(mock, "7", "", now.Add(-time.Hour), "active", false)
 	// updateCanonicalAdminUser issues ONE QueryRow("UPDATE users ... RETURNING
 	// ...") — sqlmock models it as ExpectQuery, not ExpectExec.
-	mock.ExpectQuery(regexp.QuoteMeta(`
-			UPDATE users
-			SET role = $1, updated_at = NOW()
-			WHERE id = $2
-			RETURNING id, username, email, role, status, created_at, updated_at
-		`)).
-		WithArgs("admin", "00000000-0000-0000-0000-000000000001").
+	mock.ExpectQuery(regexp.QuoteMeta(sqlUpdateAdminUser)).
+		WithArgs("00000000-0000-0000-0000-000000000001", nil, nil, "admin", nil).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "email", "role", "status", "created_at", "updated_at"}).
 			AddRow("00000000-0000-0000-0000-000000000001", "u", "u@e.com", "admin", "active", now, now))
 	rec := httptest.NewRecorder()

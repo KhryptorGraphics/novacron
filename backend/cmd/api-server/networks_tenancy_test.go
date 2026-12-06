@@ -36,8 +36,8 @@ func doNetworksAs(t *testing.T, router *mux.Router, role, org, method, path, bod
 func TestNetworksListScopedToOwnAndShared(t *testing.T) {
 	router, mock, _ := newNetworksRouter(t)
 	const org = "7a1f9c40-2222-4d3e-8b4c-000000000002"
-	mock.ExpectQuery(`SELECT .* FROM networks n WHERE \(n\.shared OR n\.organization_id = \$2\) ORDER BY`).
-		WithArgs(org, org).WillReturnRows(sqlmock.NewRows(networkCols))
+	mock.ExpectQuery(`SELECT .* FROM networks n WHERE \(n\.shared OR n\.organization_id = \$1\) ORDER BY`).
+		WithArgs(org).WillReturnRows(sqlmock.NewRows(networkCols))
 	if rec, _ := doNetworksAs(t, router, "operator", org, http.MethodGet, "/api/networks", ""); rec.Code != http.StatusOK {
 		t.Fatalf("operator list: %d %s", rec.Code, rec.Body)
 	}

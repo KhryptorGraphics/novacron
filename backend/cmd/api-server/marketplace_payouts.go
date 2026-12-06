@@ -37,12 +37,40 @@ type marketplacePayout struct {
 	PaidAt                 *time.Time `json:"paid_at"`
 }
 
-const payoutSelect = `
+// Payout statements. Each SELECT list is the column order scanPayout reads.
+const (
+	sqlPayoutByID = `
 	SELECT p.id::text, p.operator_organization_id::text, COALESCE(op.display_name, ''),
 	       p.gross_cents, p.fee_cents, p.net_cents, p.status, p.payment_provider, p.payment_reference,
 	       p.created_at, p.paid_at
 	FROM marketplace_payouts p
-	LEFT JOIN marketplace_operators op ON op.organization_id = p.operator_organization_id`
+	LEFT JOIN marketplace_operators op ON op.organization_id = p.operator_organization_id
+	WHERE p.id = $1`
+	// sqlPayoutsByIDs: the payouts whose ids are in the text array $1.
+	sqlPayoutsByIDs = `
+	SELECT p.id::text, p.operator_organization_id::text, COALESCE(op.display_name, ''),
+	       p.gross_cents, p.fee_cents, p.net_cents, p.status, p.payment_provider, p.payment_reference,
+	       p.created_at, p.paid_at
+	FROM marketplace_payouts p
+	LEFT JOIN marketplace_operators op ON op.organization_id = p.operator_organization_id
+	WHERE p.id::text = ANY($1)
+	ORDER BY p.created_at DESC`
+	sqlPayoutsPage = `
+	SELECT p.id::text, p.operator_organization_id::text, COALESCE(op.display_name, ''),
+	       p.gross_cents, p.fee_cents, p.net_cents, p.status, p.payment_provider, p.payment_reference,
+	       p.created_at, p.paid_at
+	FROM marketplace_payouts p
+	LEFT JOIN marketplace_operators op ON op.organization_id = p.operator_organization_id
+	ORDER BY p.created_at DESC, p.id DESC LIMIT $1 OFFSET $2`
+	sqlOperatorPayoutsPage = `
+	SELECT p.id::text, p.operator_organization_id::text, COALESCE(op.display_name, ''),
+	       p.gross_cents, p.fee_cents, p.net_cents, p.status, p.payment_provider, p.payment_reference,
+	       p.created_at, p.paid_at
+	FROM marketplace_payouts p
+	LEFT JOIN marketplace_operators op ON op.organization_id = p.operator_organization_id
+	WHERE p.operator_organization_id = $1
+	ORDER BY p.created_at DESC, p.id DESC LIMIT $2 OFFSET $3`
+)
 
 func scanPayout(s rowScanner) (marketplacePayout, error) {
 	var p marketplacePayout
@@ -56,14 +84,9 @@ func scanPayout(s rowScanner) (marketplacePayout, error) {
 	return p, err
 }
 
-func (m *marketplace) queryPayouts(ctx context.Context, where string, args ...interface{}) ([]marketplacePayout, error) {
-	return m.queryPayoutsTail(ctx, where+` ORDER BY p.created_at DESC`, args...)
-}
-
-// queryPayoutsTail runs payoutSelect followed by tail (WHERE, ORDER BY and
-// any LIMIT).
-func (m *marketplace) queryPayoutsTail(ctx context.Context, tail string, args ...interface{}) ([]marketplacePayout, error) {
-	rows, err := m.db.QueryContext(ctx, payoutSelect+tail, args...)
+// queryPayouts runs one of the payout statements above.
+func (m *marketplace) queryPayouts(ctx context.Context, query string, args ...interface{}) ([]marketplacePayout, error) {
+	rows, err := m.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +196,7 @@ func (m *marketplace) generatePayouts(w http.ResponseWriter, r *http.Request) {
 	}
 	payouts := []marketplacePayout{}
 	if len(ids) > 0 {
-		payouts, err = m.queryPayouts(r.Context(), ` WHERE p.id::text = ANY($1)`, pq.Array(ids))
+		payouts, err = m.queryPayouts(r.Context(), sqlPayoutsByIDs, pq.Array(ids))
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "payout read failed")
 			return
@@ -184,7 +207,6 @@ func (m *marketplace) generatePayouts(w http.ResponseWriter, r *http.Request) {
 
 func (m *marketplace) listPayouts(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	const order = ` ORDER BY p.created_at DESC, p.id DESC`
 	var payouts []marketplacePayout
 	var err error
 	var limit, offset int
@@ -194,7 +216,7 @@ func (m *marketplace) listPayouts(w http.ResponseWriter, r *http.Request) {
 		if limit, offset, ok = marketplacePage(w, r); !ok {
 			return
 		}
-		payouts, err = m.queryPayoutsTail(ctx, order+` LIMIT $1 OFFSET $2`, limit+1, offset)
+		payouts, err = m.queryPayouts(ctx, sqlPayoutsPage, limit+1, offset)
 	case mpIsOperator(ctx):
 		orgID, _, ok := m.caller(w, r)
 		if !ok {
@@ -203,7 +225,7 @@ func (m *marketplace) listPayouts(w http.ResponseWriter, r *http.Request) {
 		if limit, offset, ok = marketplacePage(w, r); !ok {
 			return
 		}
-		payouts, err = m.queryPayoutsTail(ctx, ` WHERE p.operator_organization_id = $1`+order+` LIMIT $2 OFFSET $3`, orgID, limit+1, offset)
+		payouts, err = m.queryPayouts(ctx, sqlOperatorPayoutsPage, orgID, limit+1, offset)
 	default:
 		writeJSONError(w, http.StatusForbidden, "operator role required")
 		return
@@ -364,7 +386,7 @@ func settleStripePayout(ctx context.Context, db *sql.DB, stripe stripeConfig, pa
 
 // writePayout answers with the payout's current row.
 func (m *marketplace) writePayout(ctx context.Context, w http.ResponseWriter, id string) {
-	payouts, err := m.queryPayouts(ctx, ` WHERE p.id = $1`, id)
+	payouts, err := m.queryPayouts(ctx, sqlPayoutByID, id)
 	if err != nil || len(payouts) != 1 {
 		writeJSONError(w, http.StatusInternalServerError, "payout read failed")
 		return

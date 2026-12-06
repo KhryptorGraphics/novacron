@@ -310,8 +310,7 @@ func registerBackupInternalRoutes(root *mux.Router, db *sql.DB, vmManager *core_
 			writeJSONError(w, http.StatusNotFound, "backup not found")
 			return
 		}
-		b, err := scanVMBackup(db.QueryRowContext(r.Context(),
-			`SELECT `+vmBackupColumns+` FROM vm_backups WHERE id = $1`, id.String()))
+		b, err := scanVMBackup(db.QueryRowContext(r.Context(), sqlVMBackupByID, id.String()))
 		if errors.Is(err, sql.ErrNoRows) {
 			writeJSONError(w, http.StatusNotFound, "backup not found")
 			return
