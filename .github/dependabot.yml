@@ -1,0 +1,69 @@
+version: 2
+
+# Weekly version updates. Minor and patch bumps arrive as one grouped pull
+# request per ecosystem; a major bump arrives on its own so its breaking
+# changes get a separate review. Security updates follow the same groups
+# once Dependabot security updates are switched on for the repository.
+
+updates:
+  - package-ecosystem: gomod
+    directories:
+      - "/"
+      - "/backend/core"
+      - "/backend/core/orchestration"
+      - "/cli"
+      - "/sdk/go"
+      - "/database"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 10
+    groups:
+      go-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directories:
+      - "/frontend"
+      - "/sdk/typescript"
+      - "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 10
+    groups:
+      npm-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: pip
+    directory: "/ai-engine"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      pip-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directories:
+      - "/docker"
+      - "/database"
+      - "/ai-engine"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      docker-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    groups:
+      actions-minor-and-patch:
+        update-types: [minor, patch]

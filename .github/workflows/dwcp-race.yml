@@ -1,0 +1,61 @@
+name: DWCP Race Tests
+
+# The data-plane packages under backend/core/network/dwcp run their tests with
+# the race detector here. ci.yml runs the same packages in its backend/core
+# census without -race (the whole module under -race does not fit the CI
+# budget), so concurrency bugs in the transport, sync and resilience code are
+# caught by this workflow only.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "backend/core/network/**"
+      - "backend/core/go.mod"
+      - "backend/core/go.sum"
+      - ".github/workflows/dwcp-race.yml"
+  push:
+    branches: [main]
+    paths:
+      - "backend/core/network/**"
+      - "backend/core/go.mod"
+      - "backend/core/go.sum"
+      - ".github/workflows/dwcp-race.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dwcp-race-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GO_VERSION: "1.27.4"
+
+jobs:
+  dwcp-race:
+    name: DWCP race tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: backend/core
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: backend/core/go.sum
+
+      # network/dwcp/transport/rdma compiles its cgo libibverbs variant when
+      # cgo is on, which the race detector requires.
+      - name: Install libibverbs headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libibverbs-dev
+
+      - name: Race-test network/dwcp
+        run: go test -race -short -count=1 -timeout 40m ./network/dwcp/...

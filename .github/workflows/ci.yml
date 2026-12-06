@@ -6,23 +6,32 @@ on:
   push:
     branches: [main, develop]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
-  GO_VERSION: "1.25"
-  NODE_VERSION: "20"
+  # Go 1.25 left security support when 1.27 shipped; build and test with the
+  # current release. The go.mod files declare the minimum (1.26.0).
+  GO_VERSION: "1.27.4"
+  NODE_VERSION: "24"
+  PYTHON_VERSION: "3.13"
 
 jobs:
   canonical-backend:
     name: Canonical Backend
-    runs-on: ubuntu-latest
-    # A throwaway postgres so the real-postgres tests actually RUN here
-    # instead of self-skipping. The reconcile-scoping regression
-    # (TestReconcileVMStateOnlyTouchesOwnRows) needs a real database: it is
-    # the only guard that proves a peer-owned 'running' row is not rewritten
-    # by another node's boot reconcile. Without a database it skipped, and
-    # the only CI coverage was the sqlmock query-pin.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Throwaway services so the env-gated tests actually RUN here instead of
+    # self-skipping: the real-Postgres tests (reconcile scoping, cluster
+    # identity, billing/marketplace writes, metric schema) and the Stripe
+    # client against stripe-mock.
     services:
       postgres:
-        image: postgres:15-alpine
+        image: postgres:17.12-alpine
         env:
           POSTGRES_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD || 'postgres' }}
         ports:
@@ -32,190 +41,192 @@ jobs:
           --health-interval=10s
           --health-timeout=5s
           --health-retries=10
-
+      stripe-mock:
+        image: stripe/stripe-mock@sha256:aeb96b83e87a893d2ac005e363ac01ffa6e59a5ad85b49c155dfc9129de02e78 # 0.206.0
+        ports:
+          - 12111:12111
+    env:
+      CGO_ENABLED: "1"
+      FABRIC_PGHOST: 127.0.0.1
+      FABRIC_PGPORT: "5432"
+      FABRIC_PGUSER: postgres
+      FABRIC_PGPASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD || 'postgres' }}
+      NOVACRON_TEST_DATABASE_URL: postgres://postgres:${{ secrets.CI_POSTGRES_PASSWORD || 'postgres' }}@127.0.0.1:5432/postgres?sslmode=disable
+      DB_TEST_URL: postgres://postgres:${{ secrets.CI_POSTGRES_PASSWORD || 'postgres' }}@127.0.0.1:5432/postgres?sslmode=disable
+      STRIPE_MOCK_URL: http://127.0.0.1:12111
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            go.sum
+            backend/core/go.sum
 
-      - name: Cache Go modules
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
+      - name: Install cgo prerequisites
+        # The root module links backend/core, whose rdma transport compiles a
+        # cgo libibverbs variant whenever cgo && linux.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libibverbs-dev
 
       - name: Build canonical API server
         run: go build ./backend/cmd/api-server
 
-      - name: Build canonical Docker image (docker/api.Dockerfile)
-        # Validates the repo's declared-canonical image (see docker/api.Dockerfile
-        # header / STATUS.md) actually builds on every PR. Single-arch, no push -
-        # the multi-arch buildx/publish pipeline lives in a separate workflow.
-        run: docker build -f docker/api.Dockerfile -t novacron-api:ci .
-
-      # backend/core builds and its -short suite is fully green as of 2026-09-04;
-      # the full census is gated below.
-      - name: Run canonical backend tests
-        # -race (cgo) guards the shared auth/session, WebSocket hub fan-out and
-        # healing/event-bus paths against data races.
-        env:
-          CGO_ENABLED: "1"
-        run: >
-          go test -race
-          ./backend/cmd/api-server
-          ./backend/api/graphql
-          ./backend/api/security
-          ./backend/api/websocket
-          ./backend/pkg/config
-
-      # backend/core is a separate Go module, so it needs its own step with a
-      # working-directory rather than being appended to the go test line above.
-      # Non-recursive ./vm/ (not ./vm/...) intentionally excludes the pre-existing
-      # broken sibling packages vm/drivers/kvm, vm/kata, vm/unified. -short lets the
-      # docker/containerd/kvm integration tests self-skip on a bare runner.
-      - name: Run vm/auth/netutil package tests (separate module)
-        working-directory: backend/core
-        # -race requires cgo. This gate exists to catch driver-factory-style data
-        # races (see novacron-t72) and auth-store/client-IP races before they
-        # regress invisibly.
-        env:
-          CGO_ENABLED: "1"
-        run: go test -short -race ./vm/ ./auth/... ./netutil/... ./audit/...
-
-      - name: Install backend/core cgo prerequisites
-        # network/dwcp/transport/rdma compiles its real libibverbs variant whenever
-        # cgo && linux (rdma_cgo.go: `#cgo LDFLAGS: -libverbs`; rdma_native.c includes
-        # <infiniband/verbs.h>). ubuntu-latest lacks the headers; JetPack hosts ship them.
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libibverbs-dev
-
-      # Root module (backend/cmd, backend/api, backend/pkg, backend/tests, tests/):
-      # every package, including test-only packages, must type-check.
       - name: Vet root module
-        env:
-          CGO_ENABLED: "1"
         run: go vet ./...
 
-      # backend/core/orchestration is its own module, so the backend/core ./...
-      # census below never reaches it.
-      - name: Vet and race-test backend/core/orchestration (separate module)
-        working-directory: backend/core/orchestration
-        env:
-          CGO_ENABLED: "1"
-        run: go vet ./... && go test -short -race ./...
+      # Every root-module package (backend/cmd, backend/api, backend/pkg,
+      # backend/tests, tests/) under -race: the shared auth/session, WebSocket
+      # hub fan-out, transfer admission and billing paths all run goroutines.
+      - name: Test root module (race)
+        run: go test -race -count=1 -timeout 30m ./...
 
-      # The full backend/core census: every package compiles and its -short suite
-      # is green (integration tests needing qemu/Docker self-skip on a bare runner;
-      # the vm -race step above stays as the race gate).
-      - name: Vet backend/core
-        working-directory: backend/core
+  backend-core:
+    name: Backend core module
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Vault dev server so the DWCP Vault PKI test runs instead of skipping.
+    services:
+      vault:
+        image: hashicorp/vault:1.21.4@sha256:4e33b126a59c0c333b76fb4e894722462659a6bec7c48c9ee8cea56fccfd2569
         env:
-          CGO_ENABLED: "1"
-        run: go vet ./...
-
-      - name: Run backend/core short suite (full census)
-        working-directory: backend/core
-        env:
-          CGO_ENABLED: "1"
-        run: go test -short -timeout 30m ./...
-
-  arm64-build:
-    name: Canonical Backend (arm64 cross-compile)
-    # The canonical target is multi-arch (arm64/Jetson + x86_64), but every
-    # other job in this workflow runs on x86_64 only. GitHub's hosted arm64
-    # runners are available as 'ubuntu-24.04-arm'; where that image is not
-    # available to a repo, the cross-compile below still proves the arm64
-    # build (CGO off, since the cgo dependency libibverbs has no arm64
-    # variant on the runner) rather than leaving the arch untested.
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+          VAULT_DEV_ROOT_TOKEN_ID: ci-dev-root
+          VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+        ports:
+          - 8200:8200
+        options: --cap-add=IPC_LOCK
+    env:
+      CGO_ENABLED: "1"
+      NOVACRON_TEST_VAULT_ADDR: http://127.0.0.1:8200
+      NOVACRON_TEST_VAULT_TOKEN: ci-dev-root
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            backend/core/go.sum
+            backend/core/orchestration/go.sum
 
-      - name: Cache Go modules
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Install cgo prerequisites
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libibverbs-dev
+
+      # The ONNX inference packages (dwcp/onnxinfer, prediction, partition) skip
+      # without a runtime library; install the pinned one so they run here.
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Install ONNX Runtime 1.22.1
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary :all: onnxruntime==1.22.1
+          lib="$(python -c 'import onnxruntime, os; print(os.path.join(os.path.dirname(onnxruntime.__file__), "capi"))')/libonnxruntime.so.1.22.1"
+          test -f "$lib"
+          echo "NOVACRON_ONNXRUNTIME_LIB=$lib" >> "$GITHUB_ENV"
 
-      - name: Install backend/core cgo prerequisites
+      - name: Configure the Vault PKI the security test expects
+        run: |
+          set -euo pipefail
+          v() { curl -fsS -H "X-Vault-Token: $NOVACRON_TEST_VAULT_TOKEN" "$@"; }
+          for i in $(seq 30); do curl -fsS "$NOVACRON_TEST_VAULT_ADDR/v1/sys/health" >/dev/null && break; sleep 2; done
+          v -X POST -d '{"type":"pki"}' "$NOVACRON_TEST_VAULT_ADDR/v1/sys/mounts/pki"
+          v -X POST -d '{"max_lease_ttl":"87600h"}' "$NOVACRON_TEST_VAULT_ADDR/v1/sys/mounts/pki/tune"
+          v -X POST -d '{"common_name":"dwcp-test","ttl":"8760h"}' "$NOVACRON_TEST_VAULT_ADDR/v1/pki/root/generate/internal" >/dev/null
+          v -X POST -d '{"allowed_domains":"example.com","allow_subdomains":true,"max_ttl":"72h"}' "$NOVACRON_TEST_VAULT_ADDR/v1/pki/roles/dwcp-role"
+
+      - name: Vet backend/core
+        working-directory: backend/core
+        run: go vet ./...
+
+      # The race gate for the driver factory, auth stores and client-IP code
+      # (see novacron-t72), kept separate so a race fails loudly by name.
+      - name: Race-test vm/auth/netutil/audit
+        working-directory: backend/core
+        run: go test -short -race ./vm/ ./auth/... ./netutil/... ./audit/...
+
+      # The full backend/core census: every package compiles and its -short
+      # suite is green (tests needing qemu, Docker or privileges self-skip).
+      - name: Test backend/core (short, full census)
+        working-directory: backend/core
+        run: go test -short -timeout 30m ./...
+
+      # The bridge/VLAN provisioning tests need CAP_NET_ADMIN; run the test
+      # binary in a fresh network namespace as root so they touch nothing on
+      # the runner.
+      - name: Test network/provision with CAP_NET_ADMIN
+        working-directory: backend/core
+        run: |
+          go test -c -o "$RUNNER_TEMP/provision.test" ./network/provision
+          sudo unshare --net "$RUNNER_TEMP/provision.test" -test.v -test.count=1
+
+      - name: Vet and race-test backend/core/orchestration (separate module)
+        working-directory: backend/core/orchestration
+        run: go vet ./... && go test -short -race ./...
+
+  arm64-build:
+    name: Canonical Backend (arm64)
+    # The canonical target is multi-arch (arm64/Jetson + x86_64); this leg
+    # builds and tests natively on GitHub's arm64 runner.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            go.sum
+            backend/core/go.sum
+
+      - name: Install cgo prerequisites
         # backend/core's rdma transport compiles a cgo libibverbs variant
         # whenever cgo && linux; the onnxruntime dependency also has no
         # non-cgo build, so backend/core cannot be built with CGO_ENABLED=0.
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libibverbs-dev
 
       - name: Build canonical API server (arm64)
-        env:
-          CGO_ENABLED: "1"
         run: go build ./backend/cmd/api-server
 
       - name: Vet root module (arm64)
-        env:
-          CGO_ENABLED: "1"
-        run: go vet ./backend/...
+        run: go vet ./...
 
       - name: Build backend/core (arm64, separate module)
         working-directory: backend/core
-        env:
-          CGO_ENABLED: "1"
         run: go build ./...
 
-      - name: Run canonical backend tests (arm64)
-        # No postgres service on this leg, so the real-postgres tests (the
-        # reconcile-scoping regression and the org-stamp round trip) self-skip
-        # here; the x86 Canonical Backend leg provisions a postgres service and
-        # runs them for real. The sqlmock query-pin test does run on both legs.
-        env:
-          CGO_ENABLED: "1"
-        run: >
-          go test
-          ./backend/cmd/api-server
-          ./backend/api/graphql
-          ./backend/api/security
-          ./backend/api/websocket
-          ./backend/pkg/config
+      # No postgres service on this leg, so the real-Postgres tests self-skip
+      # here; the x86 Canonical Backend job runs them for real.
+      - name: Test root module (arm64)
+        run: go test -count=1 -timeout 30m ./...
 
-      # The criterion's required command set includes the race gate; it must
-      # run on arm64 too, not only on x86. -race needs cgo, which the
-      # libibverbs-dev install above provides.
-      - name: Run vm/auth/netutil package tests (arm64, separate module)
+      - name: Race-test vm/auth/netutil/audit (arm64)
         working-directory: backend/core
-        env:
-          CGO_ENABLED: "1"
         run: go test -short -race ./vm/ ./auth/... ./netutil/... ./audit/...
 
       # The full backend/core census, so a package that only compiles on x86
       # cannot pass the arm64 leg unnoticed.
-      - name: Run backend/core short suite (arm64, full census)
+      - name: Test backend/core (arm64, short, full census)
         working-directory: backend/core
-        env:
-          CGO_ENABLED: "1"
         run: go test -short -timeout 30m ./...
 
   x86-boot-test:
     name: x86 KVM Boot Smoke Test
-    runs-on: ubuntu-latest # ubuntu-latest runners are x86_64
-    # Closes the x86-only-unit-tested deferral (driver_kvm_arch_test.go): actually
-    # boot an x86 cirros guest. GitHub runners have no /dev/kvm, so this boots under
-    # TCG software emulation, which is slow -- hence the generous job timeout -- but
-    # it is blocking: this job used to be permanently red because of a bug in its own
-    # boot pipeline (see the marker step), not because the guest failed to boot.
+    runs-on: ubuntu-24.04
+    # Boots an x86 cirros guest. GitHub runners have no /dev/kvm, so this
+    # boots under TCG software emulation, which is slow.
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install qemu-system-x86
         run: |
           sudo apt-get update
@@ -230,13 +241,10 @@ jobs:
           qemu-img info /tmp/cirros-x86.img
 
       - name: Boot-test x86 guest and wait for boot marker
-        # This step used to pipe qemu through `tee | grep -m1` under pipefail, which
-        # failed even when the guest *did* boot: grep exits on the first match, tee
-        # then dies of SIGPIPE (141) and the `&& echo` after the pipeline never runs.
-        # Capture to a file instead, let `timeout` end the guest (cirros parks at its
-        # login prompt and never exits on its own), then assert on the captured log.
-        # Every exit status is a real failure except 124, which is `timeout` reaping
-        # a guest that is still running.
+        # Capture to a file, let `timeout` end the guest (cirros parks at its
+        # login prompt and never exits on its own), then assert on the log.
+        # Every exit status is a real failure except 124, which is `timeout`
+        # reaping a guest that is still running.
         run: |
           set +e
           timeout 420 qemu-system-x86_64 \
@@ -260,69 +268,174 @@ jobs:
 
   canonical-frontend:
     name: Canonical Frontend
-    runs-on: ubuntu-latest
-
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: frontend
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
       # No dependency needs its install script for the tests, lint or build:
-      # sharp and unrs-resolver ship prebuilt binaries as optional packages,
-      # and puppeteer's browser download and msw's worker copy are unused here.
+      # sharp and unrs-resolver ship prebuilt binaries as optional packages.
       - name: Install frontend dependencies
-        working-directory: frontend
         run: npm ci --ignore-scripts
 
-      - name: Run canonical frontend tests
-        working-directory: frontend
+      - name: Type-check
+        run: npx tsc --noEmit
+
+      - name: Run the full Jest suite
         env:
           CI: "true"
-        run: >
-          npm test -- --runTestsByPath
-          src/__tests__/app/dashboard-page.test.tsx
-          src/__tests__/app/fabric-page.test.tsx
-          src/__tests__/app/billing-page.test.tsx
-          src/__tests__/app/vms-page.test.tsx
-          src/__tests__/app/analytics-page.test.tsx
-          src/__tests__/app/settings-page.test.tsx
-          src/__tests__/app/users-page.test.tsx
-          src/__tests__/app/network-page.test.tsx
-          src/__tests__/app/admin-layout.test.tsx
-          src/__tests__/accessibility/auth-accessibility.test.tsx
-          src/__tests__/components/auth/RBACGuard.test.tsx
-          src/__tests__/components/auth/RegistrationWizard.test.tsx
-          src/__tests__/hooks/useSecurity.test.tsx
-          src/__tests__/hooks/useWebSocket.test.tsx
-          src/__tests__/lib/security-api.test.ts
-          src/__tests__/lib/auth.test.ts
-          src/__tests__/lib/auth-phase3.test.ts
-          src/__tests__/app/marketplace-page.test.tsx
-          src/__tests__/app/marketplace-orders-page.test.tsx
-          src/__tests__/app/marketplace-sell-page.test.tsx
-          src/__tests__/app/marketplace-admin-page.test.tsx
-          src/__tests__/components/marketplace/RatingStars.test.tsx
-          src/__tests__/components/vm/VMBackupsCard.test.tsx
-          src/__tests__/components/monitoring/MonitoringDashboard.test.tsx
-          --coverage=false
+        run: npm test -- --ci --coverage=false
 
       - name: Lint frontend
-        working-directory: frontend
         run: npm run lint
 
       - name: Build canonical frontend
-        working-directory: frontend
         run: npm run build
+
+  clients:
+    name: Clients (CLI, Go, TypeScript and Python SDKs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            cli/go.sum
+            sdk/go/go.mod
+      - name: CLI (vet + race tests)
+        working-directory: cli
+        run: go vet ./... && go test -race -count=1 ./...
+      - name: Go SDK (vet + race tests)
+        working-directory: sdk/go
+        run: go vet ./... && go test -race -count=1 ./...
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+      - name: TypeScript SDK (test + build)
+        working-directory: sdk/typescript
+        run: npm ci --ignore-scripts && npm test && npm run build
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Python SDK (pytest)
+        working-directory: sdk/python
+        run: |
+          python -m pip install '.[test]'
+          python -m pytest
+
+  ai-engine:
+    name: AI engine (pytest)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: ai-engine
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: ai-engine/requirements.lock
+      - name: Install locked dependencies
+        run: |
+          python -m pip install --require-hashes --only-binary :all: -r requirements.lock
+      - name: pytest
+        run: python -m pytest
+
+  container-images:
+    name: Container images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Builds the three images release.yml publishes, so a Dockerfile that no
+    # longer builds (or a non-root image that cannot start) fails on the PR,
+    # not at release time. The api image is also started once.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build api image
+        run: docker build -f docker/api.Dockerfile -t novacron-api:ci .
+      - name: Build frontend image
+        run: docker build -f docker/frontend.Dockerfile -t novacron-frontend:ci .
+      - name: Build migrate image
+        run: docker build -f database/Dockerfile.migrate -t novacron-migrate:ci database
+      - name: Run the api image as its non-root user
+        run: |
+          set -euo pipefail
+          test "$(docker image inspect -f '{{.Config.User}}' novacron-api:ci)" != ""
+          test "$(docker image inspect -f '{{.Config.User}}' novacron-frontend:ci)" != ""
+          docker run --rm --entrypoint /bin/sh novacron-api:ci -c 'id -u; test "$(id -u)" != 0'
+
+  compose-validate:
+    name: Compose files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: docker compose config
+        run: |
+          set -euo pipefail
+          # The unfilled production template must be refused, and a filled
+          # copy must validate with and without the ai profile.
+          if docker compose --env-file .env.production.example -f docker-compose.yml config --quiet 2>/dev/null; then
+            echo "::error::docker-compose.yml accepted the unfilled .env.production.example"
+            exit 1
+          fi
+          prod="$RUNNER_TEMP/prod.env"
+          sed -e "s|^AUTH_SECRET=$|AUTH_SECRET=$(openssl rand -hex 32)|" \
+              -e "s|^NOVACRON_MIGRATION_SECRET=$|NOVACRON_MIGRATION_SECRET=$(openssl rand -hex 32)|" \
+              -e "s|^POSTGRES_PASSWORD=$|POSTGRES_PASSWORD=$(openssl rand -hex 32)|" \
+              -e "s|^GRAFANA_ADMIN_PASSWORD=$|GRAFANA_ADMIN_PASSWORD=$(openssl rand -hex 32)|" \
+              -e "s|^NOVACRON_PUBLIC_URL=$|NOVACRON_PUBLIC_URL=https://novacron.example.com|" \
+              .env.production.example > "$prod"
+          echo "::group::docker-compose.yml"
+          docker compose --env-file "$prod" -f docker-compose.yml config --quiet
+          docker compose --env-file "$prod" -f docker-compose.yml --profile ai config --quiet
+          echo "::endgroup::"
+          dev="$RUNNER_TEMP/dev.env"
+          sed -e "s|^AUTH_SECRET=$|AUTH_SECRET=$(openssl rand -hex 32)|" .env.example > "$dev"
+          for f in docker-compose.dev.yml docker-compose.test.yml; do
+            echo "::group::$f"
+            docker compose --env-file "$dev" -f "$f" config --quiet
+            echo "::endgroup::"
+          done
 
   p2pnet-toolkit:
     name: p2pnet toolkit (lint + unit)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck bats python3-yaml
       - name: shellcheck
@@ -334,21 +447,21 @@ jobs:
 
   fabric-acceptance:
     name: Fabric Two-Node Acceptance
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     # Real end-to-end proof that two nodes can join, dispatch a job, admit a
-    # queued transfer with an ETA, and migrate a VM cross-node — see
+    # queued transfer with an ETA, and migrate a VM cross-node - see
     # scripts/fabric/two-node-fabric-test.sh. Runs with FABRIC_REQUIRE_ALL=1:
     # every prerequisite below is installed explicitly, so a SKIP here is a
     # real gap (e.g. tc netem unavailable), not just an informational note.
     services:
       postgres:
-        image: postgres:15-alpine
+        image: postgres:17.12-alpine
         env:
-          # Localhost-only throwaway DB for this job. Sourced from an optional repo
-          # secret so a real password is masked by GitHub wherever it appears (the
-          # harness tails node logs on its failure path, and those can carry the
-          # DSN); the fallback is the public throwaway literal this job always used.
+          # Localhost-only throwaway DB for this job. Sourced from an optional
+          # repo secret so a real password is masked wherever it appears (the
+          # harness tails node logs on its failure path, and those can carry
+          # the DSN); the fallback is the public throwaway literal.
           POSTGRES_PASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD || 'postgres' }}
         ports:
           - 5432:5432
@@ -359,21 +472,16 @@ jobs:
           --health-retries=5
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ env.GO_VERSION }}
-
-      - name: Cache Go modules
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/go/pkg/mod
-            ~/.cache/go-build
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
+          cache-dependency-path: |
+            go.sum
+            backend/core/go.sum
 
       - name: Install fabric harness prerequisites
         run: |
@@ -390,16 +498,14 @@ jobs:
       - name: Run two-node fabric acceptance test
         env:
           FABRIC_REQUIRE_ALL: "1"
-          # The node-loss drill (deploy/README.md §7) runs here too: it is the
-          # only automated proof of the documented node-loss behaviour (no
-          # automatic failover, reconcile-on-restart only). It was previously
-          # exercised only by the committed evidence artifact, so a regression
-          # in the boot reconcile would not have been caught by CI.
+          # The node-loss drill (deploy/README.md section 7) runs here too: it
+          # is the only automated proof of the documented node-loss behaviour
+          # (no automatic failover, reconcile-on-restart only).
           FABRIC_DRILL: "1"
           FABRIC_PGHOST: 127.0.0.1
           FABRIC_PGPORT: "5432"
           FABRIC_PGUSER: postgres
-          # Same expression as the service container above, so the two can never
-          # drift apart; GitHub masks it in the log when it comes from the secret.
+          # Same expression as the service container above, so the two can
+          # never drift apart; GitHub masks it when it comes from the secret.
           FABRIC_PGPASSWORD: ${{ secrets.CI_POSTGRES_PASSWORD || 'postgres' }}
         run: bash scripts/fabric/two-node-fabric-test.sh

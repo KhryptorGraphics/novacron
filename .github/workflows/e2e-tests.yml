@@ -1,143 +1,172 @@
 name: E2E Tests
 
+# Two Playwright specs against one production build of the frontend:
+#   canonical-release-smoke.spec.ts  every API call answered by route mocks
+#   live-stack.spec.ts                real api-server + Postgres, nothing mocked
+
 on:
   pull_request:
     branches: [main, develop]
     paths:
-      - "frontend/src/__tests__/**"
-      - "frontend/src/contexts/RBACContext.tsx"
-      - "frontend/src/lib/auth.ts"
-      - "frontend/src/lib/api/admin.ts"
-      - "frontend/src/lib/api/networks.ts"
-      - "frontend/src/lib/api/security.ts"
-      - "frontend/src/lib/graphql/volumes.ts"
-      - "frontend/src/hooks/useWebSocket.ts"
-      - "frontend/src/hooks/useSecurity.ts"
-      - "frontend/src/hooks/useVolumes.ts"
-      - "frontend/src/components/auth/**"
-      - "frontend/src/components/dashboard/**"
-      - "frontend/src/components/storage/**"
-      - "frontend/src/components/vm/**"
-      - "frontend/src/app/admin/**"
-      - "frontend/src/app/analytics/**"
-      - "frontend/src/app/core/vms/**"
-      - "frontend/src/app/dashboard/**"
-      - "frontend/src/app/network/**"
-      - "frontend/src/app/settings/**"
-      - "frontend/src/app/storage/**"
-      - "frontend/src/app/users/**"
-      - "frontend/src/app/vms/**"
-      - "tests/e2e/canonical-release-smoke.spec.ts"
+      - "frontend/**"
+      - "backend/**"
+      - "database/**"
+      - "go.mod"
+      - "go.sum"
+      - "tests/e2e/**"
       - "playwright.config.ts"
+      - "package.json"
+      - "package-lock.json"
       - ".github/workflows/e2e-tests.yml"
-      - ".github/workflows/ci.yml"
   push:
     branches: [main, develop]
     paths:
-      - "frontend/src/__tests__/**"
-      - "frontend/src/contexts/RBACContext.tsx"
-      - "frontend/src/lib/auth.ts"
-      - "frontend/src/lib/api/admin.ts"
-      - "frontend/src/lib/api/networks.ts"
-      - "frontend/src/lib/api/security.ts"
-      - "frontend/src/lib/graphql/volumes.ts"
-      - "frontend/src/hooks/useWebSocket.ts"
-      - "frontend/src/hooks/useSecurity.ts"
-      - "frontend/src/hooks/useVolumes.ts"
-      - "frontend/src/components/auth/**"
-      - "frontend/src/components/dashboard/**"
-      - "frontend/src/components/storage/**"
-      - "frontend/src/components/vm/**"
-      - "frontend/src/app/admin/**"
-      - "frontend/src/app/analytics/**"
-      - "frontend/src/app/core/vms/**"
-      - "frontend/src/app/dashboard/**"
-      - "frontend/src/app/network/**"
-      - "frontend/src/app/settings/**"
-      - "frontend/src/app/storage/**"
-      - "frontend/src/app/users/**"
-      - "frontend/src/app/vms/**"
-      - "tests/e2e/canonical-release-smoke.spec.ts"
+      - "frontend/**"
+      - "backend/**"
+      - "database/**"
+      - "go.mod"
+      - "go.sum"
+      - "tests/e2e/**"
       - "playwright.config.ts"
+      - "package.json"
+      - "package-lock.json"
       - ".github/workflows/e2e-tests.yml"
-      - ".github/workflows/ci.yml"
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-tests-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   NODE_VERSION: "20"
+  MIGRATE_VERSION: "v4.20.1"
+  API_URL: "http://127.0.0.1:8090"
+  FRONTEND_URL: "http://127.0.0.1:3000"
+  DB_URL: "postgres://postgres:postgres@127.0.0.1:5432/novacron?sslmode=disable"
 
 jobs:
-  canonical-ui-smoke:
-    name: Canonical UI Smoke
-    runs-on: ubuntu-latest
+  browser-e2e:
+    name: Browser E2E (smoke + live stack)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: novacron
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
       - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: |
+            package-lock.json
             frontend/package-lock.json
 
-      # The root package.json has no lock file and pulls in unrelated tooling,
-      # so install only what the smoke needs, at exact versions, without
-      # lifecycle scripts, and expose it as the root node_modules.
-      - name: Install root Playwright dependencies
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: |
+            go.sum
+            backend/core/go.sum
+
+      - name: Install Playwright and frontend dependencies
         run: |
-          npm install --prefix "$RUNNER_TEMP/playwright-deps" --ignore-scripts --no-save --no-fund --no-audit \
-            @playwright/test@1.63.0 dotenv@17.2.3
-          ln -s "$RUNNER_TEMP/playwright-deps/node_modules" node_modules
-
-      - name: Install frontend dependencies
-        working-directory: frontend
-        run: npm ci --ignore-scripts
-
-      - name: Build frontend
-        working-directory: frontend
-        run: npm run build
+          npm ci --ignore-scripts --no-fund --no-audit
+          npm ci --ignore-scripts --no-fund --no-audit --prefix frontend
 
       - name: Install Playwright Chromium
         run: npx --no-install playwright install --with-deps chromium
 
+      - name: Type-check the browser suite
+        run: npm run typecheck:e2e
+
+      # One build serves both specs: the smoke mocks /api/* on any origin, the
+      # live spec needs the bundle pointed at the api-server started below.
+      - name: Build frontend
+        working-directory: frontend
+        env:
+          NEXT_PUBLIC_API_URL: ${{ env.API_URL }}
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: npm run build
+
       - name: Start frontend
         working-directory: frontend
         run: |
-          npm run start -- --port 3000 > /tmp/novacron-frontend.log 2>&1 &
-          echo $! > /tmp/novacron-frontend.pid
-
-      - name: Wait for frontend
-        run: |
-          for attempt in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:3000 >/dev/null; then
-              exit 0
-            fi
+          nohup npx --no-install next start --hostname 127.0.0.1 --port 3000 > "$RUNNER_TEMP/frontend.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null "$FRONTEND_URL/auth/login" && exit 0
             sleep 2
           done
-          echo "Frontend failed to start"
-          cat /tmp/novacron-frontend.log || true
-          exit 1
+          echo "frontend did not start"; cat "$RUNNER_TEMP/frontend.log"; exit 1
 
-      - name: Run canonical browser smoke
+      - name: Run canonical browser smoke (mocked API)
         env:
           CI: "true"
-          PLAYWRIGHT_BASE_URL: "http://127.0.0.1:3000"
-          PLAYWRIGHT_SKIP_AUTH: "true"
-        run: npx --no-install playwright test tests/e2e/canonical-release-smoke.spec.ts --project=chromium
+          PLAYWRIGHT_BASE_URL: ${{ env.FRONTEND_URL }}
+        run: npx --no-install playwright test tests/e2e/canonical-release-smoke.spec.ts
+
+      - name: Migrate and seed Postgres
+        run: |
+          go install -tags postgres "github.com/golang-migrate/migrate/v4/cmd/migrate@${MIGRATE_VERSION}"
+          (cd database && bash ./scripts/migrate.sh up)
+          for f in database/seeds/01_organizations.sql database/seeds/02_users.sql tests/e2e/fixtures/live-usage.sql; do
+            psql "$DB_URL" -v ON_ERROR_STOP=1 -q -f "$f"
+          done
+
+      - name: Build and start api-server
+        run: |
+          go build -o "$RUNNER_TEMP/api-server" ./backend/cmd/api-server
+          mkdir -p "$RUNNER_TEMP/novacron/vms"
+          AUTH_SECRET="$(openssl rand -hex 32)" \
+          NOVACRON_MIGRATION_SECRET="$(openssl rand -hex 32)" \
+          API_PORT=8090 \
+          STORAGE_PATH="$RUNNER_TEMP/novacron/vms" \
+          CORS_ALLOWED_ORIGINS="$FRONTEND_URL" \
+          NOVACRON_RATE_PER_MIGRATION=0.5 \
+            nohup "$RUNNER_TEMP/api-server" > "$RUNNER_TEMP/api-server.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null "$API_URL/health" && exit 0
+            sleep 1
+          done
+          echo "api-server did not become ready"; cat "$RUNNER_TEMP/api-server.log"; exit 1
+
+      - name: Run live-stack journey (real api-server + Postgres)
+        env:
+          CI: "true"
+          PLAYWRIGHT_BASE_URL: ${{ env.FRONTEND_URL }}
+          NOVACRON_E2E_LIVE: "1"
+          NOVACRON_E2E_API_URL: ${{ env.API_URL }}
+        run: npx --no-install playwright test tests/e2e/live-stack.spec.ts
+
+      - name: Collect server logs
+        if: always()
+        run: mkdir -p tests/e2e/reports && cp "$RUNNER_TEMP"/*.log tests/e2e/reports/
 
       - name: Upload Playwright report
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: canonical-release-smoke-report
-          path: |
-            tests/e2e/reports/**
-            /tmp/novacron-frontend.log
-
-      - name: Stop frontend
-        if: always()
-        run: |
-          if [ -f /tmp/novacron-frontend.pid ]; then
-            kill "$(cat /tmp/novacron-frontend.pid)" || true
-          fi
+          name: browser-e2e-report
+          path: tests/e2e/reports/
+          retention-days: 14
+          if-no-files-found: ignore

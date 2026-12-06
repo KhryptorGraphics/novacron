@@ -1,0 +1,339 @@
+name: Release
+
+# Builds and publishes a NovaCron release when a v* tag is pushed:
+#   - api-server binaries for linux/amd64 and linux/arm64 (CGO off, the same
+#     build docker/api.Dockerfile ships and ci.yml builds on every push)
+#   - the novacron CLI for linux, macOS and Windows
+#   - an SPDX SBOM of every binary and a SHA256SUMS file
+#   - multi-arch images ghcr.io/<owner>/novacron-api, -frontend and -migrate
+#   - a GitHub Release with the files above and generated notes
+#
+# workflow_dispatch builds everything and, with dry_run left at true,
+# publishes nothing. Publishing from a dispatch needs dry_run=false and a
+# v* tag selected as the ref. Tag only commits on which ci.yml is green.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build everything but push no image and create no release"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: "1.27.4"
+
+jobs:
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      registry: ${{ steps.resolve.outputs.registry }}
+    steps:
+      - name: Resolve version and publish mode
+        id: resolve
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          publish=false
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == refs/tags/v* ]]; then
+            publish=true
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && "$DRY_RUN" == "false" ]]; then
+            publish=true
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="$GITHUB_REF_NAME"
+            if ! [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::tag $version is not a semantic version (vMAJOR.MINOR.PATCH[-PRERELEASE])"
+              exit 1
+            fi
+          else
+            if [[ "$publish" == "true" ]]; then
+              echo "::error::publishing needs a v* tag as the workflow ref; dispatch with dry_run=true to build a branch"
+              exit 1
+            fi
+            version="v0.0.0-dev.${GITHUB_SHA::12}"
+          fi
+          {
+            echo "version=$version"
+            echo "publish=$publish"
+            echo "registry=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          } >> "$GITHUB_OUTPUT"
+          echo "version=$version publish=$publish"
+
+  binaries:
+    name: Binaries, SBOM and checksums
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            go.sum
+            cli/go.sum
+
+      - name: Build api-server (linux/amd64, linux/arm64)
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            out="build/novacron-api-server_${VERSION}_linux_${arch}"
+            mkdir -p "$out"
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" \
+              go build -trimpath -ldflags "-s -w" -o "$out/novacron-api-server" ./backend/cmd/api-server
+            cp LICENSE "$out/"
+          done
+
+      - name: Build CLI
+        working-directory: cli
+        run: |
+          set -euo pipefail
+          build_date="$(git log -1 --format=%cI)"
+          ldflags="-s -w -X main.Version=${VERSION} -X main.GitCommit=${GITHUB_SHA} -X main.BuildDate=${build_date}"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            goos="${target%/*}"
+            goarch="${target#*/}"
+            ext=""
+            [[ "$goos" == "windows" ]] && ext=".exe"
+            out="../build/novacron_${VERSION}_${goos}_${goarch}"
+            mkdir -p "$out"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags "$ldflags" -o "$out/novacron${ext}" ./cmd/novacron
+            cp ../LICENSE "$out/"
+          done
+
+      - name: Check the built binaries
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            go version -m "build/novacron-api-server_${VERSION}_linux_${arch}/novacron-api-server" \
+              | grep -qx $'\tbuild\tGOARCH='"$arch"
+          done
+          "build/novacron_${VERSION}_linux_amd64/novacron" version | tee /tmp/cli-version.txt
+          grep -qF "$VERSION" /tmp/cli-version.txt
+
+      - name: Package archives
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cd build
+          for dir in */; do
+            dir="${dir%/}"
+            if [[ "$dir" == *_windows_* ]]; then
+              zip -qr "../dist/${dir}.zip" "$dir"
+            else
+              tar -czf "../dist/${dir}.tar.gz" "$dir"
+            fi
+          done
+
+      - name: Generate SBOM
+        uses: anchore/sbom-action@cbc38865ddc58538a945a03d89c790e960422bf2 # v0.24.4
+        with:
+          path: build
+          format: spdx-json
+          output-file: dist/novacron_${{ env.VERSION }}_sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+          syft-version: v1.57.2
+
+      - name: Write checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload release files
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  images:
+    name: Image ${{ matrix.image.name }} (${{ matrix.arch }})
+    needs: prepare
+    # Each architecture builds natively, so no QEMU emulation is involved.
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - { name: api, file: docker/api.Dockerfile, context: . }
+          - { name: frontend, file: docker/frontend.Dockerfile, context: . }
+          - { name: migrate, file: database/Dockerfile.migrate, context: database }
+        arch: [amd64, arm64]
+    env:
+      PUBLISH: ${{ needs.prepare.outputs.publish }}
+      IMAGE: ${{ needs.prepare.outputs.registry }}/novacron-${{ matrix.image.name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+
+      - name: Build (and push by digest when publishing)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.image.context }}
+          file: ${{ matrix.image.file }}
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: ${{ env.PUBLISH == 'true' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=cacheonly' }}
+          provenance: ${{ env.PUBLISH == 'true' && 'mode=max' || 'false' }}
+          sbom: ${{ env.PUBLISH == 'true' }}
+          cache-from: type=gha,scope=${{ matrix.image.name }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image.name }}-${{ matrix.arch }}
+
+      - name: Record digest
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        if: env.PUBLISH == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.image.name }}-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  manifests:
+    name: Publish ${{ matrix.image }} manifest
+    needs: [prepare, images]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [api, frontend, migrate]
+    env:
+      IMAGE: ${{ needs.prepare.outputs.registry }}/novacron-${{ matrix.image }}
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-${{ matrix.image }}-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # vX.Y.Z gives X.Y.Z and X.Y; latest follows the newest stable tag
+      # (prerelease tags such as v1.2.0-rc.1 never move it).
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Create multi-arch manifest
+        working-directory: /tmp/digests
+        run: |
+          set -euo pipefail
+          tags=()
+          while IFS= read -r tag; do
+            tags+=(-t "$tag")
+          done < <(jq -r '.tags[]' <<<"$DOCKER_METADATA_OUTPUT_JSON")
+          sources=()
+          for digest in *; do
+            sources+=("${IMAGE}@sha256:${digest}")
+          done
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "${IMAGE}:${DOCKER_METADATA_OUTPUT_VERSION}"
+
+  release:
+    name: GitHub Release
+    needs: [prepare, binaries, manifests]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.version }}
+      REGISTRY: ${{ needs.prepare.outputs.registry }}
+    steps:
+      - name: Download release files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          notes="Images: \`${REGISTRY}/novacron-api:${version}\`, \`${REGISTRY}/novacron-frontend:${version}\`, \`${REGISTRY}/novacron-migrate:${version}\` (linux/amd64, linux/arm64). Verify downloads with \`sha256sum -c SHA256SUMS\`."
+          flags=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "NovaCron $TAG" --generate-notes --notes "$notes")
+          if [[ "$TAG" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" "${flags[@]}" dist/*
