@@ -392,7 +392,7 @@ func TestWorkUnitArtifactTransferRejectsCorruptBody(t *testing.T) {
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("corrupt transfer status = %d, want 400", response.Code)
 	}
-	if _, err := os.Lstat(workUnitArtifactPath(storagePath, digest)); !os.IsNotExist(err) {
+	if _, err := os.Lstat(mustWorkUnitArtifactPath(t, storagePath, digest)); !os.IsNotExist(err) {
 		t.Fatalf("a body that failed its digest check must not enter the cache (stat err = %v)", err)
 	}
 }
@@ -477,7 +477,7 @@ func TestPruneWorkUnitArtifactsKeepsReferencedAndRecentInputs(t *testing.T) {
 	// stays inside the grace window — that is the race guard under test.
 	stale := time.Now().Add(-2 * workUnitCacheEvictGrace)
 	for _, hash := range []string{referenced, oldest} {
-		if err := os.Chtimes(workUnitArtifactPath(storagePath, hash), stale, stale); err != nil {
+		if err := os.Chtimes(mustWorkUnitArtifactPath(t, storagePath, hash), stale, stale); err != nil {
 			t.Fatalf("backdate %s: %v", hash, err)
 		}
 	}
@@ -494,13 +494,13 @@ func TestPruneWorkUnitArtifactsKeepsReferencedAndRecentInputs(t *testing.T) {
 
 	pruneWorkUnitArtifacts(t.Context(), db, storagePath)
 
-	if _, err := os.Lstat(workUnitArtifactPath(storagePath, referenced)); err != nil {
+	if _, err := os.Lstat(mustWorkUnitArtifactPath(t, storagePath, referenced)); err != nil {
 		t.Fatalf("a referenced artifact must never be evicted: %v", err)
 	}
-	if _, err := os.Lstat(workUnitArtifactPath(storagePath, fresh)); err != nil {
+	if _, err := os.Lstat(mustWorkUnitArtifactPath(t, storagePath, fresh)); err != nil {
 		t.Fatalf("an artifact inside the grace window must survive: %v", err)
 	}
-	if _, err := os.Lstat(workUnitArtifactPath(storagePath, oldest)); !os.IsNotExist(err) {
+	if _, err := os.Lstat(mustWorkUnitArtifactPath(t, storagePath, oldest)); !os.IsNotExist(err) {
 		t.Fatalf("the oldest unreferenced artifact should be evicted (stat err = %v)", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -516,7 +516,7 @@ func TestPruneWorkUnitArtifactsDoesNothingWithoutProvenReferences(t *testing.T) 
 		t.Fatalf("seed artifact: %v", err)
 	}
 	stale := time.Now().Add(-2 * workUnitCacheEvictGrace)
-	if err := os.Chtimes(workUnitArtifactPath(storagePath, hash), stale, stale); err != nil {
+	if err := os.Chtimes(mustWorkUnitArtifactPath(t, storagePath, hash), stale, stale); err != nil {
 		t.Fatalf("backdate: %v", err)
 	}
 
@@ -535,7 +535,7 @@ func TestPruneWorkUnitArtifactsDoesNothingWithoutProvenReferences(t *testing.T) 
 
 	pruneWorkUnitArtifacts(t.Context(), db, storagePath)
 
-	if _, err := os.Lstat(workUnitArtifactPath(storagePath, hash)); err != nil {
+	if _, err := os.Lstat(mustWorkUnitArtifactPath(t, storagePath, hash)); err != nil {
 		t.Fatalf("a truncated reference scan must prune nothing: %v", err)
 	}
 }
@@ -674,5 +674,50 @@ func TestWorkUnitArtifactUploadAboveTheJSONCapIsNotTruncated(t *testing.T) {
 	if body.SHA256 != hex.EncodeToString(want[:]) || body.SizeBytes != int64(len(artifact)) {
 		t.Fatalf("upload = %s/%d bytes, want %s/%d; the body was truncated",
 			body.SHA256, body.SizeBytes, hex.EncodeToString(want[:]), len(artifact))
+	}
+}
+
+func mustWorkUnitArtifactPath(t *testing.T, storagePath, hash string) string {
+	t.Helper()
+	path, err := workUnitArtifactPath(storagePath, hash)
+	if err != nil {
+		t.Fatalf("workUnitArtifactPath(%q): %v", hash, err)
+	}
+	return path
+}
+
+// Only a lowercase SHA-256 hex digest may name a cache file; anything else,
+// including a traversal, is refused before a path is built.
+func TestWorkUnitArtifactPathRejectsNonDigestNames(t *testing.T) {
+	storagePath := t.TempDir()
+	digest := strings.Repeat("ab", sha256.Size)
+	path, err := workUnitArtifactPath(storagePath, digest)
+	if err != nil || path != filepath.Join(workUnitArtifactDir(storagePath), digest) {
+		t.Fatalf("valid digest: path = %q, err = %v", path, err)
+	}
+	for _, name := range []string{
+		"",
+		"..",
+		"../../../etc/passwd",
+		"../" + digest[3:],
+		strings.ToUpper(digest),
+		digest[:63],
+		digest + "0",
+		digest[:62] + "/x",
+		strings.Repeat("g", 64),
+	} {
+		if p, err := workUnitArtifactPath(storagePath, name); err == nil {
+			t.Errorf("workUnitArtifactPath(%q) = %q, want an error", name, p)
+		}
+	}
+}
+
+func TestStoreWorkUnitArtifactAtHashRejectsInvalidExpectedHash(t *testing.T) {
+	storagePath := t.TempDir()
+	if _, _, _, err := storeWorkUnitArtifactAtHash(storagePath, "../escape", strings.NewReader("x")); err == nil {
+		t.Fatal("a non-digest expected hash must be refused")
+	}
+	if entries, _ := os.ReadDir(workUnitArtifactDir(storagePath)); len(entries) != 0 {
+		t.Fatalf("a refused store must not touch the cache, found %d entries", len(entries))
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -666,7 +667,11 @@ func peerHasWorkUnitArtifact(addr, secret, hash string) (bool, error) {
 }
 
 func uploadWorkUnitArtifact(addr, secret, storagePath, hash string) error {
-	file, err := os.Open(workUnitArtifactPath(storagePath, hash))
+	path, err := workUnitArtifactPath(storagePath, hash)
+	if err != nil {
+		return err
+	}
+	file, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("open local artifact %s: %w", hash, err)
 	}
@@ -762,8 +767,15 @@ func workUnitArtifactDir(storagePath string) string {
 	return filepath.Join(storagePath, "fabric", "artifacts")
 }
 
-func workUnitArtifactPath(storagePath, sha256Hex string) string {
-	return filepath.Join(workUnitArtifactDir(storagePath), sha256Hex)
+// workUnitArtifactPath is the cache file of the artifact whose SHA-256 is
+// sha256Hex. Only a lowercase 64-digit hex digest names a file, and the joined
+// path must be a direct child of the artifact cache, so no caller can reach a
+// file outside it.
+func workUnitArtifactPath(storagePath, sha256Hex string) (string, error) {
+	if !validWorkUnitArtifactHash(sha256Hex) {
+		return "", fmt.Errorf("invalid artifact hash %q", sha256Hex)
+	}
+	return safeJoin(workUnitArtifactDir(storagePath), sha256Hex)
 }
 
 func workUnitDir(storagePath, workUnitID string) string {
@@ -778,12 +790,12 @@ func workUnitAttemptPath(storagePath, workUnitID string) string {
 	return filepath.Join(workUnitDir(storagePath, workUnitID), "attempt")
 }
 
+// workUnitArtifactHashPattern is a SHA-256 digest in lowercase hex, the only
+// form an artifact name takes.
+var workUnitArtifactHashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
 func validWorkUnitArtifactHash(sha256Hex string) bool {
-	if len(sha256Hex) != sha256.Size*2 || strings.ToLower(sha256Hex) != sha256Hex {
-		return false
-	}
-	decoded, err := hex.DecodeString(sha256Hex)
-	return err == nil && len(decoded) == sha256.Size
+	return workUnitArtifactHashPattern.MatchString(sha256Hex)
 }
 
 func validateWorkUnitArtifacts(storagePath string, hashes []string) (int64, error) {
@@ -853,6 +865,9 @@ func storeWorkUnitArtifactAtHash(storagePath, expectedHash string, source io.Rea
 	if strings.TrimSpace(storagePath) == "" {
 		return "", 0, false, fmt.Errorf("storage path is required")
 	}
+	if expectedHash != "" && !validWorkUnitArtifactHash(expectedHash) {
+		return "", 0, false, fmt.Errorf("invalid artifact hash %q", expectedHash)
+	}
 	dir := workUnitArtifactDir(storagePath)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", 0, false, fmt.Errorf("create artifact cache: %w", err)
@@ -889,7 +904,10 @@ func storeWorkUnitArtifactAtHash(storagePath, expectedHash string, source io.Rea
 	if expectedHash != "" && sha256Hex != expectedHash {
 		return "", 0, false, errWorkUnitArtifactHashMismatch
 	}
-	destination := workUnitArtifactPath(storagePath, sha256Hex)
+	destination, err := workUnitArtifactPath(storagePath, sha256Hex)
+	if err != nil {
+		return "", 0, false, err
+	}
 	if _, err := os.Lstat(destination); err == nil {
 		if existingSize, verifyErr := verifyWorkUnitArtifact(storagePath, sha256Hex); verifyErr == nil && existingSize == size {
 			return sha256Hex, size, true, nil
@@ -908,10 +926,10 @@ func storeWorkUnitArtifactAtHash(storagePath, expectedHash string, source io.Rea
 }
 
 func verifyWorkUnitArtifact(storagePath, expectedHash string) (int64, error) {
-	if !validWorkUnitArtifactHash(expectedHash) {
-		return 0, fmt.Errorf("invalid artifact hash %q", expectedHash)
+	path, err := workUnitArtifactPath(storagePath, expectedHash)
+	if err != nil {
+		return 0, err
 	}
-	path := workUnitArtifactPath(storagePath, expectedHash)
 	info, err := os.Lstat(path)
 	if err != nil {
 		return 0, err
@@ -1027,7 +1045,11 @@ func pruneWorkUnitArtifacts(ctx context.Context, db *sql.DB, storagePath string)
 		if now.Sub(artifact.modTime) < workUnitCacheEvictGrace {
 			continue
 		}
-		if err := os.Remove(workUnitArtifactPath(storagePath, artifact.hash)); err == nil {
+		path, err := workUnitArtifactPath(storagePath, artifact.hash)
+		if err != nil {
+			continue
+		}
+		if err := os.Remove(path); err == nil {
 			total -= artifact.size
 		}
 	}

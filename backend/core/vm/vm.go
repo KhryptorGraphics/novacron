@@ -322,7 +322,6 @@ type VM struct {
 	stoppedAt  *time.Time
 	cgroupPath string
 	netns      string
-	ipAddress  string
 	statsLock  sync.RWMutex
 	stats      VMStats
 	// New fields for enhanced VM management
@@ -701,13 +700,6 @@ func (vm *VM) Start() error {
 		return fmt.Errorf("failed to assign process to cgroups: %w", err)
 	}
 
-	// Set up network if needed
-	if vm.config.NetworkID != "" {
-		if err := vm.setupNetwork(); err != nil {
-			return fmt.Errorf("failed to set up network: %w", err)
-		}
-	}
-
 	now := time.Now()
 	vm.startedAt = &now
 	vm.state = StateRunning
@@ -823,7 +815,6 @@ func (vm *VM) GetInfo() VMInfo {
 		StoppedAt:   vm.stoppedAt,
 		Tags:        vm.config.Tags,
 		NetworkID:   vm.config.NetworkID,
-		IPAddress:   vm.ipAddress,
 		RootFS:      vm.config.RootFS,
 	}
 
@@ -965,14 +956,6 @@ func (vm *VM) assignToCgroups() error {
 	// In a full implementation, we would assign the process to created cgroups
 	// For now, we'll just log and return success
 	log.Printf("Assigned VM %s (PID %d) to cgroups", vm.ID(), vm.pid)
-	return nil
-}
-
-func (vm *VM) setupNetwork() error {
-	// In a full implementation, we would set up the network namespace
-	// For now, we'll just log and return success
-	vm.ipAddress = "10.0.0.1" // Placeholder
-	log.Printf("Set up network for VM %s with IP %s", vm.ID(), vm.ipAddress)
 	return nil
 }
 

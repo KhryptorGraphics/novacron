@@ -11,11 +11,10 @@ api-server links the package through `vm`.
 
 ## Library code not wired into any binary
 
-`distributed_storage*.go`, `replicator.go`, `http_replicator.go`,
-`tiering.go` and `health.go` (sharded/replicated volumes over HTTP between
-storage nodes, hot/warm/cold tiering, health checks) compile and have unit
-tests, but no server or agent code constructs them. They have not been run
-across real nodes.
+`distributed_storage*.go`, `replicator.go`, `tiering.go` and `health.go`
+(sharded/replicated volumes, hot/warm/cold tiering, health checks) compile and
+have unit tests, but no server or agent code constructs them. They have not
+been run across real nodes.
 
 `compression`, `deduplication` and `encryption` are imported only by
 `distributed_storage.go`, so they are compiled into the binaries but never

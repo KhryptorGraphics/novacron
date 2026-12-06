@@ -1240,7 +1240,7 @@ func (d *KVMDriverEnhanced) createDiskImage(ctx context.Context, config VMConfig
 		diskSizeMB = config.MemoryMB * 10 // 10x memory size for disk
 	}
 
-	createCmd := exec.CommandContext(ctx, "qemu-img", "create",
+	createCmd := exec.CommandContext(ctx, netutil.FixedPath("qemu-img"), "create",
 		"-f", "qcow2",
 		diskPath,
 		fmt.Sprintf("%dM", diskSizeMB))

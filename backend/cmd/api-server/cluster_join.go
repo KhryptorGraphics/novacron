@@ -365,6 +365,14 @@ func registerClusterJoinRoutes(root *mux.Router, apiRouter *mux.Router, db *sql.
 			writeJSONError(w, http.StatusForbidden, "invalid or stale join signature")
 			return
 		}
+		// The signature covers the address as sent; from here on only its
+		// parsed host:port form is dialled, registered and stored.
+		addr, err := normalizePeerAddr(req.Addr)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		req.Addr = addr
 
 		// Verify the joiner is actually reachable and answering with ITS OWN
 		// credential BEFORE touching the peer map — a bogus addr must never

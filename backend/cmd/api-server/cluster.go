@@ -10,8 +10,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -219,14 +222,60 @@ func fetchPeerCapacityFor(peers map[string]string, addr string) (NodeCapacity, e
 	return fetchPeerCapacityWithSecret(addr, secret)
 }
 
+// errInvalidPeerAddr refuses a peer address that is not a plain host:port.
+var errInvalidPeerAddr = errors.New("peer address must be a plain host:port")
+
+// peerHostnamePattern is a DNS hostname: dot-separated labels of letters,
+// digits and inner hyphens.
+var peerHostnamePattern = regexp.MustCompile(`^(?i)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+
+// normalizePeerAddr returns addr rebuilt from its parsed host and port. A peer
+// API address is a bare host:port: a scheme, path, query, userinfo or a port
+// outside 1..65535 is refused, and so are unspecified, multicast and
+// link-local IPs (169.254.0.0/16 and fe80::/10 hold cloud metadata services),
+// so a join request cannot point this node's credentialed capacity call at
+// anything but a host:port. Fabric peers on private ranges and loopback pass.
+func normalizePeerAddr(addr string) (string, error) {
+	host, portText, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", errInvalidPeerAddr, err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("%w: invalid port %q", errInvalidPeerAddr, portText)
+	}
+	portText = strconv.Itoa(port)
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.Zone() != "" || ip.IsUnspecified() || ip.IsMulticast() ||
+			ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return "", fmt.Errorf("%w: address %s is not a peer address", errInvalidPeerAddr, ip)
+		}
+		return net.JoinHostPort(ip.String(), portText), nil
+	}
+	// An all-numeric name is an IP spelling netip refused (e.g. leading zeros),
+	// not a hostname.
+	if len(host) > 253 || !peerHostnamePattern.MatchString(host) ||
+		strings.Trim(host, "0123456789.") == "" {
+		return "", fmt.Errorf("%w: invalid host %q", errInvalidPeerAddr, host)
+	}
+	return net.JoinHostPort(strings.ToLower(host), portText), nil
+}
+
 // fetchPeerCapacityWithSecret is fetchPeerCapacityFor with the credential
 // supplied by the caller (the join/heartbeat paths must use the credential
-// they resolved explicitly rather than re-reading env at call time).
+// they resolved explicitly rather than re-reading env at call time). addr is
+// normalized first: the request goes only to a plain host:port rebuilt from
+// its parsed parts.
 func fetchPeerCapacityWithSecret(addr, secret string) (NodeCapacity, error) {
 	var c NodeCapacity
+	peerAddr, err := normalizePeerAddr(addr)
+	if err != nil {
+		return c, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, netutil.PeerURL(addr, "/internal/cluster/capacity"), nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, netutil.PeerURL(peerAddr, "/internal/cluster/capacity"), nil)
 	if secret != "" {
 		req.Header.Set("X-Migration-Secret", secret)
 	}

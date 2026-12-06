@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -45,9 +46,15 @@ var compareHashAndPassword = bcrypt.CompareHashAndPassword
 
 // dummyPasswordHash is compared against when the username is unknown, so an
 // unknown username costs the same bcrypt work as a known one and login time
-// does not reveal which usernames exist.
+// does not reveal which usernames exist. The hashed password is random bytes
+// generated once per process: no password can match it, and there is no
+// literal to leak.
 var dummyPasswordHash = sync.OnceValue(func() []byte {
-	hash, err := bcrypt.GenerateFromPassword([]byte("novacron-timing-equalizer"), bcrypt.DefaultCost)
+	password := make([]byte, 32)
+	if _, err := rand.Read(password); err != nil {
+		panic(fmt.Sprintf("generate dummy password: %v", err))
+	}
+	hash, err := bcrypt.GenerateFromPassword(password, bcrypt.DefaultCost)
 	if err != nil {
 		panic(fmt.Sprintf("generate dummy bcrypt hash: %v", err))
 	}
