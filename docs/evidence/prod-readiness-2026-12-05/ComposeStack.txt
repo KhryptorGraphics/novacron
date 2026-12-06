@@ -1,0 +1,186 @@
+ComposeStack evidence transcript (2026-12-05). Compose project ncpr, host ports 28000-28099, temp /tmp/nc-pr-compose. No secrets recorded.
+
+PLAN
+1. docker compose config -q for every compose file (7 root + 2 under configs/).
+2. Single production stack = docker-compose.yml (nginx front door, postgres, migrate, api, frontend, prometheus, grafana, postgres-exporter; ai-engine+redis behind profile "ai"); delete docker-compose.prod.yml / .production.yml / .improved.yml after folding.
+3. Pin third-party images; novacron images from ${NOVACRON_REGISTRY}/novacron-*:${NOVACRON_VERSION}.
+4. Hygiene: ${VAR:?} secrets, no published DB/Redis, healthchecks, limits, logging, non-root, read_only/cap_drop, named volumes.
+5. Live proofs: migrate exit 0, API health/readiness, login through nginx incl. WebSocket, hypervisor service decision, Prometheus targets + promtool, Grafana provisioning + dashboard metric check.
+6. Drills: pg backup/restore (scripts/ops/pg-backup.sh, pg-restore.sh), upgrade, down/up persistence, API kill -> restart.
+7. Makefile docker targets run or removed; make test-unit + make test-cache against docker-compose.test.yml.
+
+LOG
+Decision: hypervisor service (backend/core/cmd/novacron in docker/hypervisor.Dockerfile). Nothing dials HYPERVISOR_ADDRS: grep of backend/ for HypervisorAddrs consumers outside backend/pkg/config/config.go returns nothing; the api-server runs the VM manager in-process. Build probe running (see below).
+
+STATUS: inspection done | NEXT: rewrite compose files, Dockerfiles, nginx, monitoring configs; live bring-up
+
+== config -q BEFORE changes (env: dummy values for every secret) ==
+$ docker compose -p ncpr -f <file> config -q
+BEFORE docker-compose.yml rc=0
+BEFORE docker-compose.prod.yml rc=0
+BEFORE docker-compose.production.yml rc=0
+BEFORE docker-compose.improved.yml rc=0
+BEFORE docker-compose.dev.yml rc=0
+BEFORE docker-compose.test.yml rc=0
+BEFORE docker-compose.cache.yml rc=0
+BEFORE configs/docker-compose.monitoring.yml rc=0
+BEFORE configs/monitoring-stack.yml rc=0
+(all parse; config -q does not check bind sources/build targets: dev/test mounted ./deployment/monitoring/* which no longer exists; cache.yml built ./cmd/cache-monitor which does not exist in backend/core/cmd.)
+
+== Decision: single production file = docker-compose.yml ==
+Folded in: production.yml's nginx TLS front door, ${VAR:?} secrets, unpublished postgres/api, pinned network subnet + NOVACRON_TRUSTED_PROXIES; improved.yml's json-file logging, limits, start_period. Dropped: hypervisor service (see below), redis from the default set (api-server reads no REDIS_* key; redis kept only for the optional ai profile).
+
+== Deleted files (evidence) ==
+docker-compose.prod.yml, docker-compose.production.yml, docker-compose.improved.yml: folded into docker-compose.yml (no Makefile/script/workflow reference; .env.example and docs mention them -> reported).
+docker-compose.cache.yml + docker/cache-monitor.Dockerfile + configs/redis/{redis-master,sentinel-1,sentinel-2,sentinel-3}.conf: Redis cluster/sentinel for a cache no shipped binary uses; cache-monitor builds ./cmd/cache-monitor which does not exist (ls backend/core/cmd -> novacron only); SecEdge F5 (open Redis, published ports).
+configs/docker-compose.monitoring.yml, configs/monitoring-stack.yml, configs/prometheus/{alertmanager,dwcp-alerts,dwcp-recording-rules,dwcp-scrape-config}.yml, configs/grafana/dwcp-*.json: DWCP-only monitoring; `go list -deps ./backend/cmd/api-server | grep -c dwcp` = 0 (533 deps listed), so no deployed binary exports dwcp_* metrics. GoCoreNet-3 told about its README references.
+configs/postgres/init.sql: ad-hoc schema + admin/admin123 user (SecEdge F13), only used by docker-compose.improved.yml.
+docker/api-simple.Dockerfile, docker/api-improved.Dockerfile: duplicate images of the same ./backend/cmd/api-server binary; referenced only by STATUS.md text and a .gitignore comment.
+docker/migrate.Dockerfile + docker/migrate-entrypoint.sh: second migration tool; compose now uses database/Dockerfile.migrate (the image release.yml publishes as novacron-migrate).
+docker/api-entrypoint.sh: no longer used (api.Dockerfile runs the binary directly; DB wait is in the server, migrations in the migrate service). APIHardening-3 updated the main.go comment that named it.
+
+== promtool (prom/prometheus:v3.16.0) ==
+$ promtool check config /etc/prometheus/prometheus.yml
+  SUCCESS: 1 rule files found
+ SUCCESS: /etc/prometheus/prometheus.yml is valid prometheus config file syntax
+$ promtool check rules /etc/prometheus/rules/novacron.yml
+  SUCCESS: 10 rules found
+$ promtool test rules novacron_test.yml   (configs/prometheus/tests)
+  SUCCESS   (first run caught float equality 9.999999999999999E-02 vs 0.1 in my test; fixed with round())
+
+STATUS: compose/dockerfiles/nginx/monitoring configs/Makefile/ops scripts written | NEXT: build images (waiting for load), bring stack up, proofs, drills, test env, make targets
+
+== L1: redis (profile ai) refuses to start without REDIS_PASSWORD ==
+$ docker compose -p ncpr --env-file env.noredis --profile ai up -d --no-deps redis ; ps ; logs
+ncpr-redis-1 restarting Restarting (2) 1 second ago
+redis-1  | sh: REDIS_PASSWORD: REDIS_PASSWORD is required for the ai profile
+(first attempt started fine only because my shell still exported REDIS_PASSWORD from an earlier command; re-run after `unset`.)
+With the password: unauthenticated `redis-cli ping` -> "NOAUTH Authentication required."; REDISCLI_AUTH ping -> PONG; /proc/1/cmdline = "redis-server *:6379" (password not on the command line).
+Main stack without secrets: `env -i ... docker compose -f docker-compose.yml config -q` -> rc=1 "required variable POSTGRES_PASSWORD is missing a value".
+
+== config -q AFTER ==
+docker-compose.yml (env file) rc=0; with --profile ai rc=0; docker-compose.dev.yml (AUTH_SECRET set) rc=0; docker-compose.test.yml rc=0; test with all profiles rc=0
+nginx -t (uid 101, read-only rootfs, tmpfs /tmp,/var/cache/nginx): syntax is ok / test is successful
+
+== Images ==
+docker/api.Dockerfile rewritten: golang:1.25-alpine builder -> alpine:3.24.4 runtime (ca-certificates, qemu-img, tzdata), uid 1000, no Python venv (the backend/services Python was never started), no entrypoint script.
+novacron/novacron-api:dev 78.4MB; `docker run --entrypoint sh ... id` -> uid=1000(novacron); qemu-img 11.0.5; /var/lib/novacron{,/vms,/backups} owned by novacron.
+docker/frontend.Dockerfile: node:18-alpine (EOL, SecEdge F15) -> node:24.23.0-alpine. node:22 was tried first: its npm 10 rejects the lock ("lock file's postcss@8.4.31 does not satisfy postcss@8.5.34", from the lock's overrides); `npm ci --dry-run --ignore-scripts` on a copy of package.json+lock under node:24.23.0-alpine (npm 11.21.3) succeeds. Runtime ships production deps only (npm prune --omit=dev), `next start` as uid 1000 (node).
+First full build failed in backend/core/auth/two_factor_service.go ("undefined: errors": another worker's in-progress edit); 90 s later `go build ./auth/` rc=0 and `docker compose build api` rc=0.
+
+== Live stack (project ncpr, env /tmp/nc-pr-compose/env.prod: throwaway secrets, ports 28080/28443/28090/28030) ==
+$ docker compose -p ncpr --env-file env.prod up -d --no-build --wait postgres migrate api prometheus grafana postgres-exporter
+api running Up (healthy); grafana healthy; migrate Exited (0); postgres healthy; postgres-exporter healthy; prometheus healthy
+migrate log: 1/u ... 25/u payout_paying_totp_step; "[INFO] Current migration version: 25"; ls database/migrations/*.up.sql | wc -l = 24, "/u " lines in log = 24 (numbering has a gap); schema_migrations = 25|f
+api /health -> {"checks":{"database":"ok","storage":"ok"},...,"status":"healthy"}; /livez -> {"status":"alive"}; /readyz -> {"status":"ready"}
+api :9100/metrics (internal only): 55 novacron_*/go_sql* sample lines
+Prometheus /api/v1/targets: grafana http://grafana:3000/metrics up; novacron-api http://api:9100/metrics up; postgres http://postgres-exporter:9187/metrics up; prometheus http://localhost:9090/metrics up
+Prometheus /api/v1/rules: 4 groups 10 rules, all health ok
+Grafana /api/health database ok version 13.3.2; /api/search: novacron-api "NovaCron API", novacron-postgres "NovaCron PostgreSQL" in folder NovaCron; datasource uid prometheus -> health "Successfully queried the Prometheus API."; anonymous /api/search -> 401
+Grafana logs, first boot: 2 errors "Failed to read plugin provisioning files ... /etc/grafana/provisioning/plugins" and ".../alerting: no such file" -> added configs/grafana/provisioning/{plugins,alerting}/*.yml (empty, valid); x_xss_protection deprecation warn -> GF_SECURITY_X_XSS_PROTECTION=false. After restart: no level=error lines; only warn left is "search-manifest-watcher: source listed zero manifests" (Grafana-internal, no config knob found).
+
+== nginx front door (uid 101, read-only, envsubst template) ==
+http://127.0.0.1:28080/health -> 200; http :28080/x -> 301 https://localhost:28443/x (first version redirected to https://127.0.0.1/x, dropping the port: now nginx.conf is a template filled with NOVACRON_PUBLIC_URL at start)
+https://localhost:28443/health (proxied to api) -> {"checks":{"database":"ok","storage":"ok"},...,"status":"healthy"}
+Headers: first version duplicated X-Frame-Options (api DENY + nginx SAMEORIGIN) and Referrer-Policy; now nginx adds a header only when the upstream did not: /health -> no-referrer, nosniff, DENY, HSTS (one each); non-API page -> HSTS, nosniff, SAMEORIGIN, strict-origin-when-cross-origin.
+Host listeners after up: *:28080, *:28443, 127.0.0.1:28090 (prometheus), 127.0.0.1:28030 (grafana); postgres/api/exporter not published.
+
+== Browser-style login through nginx (python urllib + websockets, Origin https://localhost:28443, self-signed cert) ==
+POST /api/auth/register -> 201 (NOVACRON_ALLOW_REGISTRATION=true in the drill env; default false)
+POST /api/auth/login -> 200 ACAO: https://localhost:28443 HSTS present nosniff present; token present: True
+GET /api/auth/me -> 200 {"user":{"email":"drill1@example.com",...,"role":"viewer",...}}
+WS wss://localhost:28443/api/ws/metrics (subprotocol bearer,<token>, same Origin) -> 101 open, subprotocol=bearer, first message {"type":"metric","source":"system","metrics":{"currentCpuUsage":...}}
+WS same with Origin https://evil.example -> 403 Forbidden
+(frontend page checks run after the frontend image build, below)
+
+== Drill: API crash -> restart ==
+`docker kill -s KILL` is a manual stop for Docker (status=exited exit=137, restarts=0: restart policies ignore it by design). Real crash instead:
+$ docker exec ncpr-api-1 kill -ABRT 1
+right after: status=running restarts=1; after: health=healthy restarts=1 (StartedAt 02:44:45 -> 02:44:52); log "SIGABRT: abort"; https://localhost:28443/health -> healthy
+
+== Drill: Postgres backup -> wipe volume -> restore (scripts/ops/pg-backup.sh, pg-restore.sh) ==
+Data: 2 users registered through nginx (drill1, drill2). Fingerprint = count + md5 of ordered id||email||password_hash (users), id||name (organizations), public table count, schema_migrations.
+before:   users|2|c97c60b1d974d1d492ede8841a06b8d3  organizations|3|62bbe96c6b92d29ac203585c866cc827  tables|38  schema|25|f
+$ COMPOSE_ENV_FILE=env.prod COMPOSE_PROJECT_NAME=ncpr scripts/ops/pg-backup.sh /tmp/nc-pr-compose/backups
+pg-backup: ok .../novacron-novacron-20261206T024538Z.dump (110512 bytes, 281 TOC entries, sha256 in ....sha256)   (files mode 0600)
+$ docker compose down; docker volume rm ncpr_postgres_data; up -d ... (fresh volume)
+migrate exit=0, 24 "/u" lines (all migrations applied to the empty volume)
+wiped:    users|0|  organizations|1|...(default org from migrations)  tables|38  schema|25|f ; login drill1 -> HTTP 401
+$ ASSUME_YES=1 scripts/ops/pg-restore.sh .../novacron-novacron-20261206T024538Z.dump
+pg-restore output (last 15 lines kept): stopping api / restoring (281 TOC entries) / starting api (migrate reran, exited) / "pg-restore: ok, api is healthy"; separately `sha256sum --check *.sha256` -> OK
+restored: users|2|c97c60b1d974d1d492ede8841a06b8d3  organizations|3|62bbe96c6b92d29ac203585c866cc827  tables|38  schema|25|f
+diff before restored -> identical; login drill1 -> 200 with token
+Failure paths: truncated dump -> "pg_restore: error: could not read from input file" / "is not a pg_dump custom-format archive" rc=1, api untouched (running, healthy); dump with one extra byte + its old .sha256 -> "checksum mismatch" rc=1; users fingerprint unchanged.
+
+== Drill: down + up keeps state ==
+Before `docker compose down` (volumes kept): users|2|c97c60b1...; Prometheus had scraped for ~15 min.
+After `up -d`: users|2|c97c60b1d974d1d492ede8841a06b8d3, organizations|3|62bbe96c... (identical); Prometheus query up{job="novacron-api"} at now-420s (before the down) -> [1796524921,"1"] (TSDB survived); Grafana folder "drill-marker" created before a later down/up is still listed after it.
+Volumes: ncpr_api_data ncpr_grafana_data ncpr_postgres_data ncpr_prometheus_data (named, survive down).
+
+== Drill: upgrade (old image -> image from newer tree, stack running) ==
+v1 = images built from commit 6196a576 (HEAD, private worktree /tmp/nc-pr-compose/v1 with the new api.Dockerfile): novacron-api:v1, novacron-migrate:v1 (migrations to 000022).
+$ (fresh postgres volume) NOVACRON_VERSION=v1 docker compose up -d postgres migrate api ; register up1..up3
+v1: schema|22|f, users|3|754f71db6eac537a0d4e891d4273baea. (v1 api reported "unhealthy": the compose healthcheck probes /readyz, which HEAD's binary does not have -> 404; it served /api/auth/register fine.)
+$ docker compose up -d postgres migrate api      (NOVACRON_VERSION back to dev = working tree)
+migrate log: 23/u metrics_retention, 24/u networks_tenancy, 25/u payout_paying_totp_step, version 25; api image novacron-api:dev health=healthy
+after: users|3|754f71db6eac537a0d4e891d4273baea (identical), schema|25|f; login up1 -> 200 token
+
+== hypervisor service: removed ==
+What: docker/hypervisor.Dockerfile packaged backend/core/cmd/novacron (a separate node agent with its own VM manager, :9000, /healthz) on alpine 3.17 with libvirt/qemu, seccomp:unconfined + NET_ADMIN (SecEdge F12).
+Purpose: none in the stack. The only link was api env HYPERVISOR_ADDRS=hypervisor:9000; grep of backend/ finds no consumer of cfg.VM.HypervisorAddrs outside backend/pkg/config/config.go (parsed + validated, never dialed). The api-server runs the VM manager in-process. No /dev/kvm was passed, so it could not run guests either.
+Build: attempt 1 failed in `go mod download` ("lookup proxy.golang.org ... no such host", a transient DNS failure of the build container; `docker run alpine nslookup proxy.golang.org` worked a minute later); attempt 2 cancelled while waiting for a heavy slot (host load > 16). Whether it builds is therefore NOT RUN.
+Removed: hypervisor services from docker-compose.yml/prod.yml/test.yml, docker/hypervisor.Dockerfile, docker/hypervisor-entrypoint.sh (no reference left outside docs and .beads). backend/core/cmd/novacron itself is GoCore's and stays.
+
+== make test-unit (Docker golang:1.25-bookworm, as uid 1000, caches in ~/.cache/novacron-docker) ==
+ok  github.com/khryptorgraphics/novacron/backend/core/vm   30.450s
+ok  github.com/khryptorgraphics/novacron/backend/core/auth 0.787s
+rc=0   (old target ran only -run "Test.*Fixed" = one test, as root, golang:1.25 which is not pullable here)
+Removed Makefile targets: test-integration*, test-multicloud*, test-cache*, test-sdk*, test-chaos* (their backend/tests packages are deleted by GoSatellites-3: go-redis-only/no-op/unconditional-skip tests), test-performance, test-memory, test-cpu-profile, test-report, test-metrics, test-docs (echo-only), docker-test (--abort-on-container-exit on services that never exit), docker-test-env (duplicate), `docker system prune -f` in clean-all (destroys other projects' state on a shared daemon). lint/gosec/nancy images (golangci/golangci-lint:latest, securecodewarrior/gosec:latest which is not the gosec project, sonatypecommunity/nancy) replaced by pinned `go run` of golangci-lint v2.15.0, gosec v2.30.0, govulncheck v1.10.0.
+
+== Full stack (all 9 services) ==
+$ docker compose -p ncpr --env-file env.prod up -d --no-build --wait
+api healthy; frontend healthy; grafana healthy; migrate Exited (0); nginx healthy; postgres healthy; postgres-exporter healthy; prometheus healthy
+frontend: user=1000:1000 ReadonlyRootfs=true; image novacron/novacron-frontend:dev 1.25GB (node_modules 506M prod-only + .next 303M)
+Bundle: `grep -rl "localhost:8090\|localhost:8080" .next/static` -> 0 files (NEXT_PUBLIC_API_URL empty: same-origin calls through nginx)
+Through nginx (https://localhost:28443):
+GET /auth/login -> 200 16973 bytes, has <input>, title "NovaCron - Distributed Cloud Hypervisor"; its first /_next/static chunk -> 200 173025 bytes; GET /login -> 200 after the redirect
+POST /api/auth/register -> 201; POST /api/auth/login -> 200, ACAO https://localhost:28443; GET /api/auth/me -> 200 role viewer
+WS /api/ws/metrics same Origin -> 101 subprotocol=bearer, metric message; foreign Origin -> 403
+/internal/billing/usage -> 404 (not proxied), /metrics -> 404 (not proxied)
+
+== Grafana dashboard queries vs exported metrics (dash_check.py: metric names in every panel expr vs Prometheus __name__ values + recording rules, then runs the query) ==
+NovaCron API: 22 queries; all reference existing metrics except novacron_websocket_messages_received_total, which the api only creates when a client sends a control message (backend/api/websocket/handlers.go:919/961/1003); no data yet for the 5xx ratio (no 5xx served) and WS sent rate (window). Earlier "DEAD status_class" was a checker false positive (label inside by()).
+NovaCron PostgreSQL: 13 queries, all return data.
+Removed dashboards: configs/grafana/dwcp-*.json (every panel queried dwcp_* metrics no deployed binary exports).
+
+== Test environment (docker-compose.test.yml, COMPOSE_PROJECT_NAME=ncpr-test, TEST_*_PORT=28011-28013) ==
+$ make test-env-up  -> rc=2: api-server exited (1) "AUTH_SECRET must be set to a strong secret of at least 16 characters"; `docker inspect` showed AUTH_SECRET=7.46... : my unquoted all-digit test secret was parsed by YAML as a number. Fixed (quoted string values).
+$ docker compose -f docker-compose.test.yml up -d --wait   (images already built by the first make run)
+api-server Up (healthy); migrate Exited (0); postgres healthy; redis-master healthy; GET 127.0.0.1:28013/readyz -> {"status":"ready"}; redis-cli ping -> PONG; listeners 127.0.0.1:28011-28013 only
+$ make test-env-down -> containers and ncpr-test volumes removed
+make test-cache: NOT RUN — target removed with its package (backend/tests/cache deleted by GoSatellites-3: it tested go-redis against bare Redis, no NovaCron code).
+Removed from docker-compose.test.yml: rabbitmq (no consumer), prometheus/grafana (mounted deleted ./deployment/monitoring files; no test consumer), hypervisor-service (docker.sock mount), frontend, redis replicas (consumers deleted), localstack (docker.sock, multicloud tests deleted), mock-cloud-metadata (./tests/mocks/cloud-metadata does not exist), network-simulator (privileged, ./tests/network does not exist); owasp/zap2docker-stable (discontinued) -> ghcr.io/zaproxy/zaproxy:2.17.1; grafana/k6:latest -> ghcr.io/grafana/k6:2.4.0 (tags checked with docker manifest inspect). SecEdge L5: no docker.sock, no privileged service, every port on 127.0.0.1.
+
+== Makefile targets run ==
+`make` (no target) -> help incl. db-help, rc=0
+make build PROD_ENV_FILE=/nonexistent -> "/nonexistent not found: copy .env.production.example ..." rc=2 (guard)
+make prod-config -> "docker-compose.yml: valid"; make prod-ps -> 8 services listed; make prod-backup BACKUP_DIR=... -> "pg-backup: ok ... (111476 bytes, 281 TOC entries)"
+make test-unit -> rc=0 (above); make test-env-up -> rc=2 then fixed (above); make test-env-down -> removed
+build (= docker compose build): exercised as `docker compose build api|frontend|migrate` (rc=0 each).
+NOT RUN: prod-up/prod-down/prod-logs/prod-restore via make (same compose/script commands were run directly above), test-unit-race, test-unit-coverage, test-benchmarks-vm, lint-backend, security-scan, vulnerability-check, ci-*, run-example (budget; see report).
+
+== docker-compose.dev.yml (COMPOSE_PROJECT_NAME=ncpr-dev, DEV_* ports 28050-28052) ==
+up -d --wait postgres migrate api -> api healthy, migrate Exited (0); /readyz -> ready; CORS preflight from http://localhost:28052 -> 204 with Access-Control-Allow-Origin: http://localhost:28052; down -v.
+frontend (next dev on the bind-mounted ./frontend) NOT RUN: it writes ./frontend/.next, and only FrontendApp may run next dev in the repo.
+
+== make test-benchmarks ==
+rc=2: BenchmarkVMCreation runs; ListVMs-20 34287853 32.89 ns/op; FAIL BenchmarkVMManagerOperations/CreateVM and BenchmarkConcurrentVMOperations: vm_benchmark_test.go:66/:135 "INVALID_ARGUMENT: owner_id is required" (test code in backend/tests/benchmarks predates the owner_id requirement; reported to GoSatellites-3, owner). No root-owned files left in the tree by the Docker targets (find -user root: none).
+
+== Teardown ==
+docker compose -p ncpr ... --profile ai down -v: volumes ncpr_* removed, network removed; ncpr-test and ncpr-dev stacks downed with -v; images removed: novacron/novacron-{api,migrate}:{dev,v1}, novacron/novacron-frontend:dev, local retags node:22.23.5-alpine, node:24.23.0-alpine and the node:22/24 mirror pulls; private worktree /tmp/nc-pr-compose/v1 removed.
+
+STATUS: done — single production compose built, run, drilled; dev/test compose verified; Makefile rewritten | NEXT (for parent): see report requests (.env.production.example keys, docs paths, CLAUDE.md make targets, hypervisor build NOT RUN)
+
+== make test-benchmarks, rerun after GoSatellites-3's fix to vm_benchmark_test.go ==
+ok  github.com/khryptorgraphics/novacron/backend/tests/benchmarks  5.776s   rc=0 (BenchmarkVMCreation, BenchmarkVMManagerOperations/{CreateVM,ListVMs}, BenchmarkConcurrentVMOperations); no root-owned files left in the tree.
+STATUS: done | NEXT: parent requests in the final report

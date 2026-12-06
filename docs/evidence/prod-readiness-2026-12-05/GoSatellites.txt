@@ -1,0 +1,167 @@
+GoSatellites evidence - 2026-12-05 (worker GoSatellites-3, resume of a dead worker)
+Scope: cli, sdk/go, k8s-operator, tools/indexer, backend/api/backup, backend/examples(+backup), backend/pkg/logger,
+backend/tests, tests/** (not tests/e2e, tests/ml). Temp /tmp/nc-pr-sat, pg container nc-pr-sat-pg :15450, api :18199.
+Plan: (1) finish CLI rewrite (partial pkg edits found) and test; (2) decide backend/tests/sdk cross-language test;
+(3) per-module build/vet/test -race census; (4) delete dead modules with evidence; (5) CLI live e2e vs api-server;
+(6) sdk/go live program; (7) k8s-operator build + kubeconform; (8) tools/indexer; (9) tests/*.md report files; (10) govulncheck.
+
+== Milestone 0: environment
+docker run nc-pr-sat-pg (postgres:17-alpine) ; migrate.sh up -> "21/u marketplace, 22/u vm_backups, 23/u metrics_retention, Migrations completed successfully"
+CLI initial state: go build ./... FAILED (internal/commands/vm.go used removed api.VirtualMachine etc.; cli/cmd imported nonexistent github.com/novacron/dwcp-sdk-go)
+
+
+== Milestone 1: CLI rewrite (cli module)
+Found: pkg/{api,auth,config,service} rewritten to canonical routes by the dead worker; internal/commands/vm.go,
+vm_ops.go still on removed k8s-style types -> module did not compile. stubs.go: 22 commands answering "not yet implemented".
+Done: new internal/commands/{session,auth,config,backup}.go; vm.go rewritten (list/get/create/delete/start/stop/pause/
+resume/restart/migrate/metrics on /api/v1/vms); root.go (SilenceUsage/SilenceErrors so errors print once, no usage dump);
+session renewal with refresh-token rotation; tokens.json beside --config.
+Deleted: cli/internal/commands/stubs.go (22 "not yet implemented" commands), vm_ops.go (old types; resize/console
+had no server route), cli/cmd/root.go + cli/cmd/vm.go (package cmd, imported nonexistent github.com/novacron/dwcp-sdk-go
+root package / unreachable from cmd/novacron/main.go), cli/DESIGN.md (design of a different tool `nova` with plugins/caching).
+Test isolation bug found+fixed: first test run wrote ~/.novacron (root flag default reset cfgFile); tests now pass --config;
+the files it created (20:00, test ports) were removed.
+$ cd cli && go build ./... && go vet ./... && go test -race -count=1 ./...
+ok github.com/novacron/cli/internal/commands ; ok .../pkg/api ; ok .../pkg/service   (rc=0)
+
+== Milestone 2: sdk/go
+Evidence: root package `dwcp` spoke a binary TCP protocol on :9000 (MsgTypeAuth 0x01...); no listener in backend/cmd/api-server
+(grep MsgTypeAuth/DefaultPort 9000: only test fixtures). novacron/client.go used /api/templates, /api/migrations, /api/nodes,
+/version, /api/metrics/system (none exist); enhanced_client.go used /api/ai/*, /api/federation/* (none exist) + redis/gobreaker.
+Done: deleted client.go, vm.go, go.mod.enhanced, go.sum, novacron/{client,types,enhanced_client}.go; new stdlib-only
+novacron/{client,auth,vms,backups,fabric,marketplace}.go on the canonical routes + client_test.go; examples/basic rewritten
+(login, nodes, list VMs, create/get/delete VM).
+$ cd sdk/go && go build ./... && go vet ./... && go test -race -count=1 ./...  -> ok .../novacron (rc=0)
+
+
+== Milestone 3: server contract changes (from Main) applied
+CLI: new `novacron images [--node]` (GET /api/images?node_id=, {images:[{name,size_bytes,format}]}), --image help now
+"file name of an image on the target node"; 403 test (server reason printed, no usage). SDK: ListImages. Tests green.
+
+== Milestone 4: deletions in backend/tests (evidence)
+backend/tests/sdk: generated scripts import github.com/novacron/sdk-go / require('novacron-sdk') / python novacron.Client /
+  Java (none exist: real are github.com/novacron/dwcp-sdk-go, @novacron/dwcp-sdk, python dwcp.Client); error/async/feature/perf
+  generators return "# ... test" comments; parsePerformanceMetrics returns hard-coded 100ms/200ms/50rps. Tests nothing.
+backend/tests/cache: only go-redis against bare Redis (no NovaCron import); parseMemoryUsage returns 1MB placeholder.
+backend/tests/chaos: every inject* stopFunc is `return nil`; simulateOperation = rand.Float64()>0.1; metrics rand.Float64().
+backend/tests/multicloud: TestAWS/Azure/GCPProvider t.Skip("... provider implementation required") unconditionally.
+backend/tests/integration: SELECT 1, information_schema probe, scratch table rollback; no NovaCron code.
+ComposeStack-3 agreed to drop the Makefile targets test-integration/multicloud/cache/chaos/sdk.
+Kept: backend/tests/benchmarks (benchmarks backend/core/vm), backend/tests/comprehensive/{storage,vm_lifecycle} (backend/core).
+
+== Milestone 5: tests/ tree triage
+Deleted (all AI-agent reports with unreproducible claims, e.g. "96.2% coverage", "Agent 23", "Hive Mind"): tests/*.md, *.json,
+  *.out, tests/integration-results/, tests/reports/, tests/output/, load/*.md, unit/initialization/*.md.
+Deleted (cannot run): tests/unit/**/*.js|ts|tsx (require ../../src/services/*, ../../../src/init, frontend
+  @/components/vm/VMCard, @/hooks/useApi, @/types/vm - none exist), tests/setup.js, tests/*.test.js, test_mle_star_workflow.js
+  (requires ../src/mle-star), integration/**/*.js (runner requires ../utils/metrics-collector - never existed),
+  integration-test.sh / run-comprehensive-tests.sh (MLE-Star/claude-flow), tests/*.py (import ai_engine.app,
+  ai_engine.predictive_scaling, ModelManager, enterprise_intelligence, predictive_scaling - none exist; grep found no class),
+  tests/mlops (imports backend.core.mlops - absent), tests/quality, tests/load + tests/simulation + tests/performance/*.js
+  (k6 against /api/v1/dwcp/migrations, /api/v1/metrics/cpu, /api/v1/vms/batch, /api/v1/p2p/... - not routes; k6 not installed;
+  PerfDrills owns scripts/perf), tests/chaos (chaos-mesh selectors app: novacron-api/novacron-core; no k8s deployment of
+  NovaCron exists), tests/mutation, tests/benchmarks, tests/utils.
+tests/unit/ml/test_tcsfeel_calibration.py: run -> 3 FAILED (accuracy below baseline); PythonCensus-3 took it to tests/ml; my copy deleted.
+E2EBrowser-3 is dropping the root package.json scripts/jest config that pointed at tests/unit, tests/integration/runners, tests/setup.js.
+
+== Milestone 6: tools/indexer deleted
+Qdrant + OpenAI embeddings indexer (paid API; violates local/free rule); my-app/ = untouched create-next-app scaffold.
+The deleted update-code-memory.yml ran root python scripts, never tools/indexer. No go.mod/workflow/Makefile references.
+CIWorkflows-3 told: nothing needs a workflow.
+
+== Milestone 7: k8s-operator
+$ go build -p 4 ./... -> build_rc=0 (673 s under load)
+$ kubeconform v0.8.0 -strict -summary deploy/crds/*.yaml deploy/rbac/*.yaml deploy/operator.yaml deploy/monitoring/servicemonitor.yaml
+  -> 15 resources, Valid 7, Invalid 0, Errors 8 (no published JSON schema for CustomResourceDefinition / ServiceMonitor /
+  PrometheusRule in yannh or datreeio catalogs: 404) -> CRDs validated with a real kube-apiserver instead:
+New test pkg/apis/novacron/v1/crds_envtest_test.go (envtest, skips without KUBEBUILDER_ASSETS): installs deploy/crds, creates every
+deploy/examples/*.yaml with FieldValidation=Strict.
+  setup-envtest use 1.33.x -> /tmp/nc-pr-sat/envtest/k8s/1.33.0-linux-amd64
+  first run: FAIL ai-scheduling-policy.yaml: strict decoding error: unknown field "spec.modelConfig.trainingConfig.hyperparameters"
+  (Go type TrainingConfig has Hyperparameters; CRD lacked it) -> CRD fixed (hyperparameters: object, preserve-unknown-fields)
+  rerun: --- PASS: TestCRDsAndExamplesAgainstAPIServer (6.02s)
+Deleted k8s-operator/cmd/manager/main.go.backup (.go.backup is never compiled).
+
+
+== Milestone 8: live CLI against a real api-server (127.0.0.1:18199, pg nc-pr-sat-pg, migrations to 25, seeds 01+02)
+go build -o /tmp/nc-pr-sat/api-server ./backend/cmd/api-server -> rc=0 (first attempt rc=1: backend/core/auth/two_factor_service.go
+  undefined errors/bcrypt - another worker's edit in progress; retried later, rc=0)
+Server env: AUTH_SECRET/NOVACRON_MIGRATION_SECRET = fresh openssl rand -hex 32, STORAGE_PATH=/tmp/nc-pr-sat/data, images dir data/images
+  with blank.qcow2 (qemu-img create 1G). HOME=/tmp/nc-pr-sat/home for the CLI.
+Note: migrations 000024/000025 appeared after my first migrate; before applying them login answered 503
+  "authentication temporarily unavailable" (server log: pq: column "last_step" does not exist).
+48 commands x `--help` -> "help checks done fail=0 (48 commands)"
+$ novacron vm list (no config)        -> Error: no cluster configured: run `novacron config set-cluster <name> --server <url>` then `novacron login` [rc=1]
+$ novacron login ... wrong password   -> Error: login failed: invalid credentials [rc=1]
+$ printf ... | novacron login --cluster lab --server http://127.0.0.1:18199 --user admin@novacron.io --password-stdin
+  -> Logged in to lab (http://127.0.0.1:18199) as admin@novacron.io, role admin [rc=0]
+$ novacron whoami -> User admin@novacron.io, Role admin, Two-factor no, Session dcdb6faf-..., [rc=0]
+$ novacron images -> NAME blank.qcow2 FORMAT qcow2 SIZE 192.0 KiB [rc=0]
+$ novacron fabric nodes -> sat-a amd64 20 cores 78.5 GiB free 31.0 GiB yes [rc=0]
+$ novacron fabric usage -> Window ..., Est. cost $0.0000, rates note [rc=0]
+$ novacron fabric invoices -> No invoices found [rc=0]
+$ novacron marketplace offers / orders -> No offers found / No orders found [rc=0]
+$ novacron marketplace earnings -> Pending $0.00 Accrued $0.00 Paid $0.00 + 12 monthly rows [rc=0]
+$ novacron vm get 00000000-... -> Error: failed to get VM: vm not found [rc=1]
+$ novacron vm create badimg --image /etc/passwd -> Error: failed to create VM: image must be the name of a file in the node's image directory [rc=1]
+$ novacron marketplace cancel nope -> Error: failed to cancel order: order not found [rc=1]
+$ novacron vm create cli-live-1 --vcpus 1 --memory-mb 256 --disk-gb 1 --image blank.qcow2 -o json
+  -> id 6dba819e-..., state stopped, node_id sat-a, placed_by cluster-scheduler(best-fit) [rc=0]
+$ novacron vm start|pause|resume|stop -> is running / is paused / is running / is stopped [rc=0 each]
+$ novacron vm pause on a STOPPED vm -> Error: failed to pause VM: internal server error [rc=1]  (server answers 500; reported)
+$ novacron backup create VM -> Backup a2012178-... started (running) ; backup list --vm -> completed 192.0 KiB ; backup get -> SHA-256 3b107e52...
+$ novacron backup restore B --name cli-live-restored -> new VM 77e9dd0c-..., Restored from a2012178-... [rc=0]
+Session renewal: tokens.json expiresAt forced to 2020-01-01; `novacron whoami` -> rc=0; refresh-token sha256 prefix 0dd573072cd4 -> 64c8328b8c29
+  (rotated and saved), new expiresAt 2026-12-07T02:36:06Z.
+Viewer (viewer1, --config home/viewer.yaml): vm start -> Error: failed to start VM: insufficient permissions [rc=1];
+  vm create -> insufficient permissions [rc=1]; vm get (other org) -> vm not found [rc=1]; logout -> Logged out of lab; whoami -> not logged in.
+$ novacron -c nosuch vm list -> Error: cluster "nosuch" not found in .../config.yaml [rc=1]
+$ novacron config set-cluster bad --server notaurl -> Error: invalid server URL "notaurl": want http://host:port or https://host:port [rc=1]
+$ novacron -c dead login (http://127.0.0.1:1) -> Error: login failed: cannot reach http://127.0.0.1:1: dial tcp ...: connection refused [rc=1]
+$ novacron vm migrate VM --to no-such-node -> Error: failed to migrate VM: internal server error [rc=1] (server 500; reported)
+$ novacron fabric job submit --command /bin/true -> Job 2367960e-... running on sat-a ; fabric jobs -> completed ; job cancel -> cancelled
+$ novacron vm delete (both), backup delete, logout -> rc=0 ; vm list after logout -> not logged in [rc=1]
+No command printed a stack trace or usage dump on a server error.
+
+== Milestone 9: live Go SDK program (sdk/go/examples/basic) against the same server
+$ NOVACRON_USER=operator1@novacron.io go run ./examples/basic -name sdk-live-1 -image blank.qcow2
+  logged in as operator1@novacron.io (role operator), token expires 2026-12-07T02:36:29Z
+  node sat-a: amd64, 20 cores, 128/80429 MiB allocated, 31 GiB free, reachable=true
+  image blank.qcow2 (qcow2, 196624 bytes)
+  1 VMs visible
+  created VM 9c338a2b-... (sdk-live-1) on sat-a, state stopped, placed by cluster-scheduler(best-fit)
+  read back VM 9c338a2b-...: state stopped, 1 vCPU, 256 MiB
+  deleted VM 9c338a2b-...   [rc=0]   (GetVM after delete -> IsNotFound)
+$ NOVACRON_USER=viewer1 ... -> create VM: novacron: HTTP 403: insufficient permissions (exit 1)
+Drift fixed from the live run: docs said create "starts" the VM; the server creates it stopped (CLI Short + SDK doc corrected).
+
+
+== Milestone 10: census results and final checks
+Root module, ./backend/tests/... ./tests/... (before the later deletions): go vet -> vet_rc=0
+  go test -race: benchmarks ok; comprehensive/storage FAIL "race detected" in backend/core/storage/tiering.go:316/320 vs :514/:560
+  (reported to GoCore-3, not my file); comprehensive/vm_lifecycle FAIL fork/exec EPERM 10/10 (legacy VM.Start uses CLONE_NEW* flags;
+  BackupSandbox-3 confirmed) -> test fixed: capability probe + precise skip, success_rate now counts only successful starts.
+  rerun: --- PASS TestVMLifecycleComprehensive (Performance_Tests SKIP with reason) ; ok
+Deleted later (fake): tests/dwcp_race_fix_test.go (tests a mock defined in the same file), tests/security (16 test funcs with empty
+  bodies `{}`), tests/performance (createPerformanceCluster returns &TestCluster{}, CreateVolume returns &Volume{}, nil),
+  tests/automation + tests/coverage (separate modules, no importer/CI/Makefile reference, tooling for nothing that runs).
+backend/api/backup: build_rc=0 vet_rc=0 test ok (1.083s). No importer anywhere; server backups are backend/cmd/api-server/vm_backups.go
+  + backup_*.go. KEPT (builds and passes) - proposed for deletion in the report.
+backend/examples: build_rc=0 vet_rc=0 (no tests); Makefile run-example uses ./vm_migration -> kept.
+backend/examples/backup: build_rc=0 vet_rc=0; test NOT RUN (heavy slot wait; census stopped at budget).
+backend/pkg/logger: build/vet ok, `go test -race` -> no test files. tests/verification: vet ok, `go test -race` -> ok verification 1.025s.
+tests/integration: NOT RUN (stopped before reaching it).
+govulncheck: cli -> "Your code is affected by 0 vulnerabilities" (1 pkg/2 module vulns not called); sdk/go -> No vulnerabilities found;
+  backend/pkg/logger -> No vulnerabilities found. k8s-operator / examples / api/backup / verification / integration: NOT RUN.
+Cleanup: service nc-pr-sat-api stopped, container nc-pr-sat-pg removed, /tmp/nc-pr-sat removed, ~/.novacron absent.
+
+After GoCore-3 fixed tiering.go: go test -race -count=1 ./backend/tests/comprehensive/... -> ok storage 1.952s, ok vm_lifecycle 1.185s
+/tmp/nc-pr-sat removed (after chmod u+w on read-only module cache), 0 nc-pr-sat containers.
+STATUS: done | NEXT: parent: tests/integration census, examples/backup test, govulncheck on remaining kept modules, decide k8s-operator + backend/api/backup
+
+== Follow-up: backend/tests/benchmarks (ComposeStack-3 report: make test-benchmarks "owner_id is required")
+Fixed vm_benchmark_test.go: CreateVM requests now carry OwnerID/TenantID and Type process (the command-based benchmark VMs);
+process driver base_path = b.TempDir() (was /var/lib/novacron -> permission denied unprivileged); concurrent benchmark used
+per-goroutine counters -> duplicate VM ids across workers deleted each other's dirs -> shared atomic counter.
+$ go test -race -run '^$' -bench=. -benchtime=20x ./backend/tests/benchmarks/ -> ok 1.073s (4 benchmarks report ns/op)
+ComposeStack-3 confirmed: make test-benchmarks (golang:1.25-bookworm, Docker) -> ok 5.776s, rc=0, all four benchmarks run.

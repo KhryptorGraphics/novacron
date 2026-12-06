@@ -1,0 +1,101 @@
+TenancyFix evidence transcript (2026-12-05)
+Scope: backend/cmd/api-server/networks.go, realtime_events.go (+tests), backend/api/graphql/**, backend/api/websocket/**
+Findings: H2 (interfaces gate), M5 (GraphQL volumes), M6 (networks tenancy), M7 (VM events/alerts), LD3 (WebSocket caps)
+
+== M5 GraphQL volume API ==
+Fix: backend/api/graphql/http.go: whole volume API admin/super-admin only (volumes carry no organization);
+  body capped at 64 KiB (413), batched array requests refused, query <= 8 KiB, selection depth <= 8;
+  pagination 1-based, page 1..1000000, pageSize 1..100, integral; createVolume size integral 1..16384 GiB, name <= 128.
+  resolvers.go: overflow-safe page arithmetic (page index compared with page count before multiplying), size bound.
+  schema.volume.graphql documents the pagination rules.
+$ go test -race -p 4 -count=1 ./backend/api/graphql/...
+ok  	github.com/khryptorgraphics/novacron/backend/api/graphql	1.037s
+Old code (HEAD http.go + resolvers.go via go test -overlay) with the new tests:
+--- FAIL: TestResolverVolumesPagination
+--- FAIL: TestVolumeRequestIsBounded (oversized body, want 413)
+--- FAIL: TestCreateVolumeSizeIsBounded (want 400)
+--- FAIL: TestVolumeAPIIsAdminOnly (want 403)
+--- FAIL: TestVolumePaginationIsBounded
+panic: runtime error: slice bounds out of range [:-4611686018427387901]
+
+STATUS: M5, M6, M7, LD3 fixed and tested; H2 interfaces verified (APIHardening-3); TestCanonicalVMRoutesDriveManagerState passes on the later retry; login rate-limit tests (main_test.go, APIHardening-3) still fail | NEXT: none in my files
+
+== LD3 WebSocket connection caps (+ console tenancy, connection-duration metric) ==
+Fix: backend/api/websocket/handlers.go: every upgrade reserves a slot under clientsMutex (per user and global);
+  NOVACRON_WS_MAX_CONNECTIONS_PER_USER (default 32), NOVACRON_WS_MAX_CONNECTIONS (default 4096);
+  an over-limit request is upgraded and closed with 1013 Try Again Later + reason; removeClient releases the slot once.
+  Console upgrade refuses (404) a VM of another organization for non-admins.
+  connection_duration histogram now observed in removeClient (was observed at handshake; reported by PerfDrills).
+$ go test -race -p 4 -count=1 ./backend/api/websocket/...
+ok  	github.com/khryptorgraphics/novacron/backend/api/websocket	7.994s
+Old code (HEAD handlers.go via -overlay) with the env-configured cap tests:
+--- FAIL: TestConnectionCapPerUser ... i/o timeout, want close 1013 mentioning "too many WebSocket connections for this user (limit 2)"
+--- FAIL: TestConnectionCapTotal ... <nil>, want close 1013 mentioning "server WebSocket connection limit reached (2)"
+
+== M6 networks shared across tenants ==
+Schema: database/migrations/000024_networks_tenancy (DBSchema-3, verified on PG15 by them): networks.organization_id NOT NULL
+  FK organizations (existing rows -> default organization 00000000-0000-0000-0000-000000000001, shared=false), networks.shared.
+Fix: networks.go: list/get scoped to own org + shared (admins all; claim-less callers only shared); create takes
+  organization_id (default: admin's org claim, else default org; 23503 -> 400) and shared; PATCH /networks/{id} {"shared"}
+  admin-only, unshare refused 409 while other orgs' VMs are attached; resolveCatalogNetworkForOrg(ctx, db, id, orgID)
+  allows only own-org or shared networks (outside scope = "no network <id> on this node", same as missing);
+  resolveCatalogNetwork keeps the caller-claim form until cluster.go passes the VM's org (asked Main).
+Postgres: docker nc-pr-ten-pg (postgres:17-alpine, 127.0.0.1:15453), migrations applied per test by openTestDB (psql).
+$ FABRIC_PGPORT=15453 go test -race -p 4 -count=1 -run 'Network|Alert|Realtime|VMEvents|ResolveCatalog|VMCreateWithNetworkID|Heartbeat' -v ./backend/cmd/api-server/
+--- PASS: TestNetworksListScopedToOwnAndShared / TestNetworksCreateOwnerAndSharedFlag / TestNetworksSharingPatch
+--- PASS: TestResolveCatalogNetworkForOrgPassesTheVMsOrganization
+--- PASS: TestNetworksTenancyRealPostgres (2.33s)   [real Postgres, not skipped]
+--- PASS: (all existing Networks* tests, TestVMCreateWithNetworkIDIsLocalAndPersisted)
+ok  	github.com/khryptorgraphics/novacron/backend/cmd/api-server	4.712s
+--- PASS: TestNetworkCatalogIsNotSharedAcrossOrganizationsRealPostgres (1.71s)
+Old code (HEAD networks.go etc. via -overlay) against the same database:
+--- FAIL: TestNetworkCatalogIsNotSharedAcrossOrganizationsRealPostgres
+    org A's catalog: 200 [{..."id":"0b0b0b0b-3333-4000-8000-0000000000b1","name":"b-private"...}]
+
+== M7 VM events and alerts across tenants ==
+Fix: realtime_events.go: alerts carry an audience; VM status/error and healing alerts go to the VM's organization
+  (VM config org, else vms.organization_id), node/autoscaler/host alerts are infrastructure (admins only);
+  listAlertsHandler filters GET /monitoring/alerts; acknowledge answers 404 outside the caller's scope.
+  backend/api/websocket: AlertMessage/VMStatusMessage TenantScoped+OrganizationID (not serialized); each client
+  carries its normalized org claim; broadcastToAlertClients delivers only to admins or the matching org.
+--- PASS: TestVMEventsAndAlertsStayInTheirOrganization (0.96s), TestListAlertsHandlerScopesByOrganization,
+          TestAlertsDeliveredOnlyToTheirOrganization (websocket pkg), updated TestAcknowledgeAlertHandler,
+          TestRealtimeVMListenerPublishesVMStatusAndErrorAlert
+Old code (HEAD realtime_events.go + websocket/handlers.go via -overlay):
+--- FAIL: TestVMEventsAndAlertsStayInTheirOrganization
+    org A received [vm_status:vm-tenant-a security_alert:VM error: tenant-a-vm security_alert:Host disk above 90% on ...], want its VM's status and error only
+OPEN: main.go still serves GET /monitoring/alerts inline (recentAlerts.list(), unfiltered); swap to listAlertsHandler requested from Main.
+
+== H2 (interfaces) ==
+Already fixed in main.go by APIHardening-3 (denyVMMutation on POST/PUT/DELETE /vms/{vm_id}/interfaces[/{id}]).
+$ go test -count=1 -run 'TestVMMutationsRequireOperator|TestOrgScopeMetricsAndInterfacesHideCrossOrgVM' -v ./backend/cmd/api-server/
+--- PASS: TestVMMutationsRequireOperator (0.01s)   (viewer/readonly/user 403 on interface mutations, operator/admin pass)
+--- PASS: TestOrgScopeMetricsAndInterfacesHideCrossOrgVM (0.00s)   (other org 404)
+
+
+== Cross-file follow-ups (landed by their owners) ==
+cluster.go (GoRoot-3): createVMLocal and clusteredCreateHandler call resolveCatalogNetworkForOrg with the VM's org
+  (handler resolves the org first); the claim-based resolveCatalogNetwork wrapper was then deleted from networks.go.
+main.go (APIHardening-3): GET /monitoring/alerts -> listAlertsHandler(recentAlerts); requiredSchemaVersion = 24.
+.env.example: NOVACRON_WS_MAX_CONNECTIONS_PER_USER / NOVACRON_WS_MAX_CONNECTIONS appended.
+docs/CANONICAL_CONTRACT_MATRIX.md: networks (GET/POST/GET id/PATCH + compat PATCH), monitoring alerts, /graphql, /api/ws/alerts rows updated.
+
+== Acceptance run (after the last edit) ==
+$ FABRIC_PGPORT=15453 ~/.cache/novacron-pr/heavy go test -race -p 4 -count=1 ./backend/cmd/api-server/ ./backend/api/graphql/... ./backend/api/websocket/...
+ok  	github.com/khryptorgraphics/novacron/backend/api/graphql	1.037s
+ok  	github.com/khryptorgraphics/novacron/backend/api/websocket	7.994s
+FAIL	github.com/khryptorgraphics/novacron/backend/cmd/api-server	100.089s  -- only foreign tests:
+--- FAIL: TestCanonicalVMRoutesDriveManagerState  canonical_routes_test.go:124 start 500 (GoRoot-3 file, being updated for the operator gate; failed 6 runs 90 s apart)
+--- FAIL: TestRegisterPublicRoutesRateLimitsLoginByIP / TestRegisterPublicRoutesLoginUnlimitedWhenLimitZero  main_test.go:1063/1104 login 503
+Every networks/realtime/alerts/graphql/websocket test passed in that run (real-Postgres tests ran against nc-pr-ten-pg).
+
+== Final acceptance run (after APIHardening-3 fixed the login tests) ==
+$ FABRIC_PGPORT=15453 ~/.cache/novacron-pr/heavy go test -race -p 4 -count=1 ./backend/cmd/api-server/ ./backend/api/graphql/... ./backend/api/websocket/...
+ok  	github.com/khryptorgraphics/novacron/backend/cmd/api-server	91.308s
+ok  	github.com/khryptorgraphics/novacron/backend/api/graphql	1.023s
+ok  	github.com/khryptorgraphics/novacron/backend/api/websocket	7.954s
+$ FABRIC_PGPORT=15453 go test -count=1 -run RealPostgres -v ./backend/cmd/api-server/
+--- PASS: TestNetworkCatalogIsNotSharedAcrossOrganizationsRealPostgres (1.91s)
+--- PASS: TestNetworksTenancyRealPostgres (2.16s)
+Container nc-pr-ten-pg removed afterwards.
+STATUS: M5, M6, M7, LD3 fixed and tested; H2 interfaces verified (APIHardening-3); acceptance run green | NEXT: none

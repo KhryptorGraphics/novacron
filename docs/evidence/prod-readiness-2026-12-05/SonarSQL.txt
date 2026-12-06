@@ -1,0 +1,31 @@
+SonarSQL — go:S2077 (dynamically formatted SQL) and go:S4036 in backend/cmd/api-server — 2026-12-06
+
+Scope: backup_sidecar.go:278, backup_transfer.go:313, marketplace_payouts.go:66, networks.go:176/213/397/460/565,
+vm_backups.go:130/243 (+87 S4036), vm_list.go:190/192/194, marketplace.go:188/217/259/313/349/688,
+marketplace_orders.go:151, main.go:2617/2631/2786 (hotspots).
+
+Finding: SonarCloud flags a query argument that is a concatenation or Sprintf, and also a named const whose
+initializer is a concatenation (vm_list.go:190-194 were `sqlMonitoringVMs* = a + b` consts). Fix: every statement
+passed to Query/QueryRow/Exec in these files is now a single raw-string literal const (or a const selected by a
+switch), with every user value bound as $N. Optional filters use `($n::type IS NULL OR col = $n)` with a NULL
+argument; scope variants are separate literal consts. main.go user list/update no longer assemble WHERE/SET text:
+count/list use NULL-able ?search=/?role= args, update uses COALESCE($n::type, col) per field.
+vm_backups.go:87 runs qemu-img via netutil.FixedPath (same as backend/core/vm/disk_image_source.go); no api-server
+test fakes qemu-img on PATH.
+
+Commands (PATH=/snap/go/current/bin, private postgres public.ecr.aws/docker/library/postgres:17.12-alpine on
+127.0.0.1:15511, FABRIC_PG* pointed at it, psql via a docker-exec shim; the DB tests use FABRIC_PG*, not DB_TEST_URL):
+  go build ./backend/cmd/api-server/ && go vet ./backend/cmd/api-server/   -> clean
+  go test -race -count=1 -timeout 60m -v ./backend/cmd/api-server/         -> ok (213s), 438 top-level PASS, 0 FAIL, 0 SKIP
+Real-Postgres coverage of the changed statements:
+  TestVMListStatementsAgainstPostgres (new): all 6 VM list consts incl. state/q/both filters per scope, 3 monitoring consts
+  TestListVMsAgainstPostgres, TestLatestVMMetricsAgainstPostgres (existing)
+  TestNetworkStatementsAgainstPostgres (new): list/get per scope, lock (counted and plain), reconcile
+  TestNetworkCatalogIsNotSharedAcrossOrganizationsRealPostgres (existing)
+  TestVMBackupStatementsAgainstPostgres (new): scoped list (admin/org/claim-less x vm filter, limit), completed-on-node, by id, complete
+  TestVMBackupsDBLifecycle, TestVMBackupsDBImportAfterDatabaseLoss (existing)
+  TestMarketplaceDB* (existing; ListPaging extended with admin ?role=all orders), TestPayoutDBStripeTransferIsNeverRepeated
+  TestAdminUserStatementsAgainstPostgres (new): user count/list search/role/both/none, partial updates, empty update 400
+Acceptance grep: no Query/QueryRow/Exec argument in the 8 files or the main.go handlers is built with Sprintf or + ;
+no sql* const initializer is a concatenation.
+Container nc-sonarsql-pg stopped and removed.

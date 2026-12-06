@@ -12,13 +12,126 @@ which overstate completion and should not be trusted.
   `docs/agents/*`, `docs/CANONICAL_CONTRACT_MATRIX.md`.
 - Historical/unreviewed material lives under `docs/archive/`:
   `docs/archive/masterdocs/` (the remainder of the deleted root `masterdocs/`
-  duplicate tree) and `docs/archive/fabricated-claims/` (documents flagged by
-  commit `3a75b5d1` as containing fabricated figures — do not cite).
+  duplicate tree), `docs/archive/fabricated-claims/` (documents flagged by
+  commit `3a75b5d1` as containing fabricated figures — do not cite) and
+  `docs/archive/reports/` (status reports that name deleted or missing paths).
 - Generator output (`graphify-out/`, `.memdb/`, `frontend/coverage/`) is
   untracked and gitignored.
-- Research artifacts (profitability analysis, market research, etc.) live in
-  `research/` — these are NOT part of the canonical build/test surface, but
-  are primary sources for decisions made about business direction.
+- Research artifacts (profitability analysis, market research, etc.) were
+  archived to `docs/archive/research/` on 2026-12-05; they are NOT part of the
+  build/test surface and carry unsupported figures (see the note there).
+- Evidence of every check below: `docs/evidence/prod-readiness-2026-12-05/`
+  (one file per worker; `Main.txt` holds the joins and final runs).
+
+## Production-readiness pass — 2026-12-05/06
+
+**[ran]** = executed this pass on the final tree. Commits `4d20feca` (unwired
+trees deleted, research/community/reports archived), `54c4d8e2` (go 1.26.0 in
+every module, security bumps), `c4e8ca6a` + `c59e3ce9` (core), `502e8817`
+(api-server), `44048179` + `d9d1ab97` + `0ea9dbcb` (CLI and SDKs; the last adds
+the Go SDK files an unanchored `novacron/` ignore rule had kept out of git),
+`94e2ad64` + `dd21b9d4` (frontend; the second reads the role after mount, which
+fixed a React #418 hydration error on `/security` found by the E2E smoke),
+`da8a57dc` (ai-engine), `5afa8330` (deploy), `57b53461` + `4ee945e0` (CI),
+`42e98752` (leftover deletions), `3764047e` + `ae0e8413` + `e3f68850` +
+`f62b8589` (SonarCloud findings, below), then these documents.
+
+**SonarCloud: quality gate OK** on `f62b8589` — 0 bugs, 0 vulnerabilities, 0
+security hotspots to review (from 65 vulnerabilities and 32 hotspots on
+`d9d1ab97`). Every finding was closed in code or by scope, none in the UI:
+- Every api-server statement is now constant SQL text with bound arguments
+  (VM list, networks, backups, marketplace, payouts, admin users), each run
+  against real Postgres by a test.
+- Join addresses are parsed and rebuilt as host:port (no scheme, path,
+  userinfo, link-local or metadata address); work-unit cache entries are
+  replaced through an `os.Root`; the unknown-user bcrypt equalizer hashes
+  random bytes; the zero-trust "internal" policy uses `net.IP.IsPrivate`.
+- Dead code deleted: `storage/http_replicator.go`, and `vm.setupNetwork`,
+  which reported a made-up `10.0.0.1` as a process VM's address.
+- Supply chain: CI uses the locked `tsc`, installs the Python SDK test deps
+  from a hashed wheels-only lock, and fetches golang-migrate over https only
+  with a pinned SHA-256 (the migrate image no longer carries Go).
+- Operator CLIs (ai-engine bootstrap, p2pnet tools) resolve and confine their
+  path arguments; `--model-dir` must now sit under `ML_MODEL_STORAGE_PATH`.
+- Scope (`.sonarcloud.properties`): backend/core is analysed only for the
+  15 packages the server ships (`go list -deps ./backend/cmd/api-server`);
+  the two-node harness counts as test code.
+
+**Security.** Two reviews (backend: 3 Critical, 2 High, 8 Medium, 8 Low, 5
+leads; frontend/deploy: 15 findings, 5 leads) and a re-verification of every
+item against the final code (`SecVerify.txt`).
+- Fixed with tests: shell or SSRF through the migrate `uri`/`target_addr`
+  (only `tcp:` URIs, registered peers only, operator role); any host file as a
+  VM disk (images are file names in each node's images directory, qcow2/raw
+  without backing files); open self-registration into a shared organization
+  (off by default, own organization, viewer); missing role checks on VM,
+  transfer, interface and node routes; payout double-pay, the trust-the-id
+  Stripe webhook and overlapping invoices; 2FA without step-up and replayable
+  codes; cross-tenant networks, alerts and WebSocket events; a GitHub callback
+  that took tokens and redirects from the URL; Postgres, Redis, Prometheus and
+  the AI engine reachable without auth; plain-http peers in production; peer
+  addresses in error text.
+- Regression found by the re-verification and fixed: per-account
+  organizations exist only on the node that created them, so a migrated VM was
+  saved nowhere on the destination. Nodes now learn a peer's organization when
+  a VM arrives, and the source keeps its row unless the destination confirms.
+- Documented, not fixed: QEMU RAM/NBD migration streams are unauthenticated
+  (QEMU's only option is TLS x509); `deploy/README.md` says to firewall that
+  port range. The NBD export now binds the fabric address with one connection.
+- Secrets: the working tree is clean (gitleaks); commit `044c4750`
+  (2025-09-02) published a private key and a filled `.env.production` in the
+  public history. Nothing in HEAD uses them; treat them as burned.
+
+**Verification [ran] on the final tree.**
+
+| Check | Result |
+|---|---|
+| Root module `go test -race ./...`, Postgres 17 + stripe-mock | 780 pass, 0 fail, 6 skip (with subtests); the skips need root |
+| backend/core `go test -short ./...` (ONNX Runtime 1.22.1) | 1531 pass, 0 fail, 28 skip |
+| backend/core non-short census (CoreFinish) | 1611 pass, 0 fail, 22 skip |
+| Privileged core tests (sudo, `unshare -rn`, delegated cgroup, Vault 1.21.4 PKI) | all pass |
+| orchestration, cli, sdk/go, database (`-race`) | pass |
+| sdk/python, sdk/typescript | 13 + 1 live; 39 |
+| ai-engine pytest (locked env; bootstrap again with torch present) | 95 pass; 6 pass |
+| Frontend: tsc, lint, Jest, build | 0 errors; 0 errors (108 warnings); 48 suites / 210 tests; ok |
+| Browser pass, production build vs real api-server | 34 routes as admin, 20 as viewer, 20 as operator: no error boundary, no hydration error, no unexpected console error or failed request; 48 theme x width cells (12 routes, light/dark, 1440/390): no sideways scroll |
+| CI on `e3f68850` | all 11 CI jobs, E2E (smoke + live stack), integration: success |
+| Two-node fabric harness under sudo, `FABRIC_REQUIRE_ALL=1 FABRIC_DRILL=1` | 28 pass, 0 fail, 0 skip |
+| Images (api, frontend, migrate) | build; api 80 MB uid 1000, frontend 332 MB; api `/health` healthy |
+| Compose | unfilled `.env.production.example` refused; filled copy validates with and without `--profile ai` |
+| Migrations 000023-000027 | up/down/up on Postgres 15 and 17 |
+| govulncheck, every Go module | no called vulnerabilities |
+
+**Load and resilience** (`scripts/perf`, `PerfDrills.txt`; shared host, load
+8-52, so small differences are noise): the admin VM list at 200 req/s went
+from 38% timeouts to 0 errors at p95 15 ms; login at 500 req/s now sheds load
+with fast 503 + Retry-After instead of 30 s timeouts; a 15-minute soak at 100
+req/s returned goroutines, memory and DB connections to baseline; a Postgres
+restart or 10 s outage gives only 503s and the server recovers without a
+restart; SIGTERM finishes in-flight requests.
+
+**Known limits, open.**
+- `GET /api/billing/usage` at 500 req/s fills the 25-connection pool (p95
+  3.2 s); raise `DB_MAX_CONNECTIONS` or page smaller. A dead peer delays the
+  node list for about 5 s right after startup, until the first capacity probe.
+- Set `SHUTDOWN_DRAIN_DELAY` behind a load balancer (default 0).
+- Federation, multi-cloud, consensus, `network/dwcp` and the other unwired
+  core libraries are not used by the server; their READMEs say so.
+  `adapters/` (unwired) pins aws-sdk-go v1, which has a module-level advisory
+  in a package nothing imports.
+- Not run here: RDMA, containerd, Open vSwitch and ACME tests (no hardware,
+  daemon or public domain); AppArmor in enforce mode.
+- Organizations and users live in each node's own database; a node shows a
+  migrated VM under an organization row it learned, not a synced directory.
+- Dependabot's first run opened 24 pull requests (grouped minor/patch, and
+  majors such as TypeScript 7, React Query 5, Python 3.15 images). None is
+  merged; their CI runs were cancelled to free runners for `main` and can be
+  re-run from each PR.
+- Behaviour changes in this pass: a cluster join whose address is not a plain
+  host:port (or is link-local/unspecified) gets 400; legacy process VMs no
+  longer report an invented IP address; `ai-engine` `--model-dir` must be
+  under `ML_MODEL_STORAGE_PATH`.
+
 ## Finish-development pass — 2026-12-05 (finish plan, phases 1-10)
 
 **[ran]** = executed this pass; **[read]** = verified by reading code. Commits on
@@ -197,12 +310,9 @@ simulator, the chaos engine and the workload generator.
 These are real and open. They are recorded here so that "all 8 criteria met" is not
 read as "the project has no remaining quality debt".
 
-- **SonarCloud quality gate is RED on `main`.** Counts and the residual list as of
-  2026-12-05 are in the finish-pass entry above (bugs 1, vulnerabilities 60,
-  hotspots 37 on `121710a8`). The gate still fails on new-code ratings and on
-  hotspots-reviewed; closing the safe-by-design hotspots needs the owner's
-  SonarCloud login. Note also that `main` has **no branch protection**, so this
-  failing check is not currently blocking merges.
+- **SonarCloud quality gate — closed 2026-12-06.** OK on `f62b8589`: 0 bugs,
+  0 vulnerabilities, 0 hotspots; see the 2026-12-05/06 entry at the top. `main`
+  still has **no branch protection**, so no check blocks a merge.
 - **Criterion 2 wording — closed 2026-10-29.** The `X-NovaCron-Trusted-Operator`
   header check the criterion names is now implemented (`requireTrustedOperator`)
   and plumbed through every caller; see the criterion-2 entry above. It remains

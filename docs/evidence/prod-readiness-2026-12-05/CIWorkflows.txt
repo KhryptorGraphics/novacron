@@ -1,0 +1,63 @@
+CIWorkflows evidence transcript, 2026-12-05 (worker CIWorkflows-3, resume of partial edits; HEAD 6196a576)
+Plan: confirm the 4 workflow deletions + .github/hooks deletion; review/finish release.yml and dependabot.yml;
+integration-tests.yml hardening; decide on a DWCP race workflow; actionlint+shellcheck; probe branch ci-probe/ci runs;
+report repo security settings (read-only).
+
+## Repository facts (gh, read-only)
+$ gh secret list            -> (empty: no repository secrets)
+$ gh variable list          -> (empty)
+$ gh api .../environments   -> 1 environment "production", no protection rules, no deployment branch policy
+$ gh api .../branches/main/protection -> 404 "Branch not protected"
+$ gh api .../rulesets       -> []
+$ gh api repos/... security_and_analysis -> secret_scanning enabled, push_protection enabled,
+    dependabot_security_updates disabled, secret_scanning_non_provider_patterns disabled, validity_checks disabled; visibility public
+$ gh api .../actions/permissions -> enabled, allowed_actions all, sha_pinning_required false
+$ gh api .../actions/permissions/workflow -> default_workflow_permissions read, can_approve_pull_request_reviews false
+
+## Deleted workflows: last runs (gh run list)
+dwcp-phase1-deploy.yml: 47484604965 failure (push 6196a576), 47479094931 failure, 47446643423 failure
+dwcp-v3-cd.yml:         28806279958 failure (push 2026-07-06), dispatch-only since
+update-code-memory.yml: 47493822750 failure (schedule 6196a576), 47239226668 failure, 46973201504 failure
+deploy-production.yml:  no runs ever
+integration-tests.yml:  47480994874 success (push), 47503724417 success (dispatch on ci-probe/ci by previous worker)
+Decision evidence:
+- deploy-production: needs secrets KUBE_CONFIG, SLACK_WEBHOOK (absent); image publishing superseded by release.yml.
+- dwcp-v3-cd: needs KUBE_CONFIG_STAGING/PRODUCTION (absent); builds deployments/docker/Dockerfile.dwcp-v3 (file does not exist).
+- dwcp-phase1-deploy: all Go steps use working-directory ./backend which has no go.mod; deploy script scripts/deploy-dwcp-phase1.sh does not exist; never got past "Set up job".
+- update-code-memory: needs OPENAI_API_KEY (absent); writes to an ephemeral qdrant service container discarded at job end; only output a report artifact.
+- .github/hooks/post-checkout, post-merge: call scripts/join-large-files.sh (does not exist); core.hooksPath unset, so git never ran them.
+
+## Action pins (git ls-remote of each tag vs pinned SHA; latest semver tag)
+all 9 pinned actions in release.yml + integration-tests.yml: pinned SHA == tag SHA, tag == latest release
+go: go1.25.14 is the newest 1.25 patch (go.dev/dl include=all)
+
+## actionlint v1.7.7 + shellcheck v0.11.0
+$ actionlint .github/workflows/release.yml .github/workflows/integration-tests.yml -> rc=0, no findings
+$ actionlint (all) -> findings only in e2e-nightly.yml (5), e2e-tests.yml (1), e2e-visual-regression.yml (11): owned by E2EBrowser
+
+
+## DWCP race suite (decision: dwcp-phase1-deploy's test intent is real -> new .github/workflows/dwcp-race.yml)
+$ cd backend/core && heavy go test -p 4 -race -short -count=1 -timeout 40m ./network/dwcp/...   (working tree)
+  -> 43 packages listed, rc=0, 35 "ok" lines, no FAIL, no DATA RACE
+release.yml: added syft-version v1.57.2 to anchore/sbom-action (exact tool version)
+$ actionlint release.yml integration-tests.yml dwcp-race.yml -> rc=0
+
+## GitHub probe (private worktree /tmp/nc-pr-ci/wt = HEAD 6196a576 + .github changes; branch ci-probe/ci @ 062559e6;
+## dwcp-race.yml in the probe copy only had ci-probe/ci added to push.branches so GitHub registers it)
+$ gh workflow run release.yml --ref ci-probe/ci -f dry_run=true -> run 47596245555 success
+    Resolve version, Binaries/SBOM/checksums, 6 image jobs (api/frontend/migrate x amd64/arm64) success; manifest + GitHub Release skipped (dry run)
+    log: syft v1.57.2 downloaded; SHA256SUMS lists novacron_v0.0.0-dev.062559e68842_{darwin,linux,...} archives
+$ gh workflow run integration-tests.yml --ref ci-probe/ci -> run 47596248100 success
+DWCP Race Tests (push on ci-probe/ci) -> run 47596239034 success (02:03:42-02:07:31Z), 34 ok lines, no FAIL/DATA RACE
+
+## ci.yml request drafts (validated)
+docker compose --env-file .env.example -f <each docker-compose*.yml> config -q with DB_PASSWORD/AUTH_SECRET/NOVACRON_MIGRATION_SECRET=ci -> all 7 rc=0 locally
+draft jobs root-module / compose-validate / ai-engine: actionlint rc=0; pushed as probe-only workflow zz-ci-additions-probe.yml (run 47596649034)
+CI additions probe run 47596649034 (HEAD 6196a576 code) -> success:
+  Root module (all packages): go test -short -count=1 ./... success, 19 ok lines, no FAIL
+  Compose files: docker compose config on all 7 files success
+  AI engine (pytest): 59 passed, 3 warnings
+Local root-module go test -short ./... (working tree): NOT RUN - waited >13 min for a heavy slot (load ~19-28), killed (rc=143); the CI probe above covers HEAD.
+GoSatellites-3: tools/indexer deleted by them (Qdrant+OpenAI indexer); no workflow needed.
+Cleanup: git push origin --delete ci-probe/ci -> ls-remote refs/heads/ci-probe/* empty; git worktree remove /tmp/nc-pr-ci/wt done.
+STATUS: all done (deletions confirmed, release/dependabot/integration/dwcp-race finished, actionlint clean, 4 probe runs green, probe branch+worktree removed) | NEXT: parent commits; owner settings + ci.yml requests in final report

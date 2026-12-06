@@ -1,0 +1,638 @@
+RepoHygiene review — NovaCron main, 2026-12-05 (read-only; worker RepoHygiene-3)
+Plan: Q1 classify legacy dirs + backend/core subdirs (USED/UNREFERENCED, file/line counts, Go import reachability, unsubstantiated claims);
+Q2 every regular root file and its users; Q3 markdown outside docs/archive naming missing paths / make targets;
+Q4 tracked files > 1 MB.
+Method so far: git ls-files (4383 tracked, 4167 present); Python import index over 972 tracked .go files;
+`go list -deps ./backend/cmd/api-server` (GOPROXY=off) -> 30 in-repo packages reachable (saved /tmp/rh3_deps_api.txt);
+git status --short saved; 266 entries (deleted config/, configs/, deployment/, deployments/, scripts/*, systemd/, terraform/, snap/, policies/).
+
+====================================================================================================
+Q1. Directory classification (snapshot: git status 2026-12-06T02:03Z; none of these dirs is D in git status; nginx/nginx.conf is M)
+====================================================================================================
+Searches run for every row:
+  S1 Go import index: every tracked *.go parsed for import paths; package dir -> import path via the 21 go.mod files; "ext-importers" = import sites outside the dir.
+  S2 Product reachability: `GOPROXY=off go list -deps ./backend/cmd/api-server` (30 in-repo pkgs, /tmp/rh3_deps_api.txt) and, in backend/core,
+     `go list -deps ./cmd/novacron` (hypervisor agent, 16 in-repo pkgs). Neither list contains any directory marked UNREFERENCED below.
+  S3 Path search: `git grep -n -I -F <dir>` over Makefile, *.yml/*.yaml, *Dockerfile*, deploy/**, scripts/**, .github/**, package.json, go.mod, *.toml
+     (and separately over all non-archive markdown); hits inside the dir itself excluded.
+  S4 Claims: `git grep -i -E 'production[- ]ready|SOC ?2|HIPAA|PCI|ISO ?27001|FedRAMP|customers|\$[0-9]+(M|B)|99\.9+%|[0-9]+x faster|battle-tested|accuracy'` inside the dir.
+CI build facts used: ci.yml:102 root `go vet ./...` (type-checks every root-module package, incl. adapters/, plugins/, research/common, backend/ml/*);
+ci.yml:116-125 backend/core `go vet ./...` + `go test -short ./...` (compiles every untagged backend/core-module package); nested modules
+(backend/core/{backup,neuromorphic,quotas,initialization}, backend/api/backup, backend/examples, k8s-operator, tools/indexer) are built by no CI job.
+
+| Path | Files | Lines | Languages | Go | Verdict | Evidence (path:line / searches) | Unsubstantiated claims |
+|---|---|---|---|---|---|---|---|
+| adapters | 2 | 1157 | .go:2 | 2 pkg; module <root>; ext-importers 0 | UNREFERENCED (compiled only by CI root `go vet ./...`) | Only importer of adapters/pkg/interfaces is adapters/pkg/aws/adapter.go:18 (same tree). No path in Makefile/compose/docker/deploy/ci; tests/coverage-analysis.json:28 glob only. Root module → ci.yml:102 `go vet ./...` type-checks it. | adapters/pkg/aws/adapter.go:639-674 return "not implemented"; docs/implementation/AGENT_29_COMPLETION_SUMMARY.md cites adapters/pkg/azure/adapter.go which does not exist |
+| community | 3 | 737 | .md:3 | no Go | UNREFERENCED | Docs only; referenced by historical docs/DWCP-* reports. No build/CI/deploy reference. | community/SECURITY.md:66-71 "DWCP v3 is designed to comply with HIPAA, SOC 2 Type II, ISO 27001, GDPR, PCI DSS" — no audit/control evidence in repo |
+| data | 3 | 15009 | .csv:2, .db-shm:1 | no Go | PARTIAL: data/dwcp_training.csv USED by offline training scripts; data/metrics.csv and data/cipher-sessions.db-shm UNREFERENCED | backend/core/network/dwcp/prediction/training/train_bandwidth_predictor.sh:27 and backend/core/network/dwcp/compression/training/train_compression_selector_v3.py:11 read data/dwcp_training.csv (neither script is run by CI/Makefile). `git grep metrics.csv` / `cipher-sessions` → no reference. cipher-sessions.db-shm is a stray SQLite shared-memory file. | dwcp_training.csv is synthetic (generator deleted: scripts/generate_dwcp_training_data.py is D in git status) |
+| notebooks | 2 | 1391 | .ipynb:2 | no Go | UNREFERENCED | `git grep -e notebooks/ -e ipynb` → only ai-engine/docker-compose.ai.yml:128 which mounts ./notebooks relative to ai-engine/ (i.e. ai-engine/notebooks, not this dir). |  |
+| plugins | 4 | 1271 | .go:3, .json:1 | 3 pkg; module <root>; ext-importers 0 | UNREFERENCED by product (compiled only by CI root `go vet ./...`); keeps sdk/go in root go.mod | plugins/{kubernetes,prometheus,terraform} are package main in root module; only they (plus sdk/go/examples) import github.com/novacron/dwcp-sdk-go, so go.mod:37/298 require+replace and docker/api.Dockerfile:11,15 `COPY sdk` exist for them alone. No Makefile/CI/compose build of them. | docs/DWCP-V3-PHASE-8-COMPLETION-REPORT.md:260-276 claims plugins/vscode 2,000+ lines TS, terraform 1,800+, kubernetes 2,500+, prometheus 1,200+; actual 172/460/317/322 lines (vscode is a package.json only) |
+| research | 35 | 17867 | .py:15, .md:12, .txt:3, .sh:2, .sol:1 | 1 pkg; module <root>; ext-importers 0 | UNREFERENCED (business/speculative; research/common compiled by CI root vet) | AGENTS.md:34 lists it as "business sources, not build surface"; STATUS.md:20 same; STATUS.md:635/694 cite research/profitability/ as sources. research/common/research_framework.go has no importer. | research/README.md:7-15 "$23M (2026) to $26.5B (2035)", "10,000x speedup", "99.2% teleportation fidelity", "98% autonomous operations"; research/AGENT4_PHASE13_COMPLETE.txt:13-34 "10 pilot customers, $5M revenue" etc. — no code, data or contract substantiates any of it |
+| test-strategies | 6 | 6595 | .md:6 | no Go | UNREFERENCED (AGENTS.md:34 labels it legacy) | Only reference: AGENTS.md:34. No CI/Makefile use. | TESTING_STRATEGY_SUMMARY.md:17-20,107 state quality gates (">95% unit coverage") that no CI job enforces |
+| tools | 25 | 1638 | .svg:5, .json:4, .go:3, .tsx:2, .mjs:2 | 2 pkg; module github.com/novacron/tools/indexer; ext-importers 0 | UNREFERENCED by build/CI; dev tooling for the Qdrant "code memory" scripts | tools/indexer is its own module (github.com/novacron/tools/indexer), not built by CI/Makefile. Referenced by root CODE_MEMORY.md:89, setup_code_memory.py:64, set_openai_key.py:115, set_openai_key.ps1:50. tools/indexer/my-app is an untouched create-next-app scaffold. |  |
+| k8s-operator | 45 | 13614 | .go:24, .yaml:13, Dockerfile:1, Makefile:1, .md:1 | 7 pkg; module <root>/k8s-operator; ext-importers 0 | UNREFERENCED | Separate module (k8s-operator/go.mod); no importer, not in ci.yml/release.yml/Makefile/compose/deploy. Only docs/PRODUCTION_VALIDATION_SCORECARD.md:316 ("K8s Operator: k8s-operator/Dockerfile ✅"). | docs/PRODUCTION_VALIDATION_SCORECARD.md:316 marks it validated; no CI ever builds it |
+| nginx | 1 | 139 | .conf:1 | no Go | USED (git status: nginx/nginx.conf modified by another worker) | docker-compose.production.yml:124 mounts ./nginx/nginx.conf. |  |
+| backend/examples | 17 | 3245 | .go:12, .mod:2, .sum:2, .md:1 | 9 pkg; module <root>/backend/examples, <root>/backend/examples/backup; ext-importers 0 | USED only by `make run-example` (two modules, not in CI) | Makefile:447-450 `run-example` → `go run ./vm_migration` in backend/examples (its own module, replace ../core at backend/examples/go.mod:51). backend/examples/backup is a third module. Not in CI. docs/WAN_MIGRATION.md:107 cites backend/examples/wan_migration_example.go (real path backend/examples/wan_migration/wan_migration_example.go). | backend/examples/backup/examples/enhancement_combinations.go:158 prints "Backup completion up to 5x faster" — unmeasured |
+| backend/ml | 100 | 51758 | .py:25, .md:23, .json:14, .txt:8, .sh:6 | 2 pkg; module <root>; ext-importers 0 | UNREFERENCED by build/runtime (Go pkgs compiled only by CI root vet) | No importer of backend/ml/federated or backend/ml/maddpg; no compose/Docker/Makefile/CI reference to the Python. STATUS.md:235,389-390 records models are synthetic-data experiments. Holds 4 of the 6 >1 MB tracked files. | backend/ml/AGENT_26_DELIVERABLES.txt:11,68,203 "PRODUCTION-READY MODEL ... 99.67% accuracy", "battle-tested"; backend/ml/reports/ML_TRAINING_FINAL_REPORT.md:22,30,464 "Production Ready" — trained on synthetic data (STATUS.md:389-390) |
+| backend/services | 5 | 948 | .py:3, .md:1, .txt:1 | no Go | USED (files copied into the api image) but never executed | docker/api.Dockerfile:31 installs backend/services/requirements.txt; :67-68 COPY backend/services/api and backend/services/common into /app; CMD is novacron-api (docker/api.Dockerfile:93) and docker/api-entrypoint.sh:81-90 runs only the given command; no compose file passes `python`. backend/services/websocket is not copied. AGENTS.md:83 documents the bake-in. |  |
+| backend/core/backup | 31 | 16024 | .go:25, .md:2, .mod:2, .sum:2 | 2 pkg; module <root>/backend/core/backup, <root>/backend/core/backup/providers; ext-importers 9 | UNREFERENCED by product (own module, not in CI) | Separate module. Importers: backend/api/backup/handlers.go:14 (itself unreferenced), backend/examples/backup/examples/*.go. go.mod:288 replace unused (root never requires it). README.md:142 "not on the server path". | backend/core/backup/providers/local_provider.go:154-163 sets State=BackupCompleted and every target "completed" without copying any data; BACKUP_IMPLEMENTATION_PLAN.md:572-574 promises "Data durability 99.999999%" |
+| backend/core/neuromorphic | 17 | 4754 | .go:15, .mod:1, .py:1 | 10 pkg; module <root>/backend/core/neuromorphic; ext-importers 0 | UNREFERENCED (own module) — yet backend/core/go.mod:55 requires it | No .go file imports any of its 10 packages (`git grep "core/neuromorphic\""` → none). backend/core/go.mod:55 lists it as a direct requirement at remote pseudo-version v0.0.0-20251113004830-07d820971aa8 (no replace), so `go mod download` fetches a GitHub snapshot; `go mod tidy` would drop it. | backend/core/neuromorphic/inference_engine.py:20-27 "10,000x energy efficiency", "<1μs inference latency", "99.9% accuracy", "Lines: 25,000+" (file has 783 lines); models/anomaly_detection.go:12 "1000x faster"; docs/DWCP-PHASE-5-COMPLETION-SUMMARY.md:361-368 lists neurons/, learning/, benchmarks/ files that do not exist (hw_manager.go "600+ LOC" is 296) |
+| backend/core/quotas | 12 | 3927 | .go:9, .md:1, .mod:1, .sum:1 | 1 pkg; module github.com/novacron/backend/core/quotas; ext-importers 0 | UNREFERENCED (own module github.com/novacron/backend/core/quotas, not in CI) | `git grep core/quotas` outside the dir → no hit. Module path does not even share the repo prefix. |  |
+| backend/core/initialization | 12 | 3219 | .go:9, .md:1, .mod:1, .sum:1 | 7 pkg; module novacron/backend/core/initialization; ext-importers 0 | UNREFERENCED (own module novacron/backend/core/initialization) | No importer; not in CI/Makefile/docker. 17 doc mentions are historical (docs/testing/initialization-test-final-report.md etc.). | backend/core/initialization/README.md:275 "Parallel Initialization: 2-4x faster than sequential" — no benchmark |
+| backend/core/federation | 25 | 16628 | .go:23, .md:2 | 7 pkg; module <root>/backend/core; ext-importers 4 | UNREFERENCED by product; compiled by CI backend/core `go build/test ./...` | Importers: backend/core/agents/cluster_agent.go:9 (agents itself unimported), backend/core/vm/vm_state_sharding.go:17 + _helpers.go:12 (both `//go:build novacron_vm_distribution`, a tag no build sets), backend/examples/federation/federation_example.go:9. Not in /tmp/rh3_deps_api.txt nor hypervisor deps. README.md:143-145 & STATUS.md:147 say not built. | federation/multicloud/providers/aws_provider.go:474-511 returns hard-coded "compliant" SOC2/HIPAA/GDPR and Certifications {"SOC 1"...,"FedRAMP"} (static data, not a check) |
+| backend/core/multicloud | 10 | 5339 | .go:10 | 2 pkg; module <root>/backend/core; ext-importers 0 | UNREFERENCED; compiled by CI backend/core `./...` | Zero importers (`git grep core/multicloud\"`). README.md:144, STATUS.md:148 document that. | docs/FINAL_PROJECT_COMPLETION_REPORT.md:74 cites backend/core/multicloud/cloud_provider.go (421 lines) — file does not exist |
+| backend/api/backup | 4 | 1885 | .go:2, .mod:1, .sum:1 | 1 pkg; module <root>/backend/api/backup; ext-importers 0 | UNREFERENCED (own module, not in CI) | Zero importers; not in /tmp/rh3_deps_api.txt; separate go.mod. Only historical docs (docs/CRITICAL_FIXES_REQUIRED.md:195, docs/QUICK-FIX-TODOS-COMPLETE.md:30). The server serves backups from backend/cmd/api-server (deploy/README.md:252). |  |
+| backend/core/blockchain | - | - | - | - | SKIPPED: does not exist in tree or index (`git ls-files backend/core/blockchain` empty; not in git status) | | |
+
+Q1b. Other backend/core top-level dirs / subpackages that nothing on a product path imports
+
+| Path | Files | Lines | Languages | Go pkgs | Verdict | Evidence | Claims |
+|---|---|---|---|---|---|---|---|
+| backend/core/agents | 1 | 1118 | .go:1 | 1 | UNREFERENCED (CI census compiles it) | 0 importers (`go list -deps` of api-server and cmd/novacron exclude it; import index: none). |  |
+| backend/core/ai | 12 | 11972 | .py:10, .go:2 | 1 | UNREFERENCED | 0 importers of backend/core/ai; Python files not run anywhere; go.mod:294 replace points at a non-module dir. | backend/core/ai/capacity/intelligent_planner.py:3,113 "97%+ forecast accuracy" — no evaluation |
+| backend/core/cicd | 2 | 698 | .md:1, .go:1 | 1 | UNREFERENCED | 0 importers. |  |
+| backend/core/cluster | 1 | 47 | .go:1 | 1 | UNREFERENCED | 0 importers (47-line file). |  |
+| backend/core/cmd | 7 | 4707 | .go:7 | 1 | USED: hypervisor node agent | docker/hypervisor.Dockerfile:28 builds ./cmd/novacron; used by docker-compose.prod.yml:42, docker-compose.test.yml:201; docs/CANONICAL_CONTRACT_MATRIX.md:162. |  |
+| backend/core/consensus | 9 | 4605 | .go:9 | 1 | UNREFERENCED by product | Importers only backend/core/federation/* (unreferenced) + tests; not in api/hypervisor deps. |  |
+| backend/core/discovery | 6 | 4433 | .go:6 | 1 | UNREFERENCED | 0 non-test importers outside the dir (2 test files only). |  |
+| backend/core/global | 2 | 2487 | .go:2 | 2 | UNREFERENCED | 0 importers of global or global/replication. |  |
+| backend/core/health | 1 | 561 | .go:1 | 1 | UNREFERENCED | 0 importers. |  |
+| backend/core/incident | 1 | 613 | .go:1 | 1 | UNREFERENCED | 0 importers. |  |
+| backend/core/init | 3 | 466 | .go:3 | 1 | UNREFERENCED | 0 importers. |  |
+| backend/core/integration_tests | 2 | 365 | .go:2 | 1 | UNREFERENCED (test-only package) | 0 importers; compiled by `go test ./...` census. |  |
+| backend/core/llm | 6 | 8494 | .md:6 | 0 | UNREFERENCED (markdown only) | 6 .md design docs, no code; no reference from build/CI. | backend/core/llm/deployment_strategy.md references deployment/llm-coordinator etc. that do not exist |
+| backend/core/migration | 7 | 5356 | .go:7 | 1 | UNREFERENCED by product | 0 non-test importers outside the dir; CLAUDE.md "Migration" paragraph names its LiveMigrationOrchestrator as the migration path, but api-server deps (/tmp/rh3_deps_api.txt) do not include backend/core/migration — live migration runs through backend/core/vm. | orchestrator.go:86 "Target: 99.9%" (a target, not a claim) |
+| backend/core/nfv | 1 | 1193 | .go:1 | 1 | UNREFERENCED | 0 importers. |  |
+| backend/core/schedulertest | 1 | 517 | .go:1 | 1 | UNREFERENCED | 0 importers. |  |
+| backend/core/snapshot | 2 | 1394 | .md:1, .go:1 | 1 | UNREFERENCED | 0 importers. |  |
+| backend/core/validation | 1 | 500 | .go:1 | 1 | UNREFERENCED | 0 importers. |  |
+| backend/core/scheduler | 21 | 11739 | .go:21 | 5 | USED by hypervisor agent only | backend/core/cmd/novacron/main.go:23 imports it (deps: scheduler, scheduler/migration, scheduler/workload); scheduler/constraints has 0 importers; scheduler/network only imported by backend/examples/scheduler/*.go. |  |
+| backend/core/templates | 3 | 1565 | .md:2, .go:1 | 1 | UNREFERENCED by product | Only importer backend/examples/templates/ubuntu_24_04_template.go:7. |  |
+| backend/core/shared | 1 | 252 | .go:1 | 1 | UNREFERENCED by product | Importers: backend/core/backup/federation.go:10 (other module), backend/core/federation/*.go — all unreferenced. |  |
+| backend/core/storage/tiering | 22 | 6365 | .go:9, .json:5, .db:2, .txt:2 | 1 | UNREFERENCED | 0 importers; also tracks backend/core/storage/tiering/.hive-mind/{hive.db,memory.db} (agent-tool databases). |  |
+| backend/core/monitoring/widgets | 3 | 2059 | .go:3 | 1 | UNREFERENCED | 0 importers (api-server reaches monitoring, dashboard, ml_anomaly, prometheus, tracing only). |  |
+| backend/core/orchestration/ml | 4 | 2796 | .go:4 | 1 | UNREFERENCED | 0 importers; separate module backend/core/orchestration. |  |
+| backend/core/network | 438 | 169416 | .go:336, .md:48, .py:15, .sh:8 | 51 | PARTIAL: network/provision USED by api-server; network root, ovs, topology USED by hypervisor agent; remaining 47 packages UNREFERENCED by product (compiled by CI census) | api-server: backend/cmd/api-server/main.go:37, networks.go:35 → network/provision. Hypervisor: /tmp/rh3_deps_hyp.txt lists network, network/ovs, network/topology. network/dwcp/** (incl. v3/**) and network/segmentation/** have no importer on either path; their only outside importers are backend/core/federation/*.go and backend/core/migration/orchestrator_dwcp.go:9 (both unreferenced). | backend/core/network/dwcp/v3/BENCHMARK_RESULTS.md:397 "production-ready from a performance perspective"; :114 "1000x ratio" measured on all-zero input |
+
+Q1c. Other backend/* dirs found during the census (not in the assignment list; same searches S1-S3)
+| Path | Verdict | Evidence |
+|---|---|---|
+| backend/api/auth | UNREFERENCED (root module, CI vet only) | 0 importers; not in api-server deps; only historical docs/operations/enhancement-reports/*.md |
+| backend/api/monitoring | UNREFERENCED (CI vet only) | 0 importers; only research/profitability/technical-audit.md mentions it |
+| backend/pkg/middleware | UNREFERENCED by product | only importer backend/cmd/auth-test/main.go:17, itself unreferenced (docs/DEADCODE_TRIAGE.md only) |
+| backend/pkg/testutil | UNREFERENCED | 0 importers |
+| backend/cmd/auth-test, backend/cmd/loadtest | UNREFERENCED | mains not in Makefile/CI/Docker; only docs/DEADCODE_TRIAGE.md |
+| backend/deployment (14 files, 7 Go pkgs + 7 .tf) | UNREFERENCED | 0 importers; no Makefile/CI/compose reference |
+| backend/enterprise (1 file, 986 lines) | UNREFERENCED | 0 importers; backend/cmd/api-server/billing_usage.go:17 comment calls it an in-memory stub that stays unused |
+| backend/monitoring, backend/operations, backend/research | UNREFERENCED | 0 importers; no build reference |
+| backend/tests | USED by Makefile | Makefile:165,192-252 `go test ./backend/tests/{integration,multicloud,cache}/...` |
+| backend/analysis, backend/backend, backend/docs, backend/data(.gitkeep), backend/.claude-flow | UNREFERENCED | no reference outside historical docs |
+| backend/coverage.out (95,722 B, tracked) | UNREFERENCED generated artifact | `git grep backend/coverage.out` → none |
+
+Q1d. go.mod hygiene found while resolving import paths
+- go.mod:290 `replace .../backend/core/security => ./backend/core/security`: directory does not exist. go.mod:292/294/296 replace backend/core/{auth,ai,shared}: those dirs have no go.mod (they are packages of backend/core). go.mod:288 replace backend/core/backup: root module never requires it. All five are dead; smallest fix: delete go.mod:288-296.
+- backend/core/go.mod:55-56 require backend/core/neuromorphic and backend/pkg/logger as direct deps at remote pseudo-versions with no replace; no backend/core file imports either (`git grep 'novacron/backend/pkg/logger"'` in backend/core → none). They are fetched from GitHub snapshots. Fix: `go mod tidy` in backend/core (drops both).
+- go.mod:37/298 (dwcp-sdk-go require+replace) exist only for plugins/* and sdk/go/examples; docker/api.Dockerfile:11,15 copies sdk/ for that reason.
+
+
+====================================================================================================
+Q4. Tracked files larger than 1 MB (`git ls-tree -r -l HEAD | awk '$4>1048576'`)
+====================================================================================================
+| Path | Bytes | Used by |
+|---|---|---|
+| .swarm/memory.db | 4,419,584 | claude-flow agent memory; read by .claude/helpers/statusline.cjs:320,401 (tool statusline). Not product. |
+| backend/ml/models/consensus/consensus_latency_autoencoder.keras | 3,359,921 | written by backend/core/network/dwcp/monitoring/training/train_lstm_autoencoder.py:659; no runtime loader (Go/api never loads it) |
+| data/dwcp_training.csv | 3,270,351 | synthetic training set; read by train_bandwidth_predictor.sh:27, train_compression_selector_v3.py:11 (offline only) |
+| backend/ml/data/dwcp_metrics.csv | 2,918,667 | backend/ml/NEURAL_TRAINING_ARTIFACTS.txt:49 (offline training) |
+| backend/ml/checkpoints/bandwidth_predictor/lstm_model.h5 | 1,658,840 | backend/ml/models/bandwidth_predictor.py:353,373 (offline) |
+| backend/ml/models/compression_selector.joblib | 1,434,448 | backend/ml/api/compression_api.py:31 (a Flask API nothing deploys) |
+Untracked but present: ./api-server (32,378,133 B ELF) is ignored by .gitignore:101 — not tracked, no action.
+All six tracked >1 MB files are agent-tool state or ML artifacts outside the product path; together 17.1 MB in every clone.
+
+
+====================================================================================================
+Q2. Every regular file in the repo root (tracked 58 + untracked present) and what uses it
+====================================================================================================
+Searches: for each basename `git grep -n -I -F -w <name>` over the whole tree excluding docs/archive, .codemap, .beads, package-lock.json and agent-tool dirs (.claude*, .augment, .bmad-core, .serena, .swarm, .hive-mind, .gitnexus); then the same restricted to Makefile, *.yml/*.yaml, *.sh, *Dockerfile*, .github/**, deploy/**, scripts/**, *.json/*.js/*.ts/*.py, README/AGENTS/CLAUDE/STATUS and docs/*.md.
+"Code-memory tooling" = the Qdrant indexer cluster (CODE_MEMORY.md, tools/indexer, create_collection.py, index_*.py, qdrant_*.py, set_openai_key.*, setup_code_memory.py, store_repo_in_qdrant_mcp.py, test_qdrant_connection.py, code_memory_requirements.txt, qdrant-docker-compose.yml, .env.template); its only automation, .github/workflows/update-code-memory.yml, is D in git status, so after that deletion the whole cluster is referenced only by CODE_MEMORY.md.
+
+| File | Verdict | Evidence |
+|---|---|---|
+| .codeboardingignore | UNREFERENCED | Config for the CodeBoarding tool; contains only comments (no patterns). `git grep codeboarding` outside it → none. |
+| .dockerignore | untracked, in-flight (another worker created it) | `git status` ?? .dockerignore; docker builds with context . (docker/api.Dockerfile via ci.yml:60) will read it. |
+| .env.example | USED (documentation of env vars) | AGENTS.md:74; ai-engine/README.md:90 (different file: ai-engine/.env.example context); .env.example:19 names docker-compose.prod.yml. |
+| .env.production | USED as template; tracked although compose text says gitignored | docker-compose.yml:11-12 (file is M, in-flight) says "copy .env.production.example to .env.production (gitignored)" — .env.production.example does not exist and .gitignore:16-17 ignores only .env/.env.local, so the real file is tracked. Values are REPLACE placeholders (checked: POSTGRES_PASSWORD, AUTH_SECRET, REDIS_PASSWORD, BACKUP_ENCRYPTION_KEY…). nginx/nginx.conf:28 references it. Fix: rename to .env.production.example and add `/.env.production` to .gitignore, or correct the compose comment. |
+| .env.template | USED only by legacy code-memory docs | CODE_MEMORY.md:28,31; CRUSH.md:27,35. Holds OPENAI_API_KEY/GITHUB_TOKEN/STACK_API_KEY/GOOGLE_API_KEY placeholders for the Qdrant indexer; nothing in product reads them. |
+| .env.test | UNREFERENCED by any runner | Only historical docs (docs/CODE-QUALITY-CLEANUP-REPORT.md:18). tests/e2e/scripts/setup-test-env.sh:210 writes its own $E2E_DIR/.env.test. No test loader reads the root file (`git grep "\.env\.test"` in *.ts/*.js/*.go/Makefile → only the writer above). |
+| .gitattributes | USED by git | Registers `merge=beads` driver for .beads/issues.jsonl (AGENTS.md bd workflow). |
+| .gitignore | USED by git | — |
+| .plur.yaml | untracked; PLUR memory scope file | Plan: never commit. Not product. |
+| .sonarcloud.properties | USED by SonarCloud automatic analysis | STATUS.md:80. |
+| AGENTS.md | USED (agent/repo guidelines; M in-flight) | CLAUDE.md points readers to it; plan Phase 10. |
+| AGENT_29_QUICK_REFERENCE.txt | UNREFERENCED (agent work log) | Only docs/implementation/AGENT_29_FILE_MANIFEST.md:77-177. Describes "44 remaining compilation errors" — stale. |
+| BENCHMARK_RESULTS_QUICK_REFERENCE.md | UNREFERENCED; AGENTS.md:34 labels it "fabricated figures" | Claims "PRODUCTION READY", "5-15x faster than VMware, Hyper-V, KVM", throughput "2,469-2,567 GB/s" (lines 5-17) with no benchmark harness in tree. |
+| CLAUDE.md | USED (agent instructions; M in-flight) | — |
+| CLAUDE.md.plur-backup-20261202T121641Z | untracked backup | Plan: never commit; delete locally. |
+| CODE_MEMORY.md | UNREFERENCED by build; docs for Qdrant code-memory tooling | Its automation .github/workflows/update-code-memory.yml is D in git status; CODE_MEMORY.md:212 still points at it. |
+| CRUSH.md | UNREFERENCED (AGENTS.md:34 legacy) | Instructions for the Crush agent; CRUSH.md:15 uses docker-compose.dev.yml. |
+| LICENSE | USED (MIT) | package.json:118 "MIT"; sdk/python/setup.py:30 MIT. Contradictions: backend/api/openapi.yaml:9-11 declares Apache 2.0; sdk/typescript/package.json:22 and sdk/rust/Cargo.toml:7 declare Apache-2.0; ai-engine/pyproject.toml:12 `license = {file = "LICENSE"}` but ai-engine/LICENSE does not exist. Fix: set the three Apache declarations to MIT (or relicense deliberately) and point ai-engine at ../LICENSE or add a copy. |
+| Makefile | USED | CLAUDE.md/AGENTS.md command reference; e.g. `make serve`, `make api-build`. |
+| PROMPT.md | USED only by ralph.yml:6 (agent orchestrator) | AGENTS.md:34 legacy. PROMPT.md:19 cites `make core-serve` (no such target) and "Core API server ✅ STABLE on :8090". |
+| QUICK_DEPLOY.md | UNREFERENCED (self-declared deprecated stub) | QUICK_DEPLOY.md:1-8 points to deploy/README.md. |
+| README-LARGE-FILES.md | UNREFERENCED except SETUP.md:53; describes deleted tooling | Cites scripts/split-large-files.sh, scripts/join-large-files.sh, scripts/setup-hooks.sh (all D in git status) and .github/large-files/, src/neural/knowledge_base_20251011_124231.json (absent). |
+| README.md | USED (entry doc) | — |
+| SETUP.md | UNREFERENCED (AGENTS.md:34 legacy); describes deleted tooling | SETUP.md:8,26,31 cite scripts/setup-hooks.sh, join-large-files.sh, split-large-files.sh (D); :32-48 cite absent .github/large-files/ and src/neural/*.json. |
+| STATUS.md | USED (status ledger) | Plan Phase 10. |
+| WATCHDOG.yml | UNREFERENCED (local agent advisor config, M) | 3-line advisor/model config; plan: never commit. `git grep WATCHDOG` → none. |
+| code_memory_requirements.txt | USED only by code-memory docs | CODE_MEMORY.md:67. |
+| create_collection.py | USED only by code-memory docs | CODE_MEMORY.md:75; formerly update-code-memory.yml:38 (workflow D). |
+| docker-compose.cache.yml | UNREFERENCED by build/CI | Only docs/CACHE_ARCHITECTURE.md:231-434. |
+| docker-compose.dev.yml | USED (documented dev stack) | docker/frontend.Dockerfile:25 comment; community/CONTRIBUTING.md:97; CRUSH.md:15. |
+| docker-compose.improved.yml | UNREFERENCED | `git grep docker-compose.improved` outside itself → none. |
+| docker-compose.prod.yml | USED (documented); builds hypervisor image | .env.example:19; docker-compose.prod.yml:42 (hypervisor.Dockerfile), :143 (api.Dockerfile). |
+| docker-compose.production.yml | UNREFERENCED by build/CI; only docs | docs/COMPREHENSIVE_DEPLOYMENT_GUIDE.md:7; mounts nginx/nginx.conf (:124). |
+| docker-compose.test.yml | USED | Makefile:169 test-env-up; AGENTS.md:49,76; CLAUDE.md:74. |
+| docker-compose.yml | USED (production stack; M in-flight) | AGENTS.md:76; README.md:134. .github/workflows/e2e-nightly.yml:170,204 combine it with docker-compose.nightly.yml, which does not exist (LEAD for CIWorkflows-3). |
+| external_knowledge.py | USED only by code-memory tooling | index_external_knowledge.py:16 imports it; CODE_MEMORY.md:227,246. |
+| go.mod / go.sum | USED (root module) | See Q1d for dead replace lines go.mod:288-296. |
+| healthcheck.js | UNREFERENCED | "DWCP v3 Health Check Script" probing port 8080 (api-server is 8090); no Dockerfile/compose uses it; only docs/DWCP_V3_PHASE4_SUMMARY.md:45. |
+| index_external_knowledge.py | USED only by code-memory docs | CODE_MEMORY.md:95-105. |
+| index_key_files_mcp.py | USED only by code-memory docs | CODE_MEMORY.md:83; formerly update-code-memory.yml:43 (D). |
+| package.json (root) | PARTIALLY USED | e2e-nightly.yml:67 runs `npm ci --ignore-scripts` at repo root, but no root package-lock.json is tracked (`git ls-files / grep package-lock` → frontend/, sdk/typescript/ only), so that step fails (`npm ci` requires a lockfile) — LEAD for CIWorkflows-3. Scripts test:auto-spawn* run tests/unit/smart-agent-spawner.test.js etc.; start:api runs `go run ./backend/cmd/api-server/main.go` (single file; misses the package's other files). build:backend `go build -o bin/ ./backend/...`. |
+| playwright.config.ts | USED | e2e-tests.yml:31,61 path filter; e2e-tests.yml:127 `npx playwright test` at root picks it up (testDir ./tests/e2e, playwright.config.ts:22). |
+| pyproject.toml (root) | UNREFERENCED | Poetry project "novacron-ai" with packages=[{include="ai_engine"}] — root ai_engine/ was deleted (commit ba8002c3, AGENTS.md:34); the live engine has its own ai-engine/pyproject.toml. No CI/Docker uses the root file. |
+| qdrant-docker-compose.yml | USED only by code-memory tooling | CODE_MEMORY.md:21; setup_code_memory.py:32. |
+| qdrant_code_memory_demo.py | USED only by code-memory docs | CODE_MEMORY.md:121; index_external_knowledge.py:265. |
+| qdrant_mcp_utils.py | USED only by code-memory docs | CODE_MEMORY.md:294. |
+| ralph.yml | UNREFERENCED (Ralph orchestrator config) | Not referenced by anything; points at PROMPT.md. |
+| requirements.txt (root) | UNREFERENCED | "NovaCron Advanced AI/ML Platform Requirements"; ai-engine/Dockerfile:2,34 use ai-engine/requirements.txt (build context ai-engine/); backend/core/network/dwcp/partition/training/Dockerfile:13 uses its own dir. No root consumer. |
+| set_openai_key.ps1 / .py / .sh | USED only by code-memory docs | CODE_MEMORY.md:53-59; index_external_knowledge.py:69-73. |
+| setup_code_memory.py | USED only by code-memory scripts | qdrant_mcp_utils.py:44; test_qdrant_connection.py:33,60. |
+| start_development.ps1, start_development.sh | UNREFERENCED, 0 bytes | Empty files. |
+| store_repo_in_qdrant_mcp.py | USED only by code-memory docs | CODE_MEMORY.md:183,195. |
+| test-auth.sh | UNREFERENCED | curl smoke of /api/auth on :8090; no Makefile/CI/doc reference. |
+| test_qdrant_connection.py | USED only by code-memory docs | CODE_MEMORY.md:305; formerly update-code-memory.yml:48 (D). |
+| uv.lock | UNREFERENCED | 52-byte lock (version 1, requires-python >=3.13, no packages); root pyproject is Poetry, not uv. No consumer. |
+| api-server (32 MB ELF) | untracked, ignored | .gitignore:101 `/api-server`; build output. |
+
+====================================================================================================
+Q3. Markdown outside docs/archive/ that names missing paths, deleted paths, or make targets that do not exist
+====================================================================================================
+Method: every tracked *.md outside docs/archive/ (1,335 files; agent-tool template dirs .claude/, .augment/, .bmad-core/, .serena/, .hive-mind/, .claude-flow/, .gemini/, .qwen/, .omp/, .paul/, .swarm/, .codemap/, .gitnexus/ excluded — their paths are generic examples, not repo claims).
+Extracted every token starting with a repo top-level prefix (backend/ frontend/ docs/ scripts/ deploy/ database/ cli/ sdk/ ai-engine/ docker/ configs/ config/ k8s-operator/ tests/ .github/ deployment(s)/ src/ marketplace/ plugins/ research/ tools/ adapters/ community/ policies/ terraform/ systemd/ helm/ k8s/ monitoring/ nginx/ ml/ ai_engine/ operator/ benchmarks/ examples/ …, also /home/kp/(repos/)novacron/ absolute forms), stripped :line suffixes, skipped globs/templates; checked existence as repo path and relative to the doc. "Deleted" = path (or dir) is D in the live `git status --short` (319 D entries at scan time). make: `make <t>` at line start / in backticks / after && checked against the root Makefile (74 targets) and any Makefile in the doc's ancestor dirs (backend/core/network/dwcp/prediction, backend/core/vm/ebpf_programs, tests/integration, k8s-operator).
+Result: 405 files with ≥1 hit; 1,763 missing-path tokens, 249 deleted-path tokens.
+
+Q3a. Current docs (README.md, AGENTS.md, CLAUDE.md, STATUS.md, deploy/README.md, docs/CANONICAL_CONTRACT_MATRIX.md, cli/README.md [M in-flight], ai-engine/README.md, database/README.md, sdk/python/README.md, docs/CONTRIBUTING.md, docs/agents/*, tests/e2e/README.md, deploy/p2pnet/README.md) — every hit read by hand; false positives dropped (AGENTS.md:34/71 and CANONICAL_CONTRACT_MATRIX.md:162 name backend/core/dr, backend/api/vm, core-server as deleted/retired — correct; AGENTS.md:81 `make core-*` is a glob; CLAUDE.md:133 "charts/widgets" is prose; deploy/README.md:264 is a $(date) template; STATUS.md other hits narrate removals). Clean: cli/README.md, ai-engine/README.md, database/README.md, sdk/python/README.md, docs/CONTRIBUTING.md, tests/e2e/README.md, deploy/p2pnet/README.md, docs/CANONICAL_CONTRACT_MATRIX.md.
+
+| Doc:line | Claim | Evidence / fix |
+|---|---|---|
+| README.md:35 | `./bin/novacron-api   # HTTP on API_PORT (8090), WebSocket on WS_PORT (8091)` | No WS_PORT anywhere in Go (`git grep WS_PORT -- "*.go"` → none); deploy/README.md:174 and docs/CANONICAL_CONTRACT_MATRIX.md:16 state one listener on API_PORT. Fix: "HTTP and WebSocket on API_PORT (8090)". |
+| CLAUDE.md:146, :158 | Key var `WS_PORT` (8091); port table "API (WebSocket) 8091" | Same as above. Fix: drop WS_PORT and the 8091 row. |
+| CLAUDE.md:148 | "Orchestration Engine: Event-driven, NATS-backed … Injected into servers via OrchestrationAdapters" | api-server builds `events.NewInProcessEventBus` (backend/cmd/api-server/main.go:2385; comment :2381-2384 "no NATS config exists"); `OrchestrationAdapters` has no user outside its definition backend/core/orchestration/adapters.go:13. Fix: "in-process event bus in api-server; NATS bus exists in the module but is not wired". |
+| CLAUDE.md:150 | "Migration: LiveMigrationOrchestrator in backend/core/migration/ handles pre-copy/post-copy live migration…" | backend/core/migration is not in `go list -deps ./backend/cmd/api-server`; only caller of NewLiveMigrationOrchestrator is backend/core/migration/orchestrator_dwcp.go:51 (+tests). Live migration runs in backend/core/vm (README.md:63-66). Fix: rewrite to point at backend/core/vm and mark core/migration unwired. |
+| CLAUDE.md:152 | "Monitoring: NovaCronMonitoringSystem integrates Prometheus exporters, OpenTelemetry tracing, ML-based anomaly detection, and dashboard widgets" | `NewNovaCronMonitoringSystem` (backend/core/monitoring/monitoring_system.go:113) has zero callers; monitoring/widgets has zero importers. Fix: describe what api-server actually wires (pkg/services monitoring service). |
+| CLAUDE.md:100 | vm/ "live migration, predictive prefetching" | backend/core/vm/predictive_prefetching.go:1 `//go:build novacron_vm_distribution`; no build sets that tag (`grep -rn novacron_vm_distribution` in Makefile/CI/Docker → none). |
+| CLAUDE.md:109 | scheduler "(LARS, NILAS, LAVA, GBDT)" | backend/core/scheduler/gbdt_lifetime_model.go:11 "Stub implementation for compilation"; package not imported by api-server (hypervisor agent only, backend/core/cmd/novacron/main.go:23). |
+| CLAUDE.md:134 | frontend tree lists `components/flows/  # React Flow diagrams` | All 7 files under frontend/src/components/flows are D in git status (deleted by another worker this session). |
+| CLAUDE.md:175 | "Configuration → configs/, config/" | config/ is entirely D in git status (does not exist on disk); configs/ lost 16 tracked files (D). Fix after those deletions land: name only the dirs that remain. |
+| CLAUDE.md:56, :170 | "npm run test:e2e # Puppeteer E2E tests", "E2E uses Puppeteer" | True for frontend/jest.e2e.config.js, but the CI E2E is Playwright (.github/workflows/e2e-tests.yml:127, root playwright.config.ts). Minor; state both. |
+| deploy/README.md:17-20 | "`systemd/novacron-api.service` at the repo root is a symlink to it, kept so existing references resolve" | systemd/novacron-api.service (symlink, `git ls-tree HEAD systemd/` mode 120000) and systemd/novacron.target are D in git status. Fix: delete the sentence when that deletion is committed. |
+| STATUS.md:133-140 | describes fixes to docker/api-simple.Dockerfile and docker/api-improved.Dockerfile | Both are D in git status (deleted this session). The dated entry stays historical; the next STATUS entry should record the deletion. |
+| STATUS.md:622-625 | "`backend/enterprise/billing/advanced_billing.go` … is still unwired dead code … Invoicing/dunning/Stripe remain deliberately unbuilt" | backend/enterprise/billing does not exist (`git ls-files backend/enterprise` → only sales/sales_platform.go); invoicing and Stripe now exist (billing_invoices.go, billing_stripe.go; STATUS.md top entry). Same stale text in Go: backend/cmd/api-server/billing_usage.go:14-19 ("Not payment collection, invoices, dunning, or Stripe integration — the 1,160-line … backend/enterprise/billing stub stays unreferenced"). Fix the code comment; the STATUS section is dated history. |
+| README.md:69 | "database/migrations/ (through 000022_vm_backups)" | 000023_metrics_retention.{up,down}.sql are untracked, being added by another worker. Update when committed. |
+| PROMPT.md:19, :405 | `make core-serve` | No core-serve target in Makefile (74 targets parsed; `serve` exists). AGENTS.md:34 already marks PROMPT.md legacy; ralph.yml:6 still feeds it to an agent. |
+| SETUP.md:8,26,31; README-LARGE-FILES.md:11,25,30 | scripts/setup-hooks.sh, scripts/join-large-files.sh, scripts/split-large-files.sh | All three D in git status. Also cite absent .github/large-files/ (SETUP.md:32,47-48) and src/neural/knowledge_base_20251011_124231.json (SETUP.md:38). Fix: delete both files (AGENTS.md:34 already calls SETUP.md legacy). |
+| CODE_MEMORY.md:212 | "workflow configuration in .github/workflows/update-code-memory.yml" | D in git status. Also CODE_MEMORY.md:268 docs/external/design_patterns.md does not exist. |
+| tests/integration/README.md:89; tests/integration/TESTING_GUIDE.md:51 | `make test-integration-coverage`, `make test-integration-docker` | Neither target exists in Makefile nor tests/integration/Makefile (targets there: test, test-coverage, test-docker, …). |
+| docs/brownfield-architecture.md:283-287 | `make dev`, `make backend`, `make frontend`, `make lint` | None exists in Makefile. |
+| docs/WAN_MIGRATION.md:107 | backend/examples/wan_migration_example.go | Real path backend/examples/wan_migration/wan_migration_example.go. |
+| community/CONTRIBUTING.md:344,381,420 | tests/unit/consensus/raft.test.ts, tests/integration/cluster.test.ts, tests/performance/throughput.test.ts | None exist. |
+| docs/agents/domain.md:4-5 | CONTEXT.md and docs/adr/ | Doc itself says neither exists yet — accurate, no action. |
+
+Q3b. Non-markdown config that points at missing files (found by the same scan over compose/Makefile/workflows/docker/deploy) — LEADS for the owners named
+| File:line | Missing target | Owner |
+|---|---|---|
+| docker-compose.yml:34 (M, in-flight) | scripts/ops/pg-backup.sh, scripts/ops/pg-restore.sh | ComposeStack-3 — may be in the same in-flight change |
+| .github/workflows/e2e-nightly.yml:67 | root `npm ci` with no root package-lock.json | CIWorkflows-3 |
+| .github/workflows/e2e-nightly.yml:68 | `cd tests/e2e && npm ci` — tests/e2e has no package.json | CIWorkflows-3 |
+| .github/workflows/e2e-nightly.yml:170,204 | docker-compose.nightly.yml absent | CIWorkflows-3 |
+| .github/workflows/e2e-nightly.yml:254,266,334 | scripts/analyze-performance.js, scripts/compare-performance.js, tests/e2e/scripts/generate-nightly-report.js absent | CIWorkflows-3 |
+| .github/workflows/e2e-visual-regression.yml:8-196,124,220 | tests/e2e/visual/ (0 tracked files), scripts/compare-visual.js, tests/e2e/scripts/generate-visual-report.js absent | CIWorkflows-3 |
+| package.json:9-20 (root) | checked: tests/integration/runners/test-runner.js, tests/unit/{smart-agent-spawner,workload-monitor}.test.js, tests/integration/auto-spawning-integration.test.js all exist — no finding | — |
+
+
+Q3c. All other markdown outside docs/archive/ with unresolvable references (auto-scan; examples are path:line in the doc; "deleted" = D in git status). These are almost all dated completion/phase reports; none is named canonical by STATUS.md:10-11. Smallest fix for the class: move each to docs/archive/ (the repo's own rule, STATUS.md:12-15) rather than editing paths.
+| Doc | Missing | Deleted-in-tree | Missing examples | Deleted examples | Bad make targets |
+|---|---|---|---|---|---|
+| frontend/claudedocs/component-improvement-roadmap.md | 39 | 0 | src/styles/tokens/colors.css:57, src/components/theme-provider.tsx:58 |  |  |
+| docs/implementation/COMPILATION_FIXES_FINAL_REPORT.md | 29 | 6 | backend/community/marketplace:31, backend/community/opensource:48 | scripts/consolidate_types.py:305, scripts/fix_field_issues.py:306 |  |
+| docs/DWCP-NOVACRON-INTEGRATION-ROADMAP.md | 31 | 1 | backend/core/network/overlay/:40, backend/core/network/dwcp/transport/congestion_control.go:213 | configs/dwcp.yaml:380 |  |
+| docs/DWCP-V3-PHASE-13-COMPLETION-REPORT.md | 30 | 0 | backend/core/v5/production/ga_deployment_orchestrator.go:39, backend/core/v5/runtime/microsecond_validation.go:47 |  |  |
+| docs/CLAUDE-FLOW-DWCP-V3-IMPLEMENTATION-PROMPT.md | 29 | 0 | ai_engine/bandwidth_predictor.py:25, backend/core/network/dwcp/mode_detector.go:376 |  |  |
+| docs/implementation/AGENT_29_FILE_MANIFEST.md | 24 | 5 | adapters/pkg/azure/adapter.go:19, backend/community/marketplace/marketplace_scale_v2.go:88 | scripts/consolidate_types.py:10, scripts/fix_field_issues.py:15 |  |
+| docs/TEST-INFRASTRUCTURE-ASSESSMENT.md | 27 | 0 | database/cache/logger/vault:113, backend/core/network/dwcp/v3/amst_test.go:246 |  |  |
+| docs/implementation/compilation-fixes-summary.md | 24 | 0 | backend/community/devex:19, backend/community/growth:20 |  |  |
+| docs/phase8/community/GETTING_STARTED_GUIDE.md | 22 | 1 | src/services/hello-world/:305, src/services/hello-world:308 | deployment/kubernetes/:1628 |  |
+| docs/implementation/AGENT_29_COMPLETION_SUMMARY.md | 16 | 6 | adapters/pkg/azure/adapter.go:50, tests/comprehensive/test_coordinator.go:93 | scripts/consolidate_types.py:70, scripts/fix_field_issues.py:71 |  |
+| docs/training/DWCP_V3_DEVELOPER_TRAINING.md | 22 | 0 | backend/core/network/dwcp_v3/transport/:1287, backend/core/network/dwcp_v3/transport/stream.go:1319 |  |  |
+| test-strategies/COMPREHENSIVE_TESTING_INTEGRATION.md | 21 | 0 | backend/tests/integration/unified_test_framework.go:11, backend/tests/integration/quality_gates.go:377 |  |  |
+| docs/architecture/ARCHITECTURE_STATE_ASSESSMENT.md | 18 | 2 | ai_engine/bandwidth_predictor_v3.py:312, ai_engine/train_bandwidth_predictor_v3.py:320 | .github/workflows/dwcp-v3-cd.yml:757, scripts/production/:806 |  |
+| docs/DWCP-V3-PHASE-8-COMPLETION-REPORT.md | 17 | 2 | backend/core/sre/incident_response.go:73, backend/core/sre/self_healing.go:80 | scripts/sre/runbook_automation.py:116, deployments/analytics/dashboards/:346 |  |
+| docs/DWCP_V3_PHASE4_SUMMARY.md | 1 | 18 | .github/workflows/dwcp-v3-ci.yml:24 | .github/workflows/dwcp-v3-cd.yml:25, deployments/docker/Dockerfile.dwcp-v3:28 |  |
+| research/profitability/technical-audit.md | 19 | 0 | backend/business:31, backend/enterprise/billing/advanced_billing.go:56 |  |  |
+| docs/SWARM_ANALYSIS_REPORT.md | 15 | 3 | backend/core/security/dating_app_security.go:85, backend/database/schema.sql:95 | frontend/src/lib/auth-context.tsx:58, frontend/src/lib/ws/client.ts:59 |  |
+| docs/DWCP-V3-PHASE-4-COMPLETION-REPORT.md | 11 | 6 | .github/workflows/dwcp-v3-ci.yml:267, deployments/k8s/dwcp-v3-:343 | .github/workflows/dwcp-v3-cd.yml:299, deployments/docker/:330 |  |
+| docs/deployment/PRODUCTION_DEPLOYMENT_GUIDE.md | 5 | 12 | deployment/secrets/.env.production:110, deployment/secrets/secrets-generated.yaml:125 | deployment/kubernetes/namespace.yaml:141, deployment/kubernetes/rbac.yaml:142 |  |
+| tests/e2e/docs/IMPLEMENTATION_GUIDE.md | 17 | 0 | tests/e2e/tests/:32, tests/e2e/page-objects/:33 |  |  |
+| docs/CLAUDE_CODE_PHASES_2_6_MEGA_SWARM_PROMPT.md | 16 | 0 | backend/core/network/dwcp/v3/consensus/probft_v3.go:42, backend/core/network/dwcp/prediction/maddpg_agent.go:53 |  |  |
+| docs/DWCP-V3-PHASE-5-COMPLETION-REPORT.md | 9 | 7 | docs/training/DWCP_V3_OPERATIONS_TRAINING.md:466, docs/rollout/DWCP_V3_PRODUCTION_ROLLOUT_STRATEGY.md:540 | scripts/staging-deploy/01-provision-infrastructure.sh:160, scripts/staging-deploy/02-deploy-application.sh:173 |  |
+| docs/DWCP_V3_PHASE5_DELIVERY_SUMMARY.md | 3 | 12 | deployments/staging-env.sh:182, terraform/dwcp-v3/:436 | scripts/staging-deploy/01-provision-infrastructure.sh:28, scripts/staging-deploy/02-deploy-application.sh:29 |  |
+| docs/PHASE4_AGENT4_COMPLETION_SUMMARY.md | 15 | 0 | backend/core/security/zerotrust/engine.go:45, backend/core/security/ai_threat/detector.go:68 |  |  |
+| docs/compilation-error-analysis.md | 15 | 0 | backend/core/security:15, backend/community/marketplace:41 |  |  |
+| test-strategies/EDGE_COMPUTING_TESTING_STRATEGY.md | 15 | 0 | backend/tests/edge/resource_constraints_test.go:11, backend/tests/edge/network_partition_test.go:263 |  |  |
+| docs/DWCP_ML_PIPELINE.md | 14 | 0 | backend/core/ml/automl/engine.go:48, backend/core/ml/nas/nas_engine.go:112 |  |  |
+| docs/implementation/neural-training-execution-plan.md | 14 | 0 | backend/ml/scripts/generate_synthetic_data.py:96, backend/ml/checkpoints/dwcp_v1/bandwidth_predictor.keras:119 |  |  |
+| docs/phase8/PHASE8_SRE_OPERATIONAL_EXCELLENCE_SUMMARY.md | 12 | 2 | backend/core/sre/incident_response.go:25, backend/core/sre/self_healing.go:70 | scripts/sre/runbook_automation.py:281, scripts/sre/:516 |  |
+| docs/phase8/developer/PHASE8_AGENT3_COMPLETION_REPORT.md | 14 | 0 | examples/basic/main.go:37, examples/basic.py:87 |  |  |
+| docs/phase9/automation/README.md | 13 | 1 | backend/core/automation/orchestration/:31, backend/core/automation/self_optimization/:94 | scripts/automation/:529 |  |
+| docs/DISTRIBUTED_COMPUTING_DEVELOPMENT_PLAN_V2.md | 13 | 0 | ai_engine/neural_training_pipeline.py:219, backend/core/network/dwcp/v3/transport/stream_allocator.go:343 |  |  |
+| docs/DWCP-V3-COMPLETE-UPGRADE-SUMMARY.md | 7 | 6 | .github/workflows/dwcp-v3-ci.yml:479, deployments/k8s/dwcp-v3-:499 | .github/workflows/dwcp-v3-cd.yml:486, deployments/docker/:493 |  |
+| docs/DWCP_INTELLIGENT_CACHING.md | 13 | 0 | backend/core/cache/config.go:875, backend/core/cache/types.go:876 |  |  |
+| docs/DWCP_KUBERNETES_DEPLOYMENT.md | 13 | 0 | backend/deployments/k8s/operator/crd_novacroncluster.yaml:90, backend/deployments/k8s/operator/crd_novacronregion.yaml:91 |  |  |
+| docs/DWCP_V3_CICD_GUIDE.md | 2 | 11 | .github/workflows/dwcp-v3-ci.yml:72, deployment/dwcp-v3:465 | .github/workflows/dwcp-v3-cd.yml:130, deployments/docker/Dockerfile.dwcp-v3:178 |  |
+| docs/PHASE-1-CRITICAL-BLOCKERS-PROMPT.md | 13 | 0 | backend/core/security/:77, backend/api/federation:144 |  |  |
+| test-strategies/MULTI_CLOUD_TESTING_STRATEGY.md | 13 | 0 | backend/tests/multicloud/migration_test.go:237, backend/tests/multicloud/aws_specific_test.go:368 |  |  |
+| test-strategies/PERFORMANCE_BENCHMARKING_STRATEGY.md | 13 | 0 | backend/tests/benchmarks/framework.go:11, backend/tests/benchmarks/cache_benchmarks_test.go:188 |  |  |
+| tests/COMPREHENSIVE_TEST_EXECUTION_PLAN.md | 13 | 0 | tests/chaos/byzantine_test.go:146, tests/chaos/network_partition_test.go:167 |  |  |
+| docs/DWCP_PHASE5_AGENT8_COMPLETION.md | 12 | 0 | backend/core/research/:20, backend/core/research/monitoring/pipeline.go:53 |  |  |
+| docs/DWCP_V3_PHASE5_STAGING_VALIDATION.md | 8 | 4 | deployments/staging-env.sh:115, docs/runbooks/dwcp-v3-deployment.md:572 | scripts/staging-deploy:111, scripts/validation:119 |  |
+| backend/core/network/dwcp/UPGRADE_PLAN_V1_TO_V3.md | 11 | 0 | ai_engine/bandwidth_predictor.py:38, backend/core/network/dwcp/v3/transport/mode_detector.go:115 |  |  |
+| docs/DWCP_AUTO_TUNING.md | 11 | 0 | backend/core/performance/profiler/continuous_profiler.go:47, backend/core/performance/flamegraph/generator.go:91 |  |  |
+| docs/DWCP_V3_IAC_GUIDE.md | 1 | 10 | .github/workflows/validate-config.yml:482 | deployments/ansible/inventory/production.ini:125, deployments/ansible/dwcp-v3-setup.yml:126 |  |
+| docs/deployment/INFRASTRUCTURE-AS-CODE.md | 11 | 0 | kubernetes/namespace.yaml:456, kubernetes/configmap.yaml:469 |  |  |
+| docs/review/COMPREHENSIVE_CODE_REVIEW_REPORT.md | 11 | 0 | backend/core/security/quantum_crypto.go:89, backend/core/network/dwcp/transport/amst_v3.go:197 |  |  |
+| docs/swarm-coordination/NOVACRON-SWARM-INITIALIZATION-REPORT.md | 11 | 0 | docs/phase-reports/PHASE-0-BENCHMARK-RESULTS.md:64, ai_engine/pba_v3_enhanced.py:114 |  |  |
+| docs/CRITICAL_FIXES_REQUIRED.md | 8 | 2 | backend/core/security/dating_app_security.go:93, backend/database/schema.sql:137 | frontend/src/lib/auth-context.tsx:52, frontend/src/components/protected-route.tsx:92 |  |
+| docs/DWCP-V3-PHASE4-COMPLETION-SUMMARY.md | 9 | 1 | backend/core/network/dwcp/v3/benchmarks/amst_benchmark_test.go:20, backend/core/network/dwcp/v3/benchmarks/hde_benchmark_test.go:37 | scripts/generate-benchmark-report.sh:190 |  |
+| docs/DWCP_PHASE5_AGENT2_COMPLETION.md | 10 | 0 | backend/core/autonomous/healing/:34, backend/core/autonomous/predictive/:66 |  |  |
+| docs/QUANTUM_IMPLEMENTATION_SUMMARY.md | 10 | 0 | backend/core/quantum/compiler/circuit_compiler.go:11, backend/core/quantum/executor/hybrid_executor.go:18 |  |  |
+| docs/TEST-RECOMMENDATIONS-PRIORITY.md | 10 | 0 | docs/DWCP-PHASE0-BENCHMARK-RESULTS.md:60, docs/TEST-QUICK-START.md:118 |  |  |
+| docs/deployment/DEPLOYMENT_SUMMARY.md | 8 | 2 | deployments/kubernetes/:260, deployments/k8s/dwcp-v3-:263 | deployments/monitoring/deploy-monitoring-stack.sh:264, deployment/canary/canary-deploy.sh:265 |  |
+| docs/ml/NEURAL_TRAINING_QUICK_START.md | 10 | 0 | ml/models/consensus/:65, ml/models/consensus/consensus_metadata.json:75 |  |  |
+| docs/mle-star-research.md | 10 | 0 | deploy/api.py:153, deploy/batch_inference.py:154 |  |  |
+| docs/phase9/PHASE9_AGENT1_IMPLEMENTATION_SUMMARY.md | 9 | 1 | backend/core/automation/orchestration/:39, backend/core/automation/self_optimization/:89 | scripts/automation/:234 |  |
+| docs/phase9/PHASE9_COMPLETE_SUMMARY.md | 9 | 1 | backend/core/automation/orchestration/:25, backend/core/automation/self_optimization/:49 | scripts/automation/:218 |  |
+| docs/quantum/PHASE_11_AGENT_4_QUANTUM_NEUROMORPHIC_REPORT.md | 10 | 0 | backend/core/quantum/production_optimizer.py:31, backend/core/photonic/optical_interconnects.go:169 |  |  |
+| docs/research/initialization-system-analysis.md | 9 | 1 | frontend/services:12, backend/DWCP:12 | deployment/kubernetes/:429 |  |
+| docs/PHASE-13-1B-ARR-ACHIEVEMENT.md | 9 | 0 | backend/business/revenue/billion_arr_tracker.go:19, backend/business/expansion/expansion_acceleration.go:52 |  |  |
+| docs/SIMPLIFIED_LAUNCH_NO_CLAUDE_FLOW.md | 9 | 0 | backend/core/network/dwcp/prediction/models/lstm_bandwidth_final.onnx:29, backend/core/network/dwcp/monitoring/models/isolation_forest_final.pkl:38 |  |  |
+| docs/deployment/DEPLOYMENT-RUNBOOK.md | 5 | 4 | deployment/kubernetes/deployment-green.yaml:118, deployment/novacron-api-green:121 | deployment/kubernetes/namespace.yaml:113, deployment/kubernetes/secrets.yaml:114 |  |
+| docs/models/SUPERVISED_LEARNING_IMPLEMENTATION_PLAN.md | 9 | 0 | scripts/collect_incident_data.py:69, scripts/collect_node_metrics.py:105 |  |  |
+| docs/operations/implementation-roadmap/implementation-guides.md | 8 | 1 | k8s/namespace.yaml:1499, k8s/configmap.yaml:1509 | terraform/main.tf:1100 |  |
+| docs/phase7/PHASE7_DELIVERABLES.md | 9 | 0 | backend/core/performance/dpdk_integration.c:30, backend/core/performance/rdma_advanced.go:53 |  |  |
+| docs/swarm-coordination/code-quality-analysis.md | 9 | 0 | backend/core/compute/job_manager.go:49, backend/core/network/isolation_test.go:51 |  |  |
+| docs/training/TRAINING_MATERIALS_INDEX.md | 9 | 0 | docs/runbooks/DWCP_V3_PRODUCTION_ROLLOUT_DETAILED.md:176, docs/runbooks/DWCP_V3_INCIDENT_RESPONSE.md:189 |  |  |
+| test-strategies/AI_MODEL_TESTING_STRATEGY.md | 9 | 0 | backend/tests/ml/model_testing_framework.go:31, backend/tests/ml/workload_analyzer_test.go:180 |  |  |
+| backend/core/network/dwcp/DWCP_V1_TO_V3_IMPLEMENTATION_STATUS.md | 8 | 0 | backend/core/network/dwcp/v3/transport/mode_detector.go:174, ai_engine/bandwidth_predictor_v3.py:215 |  |  |
+| docs/DWCP_V3_GO_LIVE_RUNBOOK.md | 5 | 3 | k8s/production/:254, deployments/k8s/dwcp-v3-:275 | deployments/k8s/:90, deployments/k8s/dwcp-v3-deployment.yaml:254 |  |
+| docs/PHASE-13-IMPLEMENTATION-SUMMARY.md | 8 | 0 | backend/business/revenue/billion_arr_tracker.go:10, backend/business/expansion/expansion_acceleration.go:31 |  |  |
+| docs/architecture/COMPREHENSIVE_ARCHITECTURE_ANALYSIS.md | 8 | 0 | ai_engine/bandwidth_predictor_v3.py:166, config/examples/novacron-:347 |  |  |
+| docs/architecture/GIT_MANAGEMENT_RECOMMENDATIONS.md | 7 | 1 | backend/core/migration/orchestrator_dwcp_v3.go:158, backend/core/migration/orchestrator_dwcp_v3_test.go:159 | config/examples/:390 |  |
+| docs/backend-compilation-report.md | 8 | 0 | backend/core/cognitive/:17, backend/core/zeroops/:18 |  |  |
+| docs/ml/NEURAL_TRAINING_SUMMARY.md | 8 | 0 | ml/models/consensus/consensus_latency_autoencoder.pth:87, ml/models/consensus/consensus_scaler.pkl:335 |  |  |
+| docs/phase8/PHASE8_COMPLIANCE_SUMMARY.md | 8 | 0 | backend/core/compliance/:26, backend/core/compliance/policy/:50 |  |  |
+| docs/DOCUMENTATION_ANALYSIS_REPORT.md | 7 | 0 | docs/README.md:523, docs/development/api-examples/:560 |  |  |
+| docs/DWCP-V5-GA-DEPLOYMENT-SUMMARY.md | 7 | 0 | backend/core/v5/production/ga_deployment_orchestrator.go:30, backend/core/v5/runtime/microsecond_validation.go:38 |  |  |
+| docs/PHASE-13-AGENT-5-IPO-PREPARATION-SUMMARY.md | 7 | 0 | backend/ipo/filing/s1_preparation.go:39, backend/ipo/financials/financial_readiness.go:71 |  |  |
+| docs/PHASE4_AGENT8_GOVERNANCE_SUMMARY.md | 7 | 0 | backend/core/governance/:17, backend/core/governance/compliance/framework.go:42 |  |  |
+| docs/QUICK_START_AUTO_SPAWNING.md | 7 | 0 | src/cli/auto-spawn.js:53, backend/auth/oauth.go:55 |  |  |
+| docs/REPOSITORY_INVESTIGATION_REPORT.md | 7 | 0 | monitoring/api.go:27, monitoring/config.go:28 |  |  |
+| docs/TEST-COVERAGE-REPORT.md | 7 | 0 | monitoring/metrics_test.go:117, backend/core/security/:184 |  |  |
+| docs/architecture/NOVACRON_ARCHITECTURE_ANALYSIS.md | 6 | 1 | backend/core/federation/cross_cluster_components_v3:743, backend/core/migration/orchestrator_dwcp_v3:745 | config/examples/:691 |  |
+| docs/models/compression_selector_go_integration.md | 7 | 0 | backend/core/network/dwcp/compression/models/:81, backend/core/network/dwcp/compression/ml_model.go:91 |  |  |
+| docs/operations/implementation-roadmap/modules/devops-roadmap.md | 6 | 1 | .github/workflows/main.yml:144, helm/staging-values.yaml:270 | terraform/main.tf:29 |  |
+| docs/phase6/ML_OPTIMIZATION_SUMMARY.md | 6 | 1 | backend/core/ml/production_data_collector.go:25, backend/core/ml/predictive_model.py:51 | scripts/ml/collect-production-data.sh:43 |  |
+| docs/phase6/PRODUCTION_ALERT_PLAYBOOKS.md | 7 | 0 | deployment/dwcp-v3:82, deployment/dwcp-v3-amst:225 |  |  |
+| docs/phase8/developer/INSTALLATION_SUMMARY.md | 7 | 0 | deploy/operator.yaml:356, deploy/rbac.yaml:357 |  |  |
+| docs/qa/PRODUCTION_SECURITY_VALIDATION.md | 7 | 0 | backend/core/security/audit_logger.go:18, backend/migrations/002_audit_logs.up.sql:19 |  |  |
+| docs/smart-agent-auto-spawning-guide.md | 7 | 0 | src/services/smart-agent-spawner.js:25, src/services/workload-monitor.js:46 |  |  |
+| research/QUICK_START_COMMERCIALIZATION.md | 7 | 0 | research/business:46, research/biological/commercialization/pilot_results.json:154 |  |  |
+| tests/TEST_EXECUTION_SUMMARY.md | 7 | 0 | tests/chaos/byzantine_test.go:15, tests/chaos/network_partition_test.go:23 |  |  |
+| tests/reports/PHASE9_COMPREHENSIVE_VALIDATION_REPORT.md | 7 | 0 | tests/e2e/user_journeys_test.go:51, tests/chaos/fault_injection_test.go:69 |  |  |
+| backend/core/llm/deployment_strategy.md | 6 | 0 | backend/cmd/llm-coordinator:449, backend/cmd/llm-worker:491 |  |  |
+| docs/COMPREHENSIVE_SWARM_COMPLETION_REPORT.md | 6 | 0 | tests/chaos/byzantine_test.go:175, tests/chaos/network_partition_test.go:176 |  |  |
+| docs/DWCP-PHASE1-DEPLOYMENT.md | 1 | 5 | backend/cmd/config-validator/main.go:160 | configs/dwcp.yaml:156, configs/dwcp.staging.yaml:157 |  |
+| docs/DWCP_RESEARCH_INNOVATION.md | 6 | 0 | backend/core/research/algorithms/federated_learning_advanced.go:237, backend/core/research/algorithms/differential_privacy_enhanced.go:246 |  |  |
+| docs/FRONTEND_TESTING_REPORT.md | 6 | 0 | tests/unit/hooks/:225, tests/unit/lib/api/:236 |  |  |
+| docs/PHASE-12-ECOSYSTEM-MATURITY.md | 6 | 0 | backend/community/certification/acceleration.go:15, backend/community/marketplace/app_engine_v2.go:27 |  |  |
+| docs/PHASE-12-MARKET-DOMINATION-DEPLOYMENT.md | 6 | 0 | backend/business/revenue/acceleration_engine.go:16, backend/competitive/market_share.go:22 |  |  |
+| docs/PHASE-13-COMPLETION-REPORT.md | 6 | 0 | backend/core/v5/production/ga_deployment_orchestrator.go:32, backend/core/v5/runtime/microsecond_validation.go:56 |  |  |
+| docs/PHASE-13-QUICK-REFERENCE.md | 6 | 0 | backend/business/revenue/billion_arr_tracker.go:23, backend/business/expansion/expansion_acceleration.go:43 |  |  |
+| docs/PLAYWRIGHT-E2E-SETUP-SUMMARY.md | 6 | 0 | tests/e2e/reports/html/:66, tests/e2e/reports/json/results.json:67 |  |  |
+| docs/code-review/BACKEND_CODE_QUALITY_ANALYSIS.md | 6 | 0 | ai_engine/bandwidth_predictor_v3.py:423, plugins/marketplace.go:605 |  |  |
+| docs/future/DWCP_V10_VISION.md | 6 | 0 | backend/core/stellar/dyson_swarm.go:79, backend/core/interplanetary/mesh.go:146 |  |  |
+| docs/implementation/initialization-modules-completed.md | 6 | 0 | src/config/config.default.json:350, src/config/config.production.json:389 |  |  |
+| docs/ml/NEURAL_TRAINING_VALIDATION_REPORT.md | 6 | 0 | ml/models/consensus/consensus_latency_autoencoder.pth:68, ml/models/consensus/:521 |  |  |
+| docs/models/compression_selector_eval.md | 6 | 0 | backend/core/network/dwcp/compression/training/models/xgboost_model.json:570, backend/core/network/dwcp/compression/training/models/neural_network.keras:571 |  |  |
+| docs/multicloud/IMPLEMENTATION_SUMMARY.md | 6 | 0 | backend/core/multicloud/bursting/burst_manager.go:35, backend/core/multicloud/cost/optimizer.go:57 |  |  |
+| docs/multicloud/QUICK_START.md | 6 | 0 | examples/multicloud/:151, backend/core/multicloud/bursting/:164 |  |  |
+| docs/phase6/README.md | 1 | 5 | deployment/dwcp-v3:306 | scripts/production/realtime-metrics-collector.sh:28, deployments/monitoring/grafana-dashboards/phase6-production-live.json:60 |  |
+| docs/phase7/PHASE7_IMPLEMENTATION_SUMMARY.md | 6 | 0 | backend/core/security/zero_trust.go:18, backend/core/security/quantum_crypto.go:56 |  |  |
+| docs/phase8/sre/SRE_AUTOMATION_GUIDE.md | 5 | 1 | backend/core/sre/incident_response.go:64, backend/core/sre/self_healing.go:112 | scripts/sre/runbook_automation.py:643 |  |
+| docs/phase9/mlops/PHASE9_AGENT3_MLOPS_SUMMARY.md | 6 | 0 | backend/core/mlops/registry/model_registry.go:30, backend/core/mlops/pipeline/ml_pipeline.py:59 |  |  |
+| docs/reports/system-health-report.md | 5 | 1 | deployments/kubernetes/:34, tests/e2e/cross_cluster_operations_test.go:54 | deployment/kubernetes/:34 |  |
+| tests/integration/INTEGRATION_TEST_GUIDE.md | 6 | 0 | tests/integration/reports/html/index.html:319, tests/integration/reports/json/results.json:331 |  |  |
+| docs/BACKPRESSURE_IMPLEMENTATION_SUMMARY.md | 5 | 0 | backend/core/security/event_queue_backpressure_manager.go:9, backend/core/security/spill_manager.go:26 |  |  |
+| docs/COMPREHENSIVE_DEPLOYMENT_GUIDE.md | 4 | 1 | k8s/novacron-deployment.secure.yaml:17, k8s/disaster-recovery/:17 | deployment/kubernetes/:9 |  |
+| docs/DWCP-V3-BUILD-WORKAROUNDS.md | 5 | 0 | backend/core/network/dwcp/v3/transport/rdma_mock.go:51, backend/core/network/dwcp/v3/transport/rdma_real.go:103 |  |  |
+| docs/DWCP_PHASE4_AGENT2_COMPLETION_REPORT.md | 5 | 0 | backend/core/ml/automl/:232, backend/core/ml/nas/:243 |  |  |
+| docs/INITIALIZATION-QUICK-START.md | 0 | 5 |  | .github/workflows/dwcp-v3-cd.yml:250, scripts/deploy-dwcp-v3.sh:254 |  |
+| docs/KERNEL_OPTIMIZATION_GUIDE.md | 0 | 5 |  | configs/kernel/novacron-kernel.conf:27, configs/grub/novacron.cfg:28 |  |
+| docs/LOAD-TEST-READINESS-REPORT.md | 5 | 0 | backend/cmd/core-server:155, tests/load/results/TIMESTAMP/:203 |  |  |
+| docs/PHASE-12-IMPLEMENTATION-SUMMARY.md | 5 | 0 | backend/corporate/ma/evaluation.go:10, backend/partners/strategic/management.go:35 |  |  |
+| docs/PHASE-12-MA-PARTNERSHIP-PLATFORM.md | 5 | 0 | backend/corporate/ma/evaluation.go:27, backend/partners/strategic/management.go:41 |  |  |
+| docs/PHASE2-TEST-COVERAGE-SUMMARY.md | 5 | 0 | backend/tests/api/security_handlers_test.go:21, backend/tests/api/monitoring_handlers_test.go:28 |  |  |
+| docs/SMART_AGENT_AUTO_SPAWNING_COMPLETION_REPORT.md | 5 | 0 | src/services/smart-agent-spawner.js:25, src/services/workload-monitor.js:35 |  |  |
+| docs/TEST-COVERAGE-REPORT-PHASE2.md | 5 | 0 | backend/tests/api/security_handlers_test.go:29, backend/tests/api/monitoring_handlers_test.go:47 |  |  |
+| docs/WEEK2_DEVELOPMENT_COMPLETE.md | 0 | 5 |  | frontend/src/lib/api/api-client.ts:27, frontend/src/lib/api/hooks/useApi.ts:28 |  |
+| docs/architecture/NOVACRON_ARCHITECTURE_ASSESSMENT_2025.md | 5 | 0 | ai_engine/bandwidth_predictor_v3.py:185, backend/core/ml/:357 |  |  |
+| docs/deployment/runbooks/01_DWCP_MANAGER.md | 4 | 1 | deployments/docker/dwcp-manager.Dockerfile:269, deployments/k8s/dwcp-v3-:285 | deployments/k8s/dwcp-v3-deployment.yaml:286 |  |
+| docs/future/DWCP_V7_VISION.md | 5 | 0 | backend/core/quantum/topological.go:77, backend/storage/dna/exabyte.go:211 |  |  |
+| docs/future/DWCP_V9_VISION.md | 5 | 0 | backend/core/planck/computing.go:75, backend/core/consciousness/collective.go:156 |  |  |
+| docs/multicloud/DWCP_MULTI_CLOUD.md | 5 | 0 | backend/core/multicloud/bursting/burst_manager.go:77, backend/core/multicloud/cost/optimizer.go:111 |  |  |
+| docs/operations/maintenance-runbook.md | 5 | 0 | deployment/novacron-api:605, deployment/novacron-scheduler:697 |  |  |
+| docs/performance/DWCP_PERFORMANCE_REPORT.md | 1 | 4 | deployments/kubernetes/:400 | deployments/monitoring/deploy-monitoring-stack.sh:398, deployments/k8s/dwcp-v3-monitoring.yaml:399 |  |
+| docs/phase7/ADVANCED_SECURITY_GUIDE.md | 5 | 0 | backend/core/security/zero_trust.go:35, database/production:178 |  |  |
+| docs/phase8/PHASE8_ANALYTICS_SUMMARY.md | 4 | 1 | backend/core/analytics/streaming/:27, backend/core/analytics/cost/:57 | deployments/analytics/dashboards/:139 |  |
+| docs/runbooks/DR-DATABASE-FAILURE.md | 2 | 3 | deployment/novacron-api:168, deployment/novacron-core:228 | scripts/failover:149, deployment/kubernetes/deployments.yaml:190 |  |
+| docs/v4/DWCP_V4_OVERVIEW.md | 5 | 0 | backend/core/v4/wasm/runtime.go:110, backend/core/v4/ai/infrastructure_llm.py:158 |  |  |
+| tests/COMPREHENSIVE_VALIDATION_REPORT.md | 5 | 0 | backend/core/network/dwcp/types_consolidated.go:859, tests/chaos/byzantine_test.go:1065 |  |  |
+| tests/e2e/docs/ARCHITECTURE.md | 5 | 0 | config/playwright.config.ts:886, config/viewports.ts:997 |  |  |
+| backend/core/network/dwcp/compression/training/data_collection_plan.md | 4 | 0 | backend/core/network/dwcp/compression/telemetry_collector.go:86, database/sql:93 |  |  |
+| backend/ml/models/MODEL_SUMMARY.md | 3 | 1 | deployments/docker/ml.Dockerfile:157, deployments/kubernetes/:162 | deployment/kubernetes/:163 |  |
+| docs/DWCP-PHASE-2-COMPLETION-SUMMARY.md | 3 | 1 | docs/ITP_IMPLEMENTATION_SUMMARY.md:133, backend/core/network/dwcp/optimization/simd/xor_amd64.go:293 | configs/dwcp.yaml:635 |  |
+| docs/DWCP-V1-TO-V3-COMPLETE-TRANSFORMATION-FINAL-REPORT.md | 4 | 0 | backend/core/v4/wasm/runtime.go:144, backend/core/v4/ai/infrastructure_llm.py:151 |  |  |
+| docs/DWCP-V3-PHASE-10-COMPLETION-REPORT.md | 4 | 0 | docs/ai/AI_ML_PLATFORM_OVERVIEW.md:979, docs/community/CERTIFICATION_GUIDE.md:980 |  |  |
+| docs/DWCP_V3_PHASE5_BENCHMARK_EXECUTION_SUMMARY.md | 3 | 1 | backend/core/network/dwcp/v3/benchmarks/amst_benchmark_test.go:461, backend/core/network/dwcp/v3/benchmarks/ass_acp_benchmark_test.go:462 | scripts/analyze-benchmark-results.sh:457 |  |
+| docs/FINAL_PROJECT_COMPLETION_REPORT.md | 4 | 0 | backend/core/multicloud/cloud_provider.go:74, backend/core/edge/edge_manager.go:91 |  |  |
+| docs/MASTER_SWARM_COORDINATION.md | 4 | 0 | backend/core/network/dwcp/prediction/models/lstm_bandwidth_final.onnx:197, backend/core/network/dwcp/monitoring/models/isolation_forest_final.pkl:198 |  |  |
+| docs/ML-RESEARCH-ANALYSIS.md | 4 | 0 | ai_engine/bandwidth_predictor_v3.py:21, ai_engine/train_bandwidth_predictor_v3.py:62 |  |  |
+| docs/PRODUCTION_VALIDATION_SCORECARD.md | 3 | 1 | backend/core/network/dwcp/v3/amst_test.go:98, backend/core/network/dwcp/v3/hde_test.go:99 | deployments/docker/Dockerfile.dwcp-v3:312 |  |
+| docs/iteration-1-completion-report.md | 4 | 0 | backend/core/performance/pool.go:22, backend/core/performance/database.go:28 |  |  |
+| docs/monitoring/DWCP_MONITORING_QUICKSTART.md | 0 | 4 |  | configs/prometheus/dwcp-scrape-config.yml:46, configs/grafana/dwcp-dashboard.json:252 |  |
+| docs/operations/implementation-roadmap/modules/database-roadmap.md | 4 | 0 | database/repository.go:69, kubernetes/postgresql-cluster.yaml:197 |  |  |
+| docs/performance/QUICK_START_MONITORING.md | 2 | 2 | deployments/kubernetes/:14, deployment/dwcp-consensus:89 | deployments/monitoring/deploy-monitoring-stack.sh:12, deployments/k8s/dwcp-v3-monitoring.yaml:13 |  |
+| docs/phase6/INCIDENT_RESPONSE_PLAYBOOKS.md | 4 | 0 | deployment/dwcp-api:329, deployment/postgres-primary:673 |  |  |
+| docs/phase6/PHASE6_COMPLETION_SUMMARY.md | 0 | 4 |  | scripts/production/run-validation-tests.sh:44, scripts/production/synthetic-monitoring.sh:59 |  |
+| docs/phase6/PHASE6_MONITORING_IMPLEMENTATION_SUMMARY.md | 1 | 3 | deployment/dwcp-v3:613 | scripts/production/realtime-metrics-collector.sh:27, deployments/monitoring/grafana-dashboards/phase6-production-live.json:109 |  |
+| docs/phase6/PRODUCTION_OPERATIONS_RUNBOOK.md | 4 | 0 | deployment/dwcp-api:845, deployment/postgres-primary:852 |  |  |
+| docs/phase6/PRODUCTION_RESILIENCE_REPORT.md | 0 | 4 |  | scripts/production/incident-response.sh:115, scripts/production/health-checker.sh:116 |  |
+| docs/phase6/QUALITY_ASSURANCE_SUMMARY.md | 0 | 4 |  | scripts/production/run-validation-tests.sh:135, scripts/production/synthetic-monitoring.sh:154 |  |
+| docs/phase8/sre/OBSERVABILITY_BEST_PRACTICES.md | 4 | 0 | backend/core/observability/distributed_tracing.go:57, config/observability/tracing.yaml:214 |  |  |
+| docs/swarm-coordination/SWARM-INITIALIZATION-COMPLETE.md | 4 | 0 | docs/swarm-coordination/architecture-analysis.md:47, docs/swarm-coordination/requirements-analysis.md:63 |  |  |
+| docs/v5/DWCP-V5-ALPHA-ARCHITECTURE.md | 4 | 0 | backend/core/v5/runtime/microsecond_vm.go:115, backend/core/v5/control/planet_scale.go:166 |  |  |
+| docs/v5/DWCP-V5-QUICK-START.md | 4 | 0 | backend/core/v5:70, config/dwcp-v5-alpha.yaml:337 |  |  |
+| frontend/claudedocs/enhanced-auth-system.md | 4 | 0 | src/components/auth/:55, src/components/ui/:61 |  |  |
+| tests/e2e/docs/SETUP.md | 4 | 0 | tests/e2e/config/test.env.example:178, tests/e2e/config/test.env:178 |  |  |
+| docs/AI_ENGINE_FIXES_SUMMARY.md | 3 | 0 | ai_engine/models.py:8, ai_engine/app.py:8 |  |  |
+| docs/CLAUDE_CODE_PROMPT_REMAINING_FIXES.md | 3 | 0 | backend/core/network/dwcp/optimization/simd/checksum_amd64.go:34, backend/core/network/dwcp/optimization/simd/xor_amd64.go:35 |  |  |
+| docs/CODE-QUALITY-CLEANUP-REPORT.md | 3 | 0 | backend/api/admin/admin_test.go:21, backend/tests/integration/api_test.go:215 |  |  |
+| docs/DWCP_V3_PRODUCTION_READINESS_SUMMARY.md | 3 | 0 | backend/core/network/dwcp/v3/tests/production_readiness_test.go:42, backend/core/network/dwcp/v3/tests/performance_comparison_test.go:82 |  |  |
+| docs/FINAL_FIX_COMPLETE.md | 3 | 0 | backend/core/network/dwcp/optimization/simd/checksum_amd64.go:39, backend/core/network/dwcp/optimization/simd/xor_amd64.go:40 |  |  |
+| docs/FRONTEND_ANALYSIS_SUMMARY.md | 3 | 0 | frontend/architecture:399, frontend/testing:400 |  |  |
+| docs/PBA-V3-IMPLEMENTATION-SUMMARY.md | 3 | 0 | ai_engine/bandwidth_predictor_v3.py:12, ai_engine/train_bandwidth_predictor_v3.py:66 |  |  |
+| docs/PHASE1_COMPLETION_STATUS.md | 2 | 1 | monitoring/training/train_isolation_forest.py:174, monitoring/training/train_lstm_autoencoder.py:175 | scripts/generate_dwcp_training_data.py:19 |  |
+| docs/QUICK-FIX-TODOS-COMPLETE.md | 3 | 0 | backend/api/admin/config.go:16, backend/core/security/rate_limiter.go:37 |  |  |
+| docs/QUICK_START_MASSIVE_PARALLEL_SWARMS.md | 3 | 0 | backend/core/network/dwcp/compression/models/:156, backend/core/network/dwcp/prediction/maddpg_agent.go:177 |  |  |
+| docs/TEST-STRATEGY-SUMMARY.md | 3 | 0 | backend/core/network/dwcp/v3/amst_test.go:39, backend/core/network/dwcp/v3/hde_test.go:40 |  |  |
+| docs/UFW_CONFIGURATION.md | 0 | 3 |  | scripts/install-ufw-profiles.sh:365, scripts/setup-ufw-rules.sh:369 |  |
+| docs/WEEKS_1-4_COMPLETION_REPORT.md | 3 | 0 | src/ml/task-classifier.js:28, src/ml/training-data.js:44 |  |  |
+| docs/architecture/ARCHITECTURE_ANALYSIS_EXECUTIVE_SUMMARY.md | 3 | 0 | backend/core/federation/cross_cluster_components_v3:214, backend/core/migration/orchestrator_dwcp_v3:215 |  |  |
+| docs/architecture/distributed-wan-communication-protocol.md | 3 | 0 | backend/core/federation/task_partitioner.go:255, backend/core/network/dwcp_config.go:361 |  |  |
+| docs/architecture/init-architecture.md | 3 | 0 | frontend/orchestration:14, backend/DWCP:14 |  |  |
+| docs/database-migration-plan.md | 3 | 0 | deployment/novacron-api:657, deployment/novacron-worker:658 |  |  |
+| docs/implementation/NEURAL_TRAINING_COMPLETION_SUMMARY.md | 3 | 0 | backend/ml/data/dwcp_test.csv:296, backend/ml/reports/dwcp_neural_v1:297 |  |  |
+| docs/implementation/go-module-fix-report.md | 3 | 0 | backend/tests/api/federation_handlers_test.go:35, backend/community/:105 |  |  |
+| docs/models/bandwidth_predictor_training_guide.md | 2 | 1 | backend/core/network/dwcp/prediction/models/bandwidth_lstm_production.onnx:343, backend/core/network/dwcp/prediction/config.go:349 | scripts/generate_dwcp_training_data.py:105 |  |
+| docs/models/compression_data_pipeline.md | 3 | 0 | backend/core/network/dwcp/compression/metrics_collector.go:151, scripts/export_training_data.py:277 |  |  |
+| docs/monitoring/QUICK_REFERENCE.md | 0 | 3 |  | configs/grafana/dwcp-dashboard.json:16, configs/prometheus/dwcp-alerts.yml:252 |  |
+| docs/operations/disaster-recovery-runbook.md | 3 | 0 | database/postgresql/:227, database/redis/:275 |  |  |
+| docs/operations/implementation-roadmap/phase-plans/phase-1-foundation.md | 3 | 0 | database/novacron:448, helm/novacron/Chart.yaml:1481 |  |  |
+| docs/operations/implementation-roadmap/testing-strategies.md | 3 | 0 | database/sql:316, tests/integration/api_test.go:679 |  |  |
+| docs/performance/TELEMETRY_ARCHITECTURE.md | 2 | 1 | backend/core/network/dwcp/observability/tracing.go:449, backend/ml/anomaly_detection/lstm_autoencoder_config.py:602 | deployments/monitoring/deploy-monitoring-stack.sh:544 |  |
+| docs/phase6/PRODUCTION_KNOWLEDGE_BASE.md | 3 | 0 | deployment/dwcp-api:164, deployment/postgres-primary:421 |  |  |
+| docs/phase6/QUICK_REFERENCE.md | 1 | 2 | backend/core/ml/:7 | scripts/ml/:14, scripts/ml/collect-production-data.sh:53 |  |
+| docs/phase9/PHASE9_EXECUTION_SUMMARY.md | 3 | 0 | tests/e2e/user_journeys_test.go:23, tests/chaos/fault_injection_test.go:26 |  |  |
+| docs/review/code-review-initialization.md | 3 | 0 | src/init.js:35, src/config/config.default.json:120 |  |  |
+| docs/security-audit-report-phase1.md | 3 | 0 | backend/api/gateway/unified.go:116, backend/pkg/security/ratelimit.go:208 |  |  |
+| docs/swarm-coordination/coder-completion-report.md | 3 | 0 | src/init.js:25, src/config/config.default.json:30 |  |  |
+| docs/swarm-coordination/requirements-quick-reference.md | 3 | 0 | docs/swarm-coordination/requirements-analysis.md:192, docs/NOVACRON-PROJECT-ROADMAP-2025.md:193 |  |  |
+| tests/e2e/POM_IMPLEMENTATION_SUMMARY.md | 3 | 0 | monitoring/dashboard-page.ts:31, monitoring/metrics-page.ts:32 |  |  |
+| tests/e2e/QUICK-START.md | 3 | 0 | tests/e2e/.env:13, tests/e2e/my-feature.spec.ts:62 |  |  |
+| tests/e2e/README-CI-CD.md | 3 | 0 | .github/workflows/e2e-:99, tests/e2e/docker/.env:167 |  |  |
+| tests/e2e/SETUP-COMPLETE.md | 3 | 0 | tests/e2e/.env:57, tests/e2e/my-test.spec.ts:125 |  |  |
+| backend/core/network/dwcp/MIGRATION_STRATEGY_V1_TO_V3.md | 2 | 0 | backend/core/network/dwcp/upgrade/compatibility.go:196, backend/core/network/dwcp/upgrade/compatibility/backward_compat_test.go:493 |  |  |
+| backend/core/network/dwcp/compression/training/implementation_roadmap.md | 2 | 0 | scripts/validate_training_data.py:67, scripts/export_training_data.sh:128 |  |  |
+| backend/core/network/dwcp/metrics/README.md | 0 | 2 |  | configs/prometheus/dwcp-scrape-config.yml:131, configs/grafana/dwcp-dashboard.json:163 |  |
+| backend/ml/docs/ML_TRAINING_PROGRESS_REPORT.md | 2 | 0 | scripts/run_training.sh:74, backend/ml/training.log:134 |  |  |
+| docs/ADMIN_PANEL_COMPLETION.md | 2 | 0 | config/page.tsx:253, backend/api/admin:393 |  |  |
+| docs/AI_ENGINE_NUMERIC_FIXES_SUMMARY.md | 2 | 0 | ai_engine/predictive_scaling.py:35, ai_engine/performance_optimizer.py:65 |  |  |
+| docs/AI_NEGATIVE_TEST_SUMMARY.md | 1 | 1 | tests/integration/ai_optimization_test.go:5 | scripts/run_ai_negative_tests.sh:109 |  |
+| docs/API_REFERENCE.md | 2 | 0 | backend/auth/oauth.go:450, frontend/components/Login.tsx:450 |  |  |
+| docs/CONSENSUS_LATENCY_AUTOENCODER_SUMMARY.md | 2 | 0 | docs/models/consensus_latency_eval.md:138, backend/core/network/dwcp.v1.backup/monitoring/training/:349 |  |  |
+| docs/DWCP-EXECUTIVE-SUMMARY.md | 2 | 0 | backend/core/federation/task_partitioner.go:150, backend/core/network/dwcp_config.go:151 |  |  |
+| docs/DWCP-V3-PHASE-2-COMPLETION-REPORT.md | 2 | 0 | ai_engine/bandwidth_predictor_v3.py:132, ai_engine/train_bandwidth_predictor_v3.py:133 |  |  |
+| docs/DWCP-V3-PHASE-3-COMPLETION-REPORT.md | 2 | 0 | backend/core/migration/orchestrator_dwcp_v3.go:59, backend/core/migration/orchestrator_dwcp_v3_test.go:65 |  |  |
+| docs/DWCP_BLOCKCHAIN_IMPLEMENTATION_SUMMARY.md | 2 | 0 | backend/core/blockchain/contracts:377, backend/core/blockchain/:483 |  |  |
+| docs/DWCP_V3_PHASE5_MONITORING_OPERATIONS.md | 2 | 0 | deployment/dwcp-v3:429, deployment/dwcp-v1:800 |  |  |
+| docs/LAUNCH_MASSIVE_PARALLEL_SWARMS.md | 2 | 0 | backend/core/network/dwcp/prediction/maddpg_agent.go:146, backend/core/network/dwcp/federated/tcs_feel.go:147 |  |  |
+| docs/LOAD-TEST-RESULTS.md | 2 | 0 | tests/load/results/TIMESTAMP/:209, tests/load/results/:272 |  |  |
+| docs/ML_AI_ENGINE_ARCHITECTURE_ANALYSIS.md | 2 | 0 | backend/core/ml/predictor.go:299, ai_engine/train_bandwidth_predictor_v3.py:317 |  |  |
+| docs/MODEL_PERSISTENCE_SUMMARY.md | 2 | 0 | ai_engine/models.py:191, ai_engine/app.py:192 |  |  |
+| docs/NOVACRON-DWCP-V3-UPGRADE-SUMMARY.md | 2 | 0 | backend/core/network/dwcp_v3/:12, backend/core/network/dwcp/UPGRADE_GUIDE_V1_TO_V3.md:126 |  |  |
+| docs/NOVACRON_SPRINT_COMPLETION_REPORT.md | 2 | 0 | ml/model_training.go:46, ml/performance_benchmarks.go:46 |  |  |
+| docs/PHASE5_COMPLETION_SUMMARY.md | 0 | 2 |  | scripts/analyze-benchmark-results.sh:80, scripts/extract-benchmark-summary.py:84 |  |
+| docs/PRODUCTION_DEPLOYMENT_GUIDE.md | 2 | 0 | deployment/kubernetes/backend-deployment.yaml:11, scripts/deploy-edge-agent.sh:12 |  |  |
+| docs/RDMA_SETUP_GUIDE.md | 1 | 1 | configs/grafana/dwcp-rdma-dashboard.json:475 | configs/dwcp.yaml:188 |  |
+| docs/STAGED-ROLLOUT-PLAN.md | 0 | 2 |  | deployment/canary:42, deployment/rollback:113 |  |
+| docs/architecture/compression_selector_summary.md | 2 | 0 | backend/core/network/dwcp/compression/telemetry_collector.go:293, backend/core/network/dwcp/compression/inference_service.go:295 |  |  |
+| docs/architecture/init-configuration-schema.md | 2 | 0 | src/config/config.default.json:18, src/config/config.development.json:19 |  |  |
+| docs/database-optimization-report.md | 2 | 0 | backend/database/migrations/001_performance_indexes.sql:3, database/migrations/NNNNNN_:209 |  |  |
+| docs/deployment/AUTOMATED_ROLLBACK.md | 2 | 0 | deployment/dwcp-manager:257, deployment/dwcp-canary:512 |  |  |
+| docs/deployment/CANARY_DEPLOYMENT_RUNBOOK.md | 2 | 0 | deployment/dwcp-v3:256, deployment/dwcp-v3-canary:372 |  |  |
+| docs/deployment/CI-CD-PIPELINE-DESIGN.md | 2 | 0 | deployment/novacron-api-green:319, deployment/novacron-api:943 |  |  |
+| docs/implementation/PHASE1_NEURAL_TRAINING_COMPLETION_REPORT.md | 2 | 0 | ml/models/consensus/consensus_latency_autoencoder.pth:184, ml/models/consensus/:222 |  |  |
+| docs/implementation/init-requirements.md | 2 | 0 | frontend/API:21, backend/distributed:21 |  |  |
+| docs/ml/TCS-FEEL-Integration-Guide.md | 2 | 0 | docker/topology.Dockerfile:428, docker/coordinator.Dockerfile:437 |  |  |
+| docs/models/COMPRESSION_SELECTOR_IMPLEMENTATION_SUMMARY.md | 2 | 0 | scripts/validate_shadow_mode.py:347, docs/protocols/DWCP_SPECIFICATION.md:567 |  |  |
+| docs/models/README.md | 1 | 1 | backend/core/network/dwcp/prediction/models/bandwidth_lstm_production.onnx:76 | scripts/generate_dwcp_training_data.py:45 |  |
+| docs/models/TRAINING_EXECUTION_SUMMARY.md | 1 | 1 | backend/core/network/dwcp/prediction/models/bandwidth_lstm_production.onnx:303 | scripts/generate_dwcp_training_data.py:26 |  |
+| docs/models/TRAINING_REPRODUCIBILITY.md | 1 | 1 | backend/core/network/dwcp/prediction/models/bandwidth_lstm_production.onnx:156 | scripts/generate_dwcp_training_data.py:40 |  |
+| docs/models/bandwidth_predictor_eval.md | 1 | 1 | backend/core/network/dwcp/prediction/models/bandwidth_lstm_production.onnx:290 | scripts/generate_dwcp_training_data.py:193 |  |
+| docs/monitoring/IMPLEMENTATION_SUMMARY.md | 0 | 2 |  | configs/grafana/dwcp-dashboard.json:48, configs/docker-compose.monitoring.yml:66 |  |
+| docs/monitoring/PHASE2_ANOMALY_DETECTION_COMPLETE.md | 2 | 0 | backend/.../isolation_forest.onnx:487, backend/.../lstm_autoencoder.onnx:488 |  |  |
+| docs/performance/README.md | 1 | 1 | config/performance:42 | scripts/spark-performance-setup.sh:43 |  |
+| docs/phase6/ANOMALY_DETECTION_REPORT.md | 2 | 0 | backend/core/ml/anomaly_detector.py:500, config/alert_templates/:504 |  |  |
+| docs/phase6/CAPACITY_PLANNING_FORECAST.md | 2 | 0 | backend/core/ml/capacity_planner.py:614, scripts/ml/generate-forecast.sh:615 |  |  |
+| docs/phase6/POST_DEPLOYMENT_CHECKLIST.md | 2 | 0 | deployment/dwcp-api:56, deployment/postgres-primary:188 |  |  |
+| docs/phase6/PRODUCTION_BEST_PRACTICES.md | 2 | 0 | deployment/dwcp-api:397, deployment/app:626 |  |  |
+| docs/phase6/REGRESSION_ANALYSIS.md | 1 | 1 | deployment/dwcp-v3:313 | scripts/production/regression-detector.sh:360 |  |
+| docs/phase6/ROLLBACK_PROCEDURES.md | 0 | 2 |  | scripts/production/auto-rollback.sh:115, scripts/production/health-checker.sh:149 |  |
+| docs/phase6/SECURITY_VALIDATION_REPORT.md | 1 | 1 | docs/phase6/security-results/:447 | scripts/production/security-validation.sh:441 |  |
+| docs/phase6/SYNTHETIC_MONITORING_REPORT.md | 1 | 1 | docs/phase6/synthetic-results/synthetic-:268 | scripts/production:264 |  |
+| docs/phase8/AGENT6-COMPLETION-REPORT.md | 2 | 0 | docs/phase8/community/ARCHITECTURE_DEEP_DIVE.md:51, docs/api/openapi-spec.yaml:86 |  |  |
+| docs/phase8/PHASE8-DOCUMENTATION-SUMMARY.md | 2 | 0 | docs/phase8/community/ARCHITECTURE_DEEP_DIVE.md:186, docs/api/openapi-spec.yaml:286 |  |  |
+| docs/phase8/compliance/SOC2_COMPLIANCE_GUIDE.md | 2 | 0 | backend/core/compliance/frameworks/soc2.go:85, config/compliance.yaml:579 |  |  |
+| docs/phase8/federation/GLOBAL_FEDERATION_ARCHITECTURE.md | 2 | 0 | docs/phase8/federation/grafana/federation-overview.json:1520, docs/phase8/federation/grafana/routing-dashboard.json:1524 |  |  |
+| docs/phase8/sre/CHAOS_ENGINEERING_GUIDE.md | 2 | 0 | backend/core/chaos/chaos_framework.go:78, config/chaos/chaos.yaml:867 |  |  |
+| docs/phase9/PHASE9-AGENT2-PARTNERSHIP-SUMMARY.md | 2 | 0 | backend/core/partnerships/:565, marketplace/listings/:581 |  |  |
+| docs/testing/COMPREHENSIVE-TESTING-INFRASTRUCTURE-ANALYSIS.md | 2 | 0 | docs/DWCP-PHASE0-BENCHMARK-RESULTS.md:719, tests/load/concurrent-ops/1000-vms.js:738 |  |  |
+| docs/testing/TESTING-QUICK-REFERENCE.md | 2 | 0 | tests/unit/example.test.js:347, tests/e2e/reports/traces/trace.zip:368 |  |  |
+| docs/testing/initialization-test-final-report.md | 2 | 0 | src/init.js:202, benchmarks/initialization/:280 |  |  |
+| research/profitability/business-models.md | 2 | 0 | backend/business/revenue/acceleration_engine.go:21, monitoring/alerting:79 |  |  |
+| research/profitability/market-demand.md | 2 | 0 | marketplace/catalog:136, marketplace/listings/aws/product-description.md:299 |  |  |
+| tests/chaos/README.md | 2 | 0 | benchmarks/consensus_bench_test.go:29, .github/workflows/chaos-tests.yml:176 |  |  |
+| tests/e2e/docs/README.md | 2 | 0 | tests/e2e/specs/auth.spec.js:57, tests/e2e/config/global-setup.js:368 |  |  |
+| tests/load/README.md | 2 | 0 | tests/load/results/TIMESTAMP/:105, tests/load/results/:165 |  |  |
+| tests/production_readiness_final_assessment.md | 2 | 0 | backend/api/federation/handlers.go:144, backend/api/ml/handlers.go:145 |  |  |
+| tests/validation_summary.md | 2 | 0 | backend/api/federation/handlers.go:125, backend/api/ml/handlers.go:125 |  |  |
+| backend/core/auth/SECURITY_README.md | 1 | 0 | backend/core/network/loadbalancer/:112 |  |  |
+| backend/core/network/dwcp/compression/training/README.md | 1 | 0 | scripts/export_training_data.py:373 |  |  |
+| backend/core/network/dwcp/monitoring/README.md | 0 | 1 |  | configs/grafana/dwcp-anomaly-detection-dashboard.json:210 |  |
+| backend/core/network/dwcp/testing/README.md | 1 | 0 | backend/core/network/dwcp/testing/results/:348 |  |  |
+| backend/core/network/dwcp/v3/tests/COMPLETION_REPORT.md | 1 | 0 | backend/core/network/dwcp/v3/coverage/coverage.html:291 |  |  |
+| backend/core/network/dwcp/v3/tests/README.md | 1 | 0 | backend/core/network/dwcp/v3/coverage/:239 |  |  |
+| backend/ml/docs/neural_training_architecture.md | 1 | 0 | backend/ml/go_integration_test.go:368 |  |  |
+| backend/ml/models/AGENT_REPORT.md | 1 | 0 | backend/core/network/dwcp/ml_client.go:229 |  |  |
+| docs/BEADS_CLAUDE_FLOW_INTEGRATED_EXECUTION_PLAN.md | 1 | 0 | ai_engine/distributed_drl_allocator.py:309 |  |  |
+| docs/CANONICAL_VM_SPEC.md | 1 | 0 | backend/core/vm.VMConfig:3 |  |  |
+| docs/COMMAND_COMPLIANCE_REPORT.md | 1 | 0 | backend/api/federation:111 |  |  |
+| docs/COMPILATION_JOURNEY_COMPLETE.md | 1 | 0 | monitoring/anomaly_detector.go:74 |  |  |
+| docs/COMPREHENSIVE_GUIDE.md | 0 | 1 |  | deployment/kubernetes/:223 |  |
+| docs/DEADCODE_TRIAGE.md | 1 | 0 | tests/consumers:26 |  |  |
+| docs/DEPLOYMENT_AUTOMATION_GUIDE.md | 1 | 0 | deployment/app-deployment:474 |  |  |
+| docs/DOCUMENTATION_EXECUTIVE_SUMMARY.md | 1 | 0 | docs/README.md:110 |  |  |
+| docs/DWCP-PHASE-1-COMPLETION-SUMMARY.md | 1 | 0 | backend/core/migration/orchestrator_dwcp_test.go:111 |  |  |
+| docs/DWCP-QUICK-START.md | 1 | 0 | backend/core/network/dwcp_config.go:182 |  |  |
+| docs/DWCP-V3-PHASES-1-9-ULTIMATE-GRAND-SUMMARY.md | 1 | 0 | docs/DWCP-V3-PHASES-1-8-GRAND-SUMMARY.md:934 |  |  |
+| docs/DWCP-V3-QUICK-START.md | 1 | 0 | backend/core/network/dwcp_v3/:100 |  |  |
+| docs/DWCP-V3-TEST-COMPLETION-SUMMARY.md | 1 | 0 | .github/workflows/test.yml:232 |  |  |
+| docs/DWCP_ADVANCED_SECURITY.md | 1 | 0 | config/security.yaml:940 |  |  |
+| docs/DWCP_BLOCKCHAIN.md | 1 | 0 | scripts/deploy.js:638 |  |  |
+| docs/DWCP_QUANTUM_COMPUTING.md | 1 | 0 | config/quantum.yaml:469 |  |  |
+| docs/DWCP_V3_OPERATIONS.md | 1 | 0 | configs/production.yaml:56 |  |  |
+| docs/DWCP_V3_PERFORMANCE_OPTIMIZATION.md | 1 | 0 | deployment/dwcp-v3:1087 |  |  |
+| docs/DWCP_V3_PHASE_4_COMPLETION_REPORT.md | 1 | 0 | docs/DWCP_V3_SECURITY_AUDIT.md:688 |  |  |
+| docs/E2E_TESTING_GUIDE.md | 1 | 0 | frontend/coverage/:339 |  |  |
+| docs/FINAL_COMPILATION_FIX_COMPLETE.md | 1 | 0 | monitoring/anomaly_detector.go:30 |  |  |
+| docs/FRONTEND_PRODUCTION_READINESS.md | 1 | 0 | deployment/novacron-frontend:291 |  |  |
+| docs/GO-NO-GO-DECISION.md | 0 | 1 |  | deployment/rollback:633 |  |
+| docs/HARDCODED-VALUES-CLEANUP-COMPLETE.md | 1 | 0 | backend/core/security/security_config.go:210 |  |  |
+| docs/IMMEDIATE_ACTIONS_COMPLETION_REPORT.md | 0 | 1 |  | frontend/src/components/ui/sheet.tsx:40 |  |
+| docs/MIGRATION_ACTION_CLARITY_FIX.md | 1 | 0 | ai_engine/predictive_scaling.py:17 |  |  |
+| docs/PHASE-2-QUALITY-STABILITY-PROMPT.md | 1 | 0 | backend/api/vm/:385 |  |  |
+| docs/PHASE-3-COMPLETION-REPORT.md | 0 | 1 |  | .github/workflows/deploy-production.yml:125 |  |
+| docs/PHASE1_TEST_COMPLETION.md | 1 | 0 | .github/workflows/dwcp-tests.yml:235 |  |  |
+| docs/PHASE2_RDMA_COMPLETION_SUMMARY.md | 0 | 1 |  | configs/dwcp.yaml:154 |  |
+| docs/PHASE5_TRAINING_MATERIALS_SUMMARY.md | 1 | 0 | docs/training/DWCP_V3_OPERATIONS_TRAINING.md:13 |  |  |
+| docs/PRODUCTION-READINESS-ROADMAP.md | 1 | 0 | monitoring/alerting:28 |  |  |
+| docs/PRODUCTION_READINESS_REPORT.md | 1 | 0 | backend/api/federation:37 |  |  |
+| docs/SECRETS_MANAGEMENT_GUIDE.md | 1 | 0 | database/permissions:237 |  |  |
+| docs/SECURITY_MIGRATION_GUIDE.md | 1 | 0 | frontend/src/config/api.ts:239 |  |  |
+| docs/UPGRADE_GUIDE_V1_TO_V3.md | 1 | 0 | deployments/dwcp-v3-compat.yaml:184 |  |  |
+| docs/architecture/ARCHITECTURE_DELIVERABLES_INDEX.md | 1 | 0 | config/loader.go:306 |  |  |
+| docs/architecture/ARCHITECTURE_QUICK_REFERENCE.md | 0 | 1 |  | config/examples/:110 |  |
+| docs/architecture/INITIALIZATION_ARCHITECTURE.md | 1 | 0 | monitoring/ML:897 |  |  |
+| docs/architecture/INITIALIZATION_REQUIREMENTS.md | 1 | 0 | config/dwcp-v3-:495 |  |  |
+| docs/architecture/INIT_ARCHITECTURE_SUMMARY.md | 1 | 0 | src/init.js:302 |  |  |
+| docs/architecture/novacron-architecture.md | 1 | 0 | tests/fixtures/:602 |  |  |
+| docs/code-review/DWCP-V3-CODE-REVIEW.md | 1 | 0 | backend/core/migration/orchestrator_dwcp_v3.go:122 |  |  |
+| docs/deployment/DEPLOYMENT-INFRASTRUCTURE-SUMMARY.md | 0 | 1 |  | config/production/api.yaml:149 |  |
+| docs/deployment/MASTER_DEPLOYMENT_GUIDE.md | 1 | 0 | deployment/dwcp-manager:280 |  |  |
+| docs/deployment/POST_ROLLOUT_VALIDATION.md | 1 | 0 | deployment/dwcp-manager:68 |  |  |
+| docs/deployment/RISK_ASSESSMENT_MATRIX.md | 1 | 0 | deployment/dwcp-manager:114 |  |  |
+| docs/deployment/runbooks/02_COMPRESSION_SELECTOR.md | 1 | 0 | deployment/compression-api:321 |  |  |
+| docs/enterprise-architecture-analysis.md | 1 | 0 | configs/enterprise-architecture.yaml:143 |  |  |
+| docs/implementation/P0_COMPONENT_LIFECYCLE_IMPLEMENTATION.md | 1 | 0 | monitoring/logging:561 |  |  |
+| docs/import-cycle-report.md | 1 | 0 | backend/api/federation:9 |  |  |
+| docs/ml/reliability-predictor-performance.md | 1 | 0 | backend/ml/models/reliability_predictor.weights.h5:234 |  |  |
+| docs/models/LSTM_AUTOENCODER_CONSENSUS_IMPLEMENTATION.md | 1 | 0 | docs/models/consensus_latency_eval.md:555 |  |  |
+| docs/models/NODE_RELIABILITY_MODEL_SUMMARY.md | 1 | 0 | docs/models/evaluation.md:212 |  |  |
+| docs/models/NODE_RELIABILITY_TRAINING_FINAL_REPORT.md | 1 | 0 | backend/core/network/dwcp/monitoring/training/train_supervised_classifier.py:138 |  |  |
+| docs/models/README_NODE_RELIABILITY.md | 1 | 0 | scripts/collect_incident_data.py:203 |  |  |
+| docs/monitoring/ANOMALY_DETECTION.md | 0 | 1 |  | configs/grafana/dwcp-anomaly-detection-dashboard.json:315 |  |
+| docs/monitoring/DWCP_MONITORING_OBSERVABILITY.md | 1 | 0 | deployment/dwcp:959 |  |  |
+| docs/operations/ai-ml-operations-runbook.md | 1 | 0 | deployment/data-ingestion:961 |  |  |
+| docs/operations/incident-response-runbook.md | 1 | 0 | deployment/novacron-api:215 |  |  |
+| docs/operations/performance-operations-runbook.md | 1 | 0 | deployment/novacron-api:1246 |  |  |
+| docs/operations/scaling-operations-runbook.md | 1 | 0 | deployment/novacron-worker:174 |  |  |
+| docs/operations/security-operations-runbook.md | 1 | 0 | deployment/novacron-api:401 |  |  |
+| docs/phase6/AUTO_OPTIMIZATION_RESULTS.md | 1 | 0 | backend/core/ml/auto_optimizer.py:522 |  |  |
+| docs/phase6/DATA_INTEGRITY_REPORT.md | 1 | 0 | docs/phase6/integrity-results/:390 |  |  |
+| docs/phase6/DISASTER_RECOVERY_VALIDATION.md | 1 | 0 | scripts/dr/monthly-dr-test.sh:455 |  |  |
+| docs/phase6/ML_PREDICTIVE_MODEL.md | 1 | 0 | backend/core/ml/predictive_model.py:7 |  |  |
+| docs/phase6/PHASE6_DOCUMENTATION_INDEX.md | 1 | 0 | docs/phase6/update-:789 |  |  |
+| docs/phase7/EDGE_COMPUTING_GUIDE.md | 1 | 0 | backend/core/edge:661 |  |  |
+| docs/phase8/federation/GEO_ROUTING_GUIDE.md | 1 | 0 | docs/phase8/federation/grafana/routing-dashboard.json:676 |  |  |
+| docs/phase9/automation/INTELLIGENT_ORCHESTRATION_GUIDE.md | 1 | 0 | k8s/deployment.yaml:121 |  |  |
+| docs/phase9/qa/END_TO_END_TEST_GUIDE.md | 1 | 0 | tests/e2e/config.yaml:548 |  |  |
+| docs/research/DISTRIBUTED_COMPUTING_RESEARCH_PHASE1.md | 1 | 0 | ai_engine/distributed_bandwidth_allocator.py:86 |  |  |
+| docs/research/DWCP-INTERNET-SCALE-DISTRIBUTED-HYPERVISOR.md | 1 | 0 | backend/core/network/dwcp_v3/:507 |  |  |
+| docs/research/INITIALIZATION-BEST-PRACTICES-RESEARCH.md | 1 | 0 | config/production.enc.yaml:1102 |  |  |
+| docs/security/DWCP_SECURITY_IMPLEMENTATION.md | 0 | 1 |  | configs/dwcp.yaml:313 |  |
+| docs/swarm-coordination/EXPLORATION_INDEX.md | 1 | 0 | backend/core/ml/:86 |  |  |
+| docs/swarm-coordination/SWARM-INITIALIZATION-REPORT.md | 1 | 0 | docs/DWCP_:575 |  |  |
+| docs/swarm-coordination/WORKER-INSTRUCTIONS.md | 1 | 0 | docs/phase-reports/PHASE-0-BENCHMARK-RESULTS.md:50 |  |  |
+| docs/swarm-coordination/project-structure-map.md | 0 | 1 |  | deployment/kubernetes/:54 |  |
+| docs/test-coverage-analysis.md | 1 | 0 | scripts/combine-coverage.js:411 |  |  |
+| docs/test-report.md | 1 | 0 | tests/output/integration_test_:218 |  |  |
+| docs/testing/TEST-INFRASTRUCTURE-ASSESSMENT.md | 1 | 0 | tests/e2e/reports/html:361 |  |  |
+| docs/testing/TESTING-INFRASTRUCTURE-EXECUTIVE-SUMMARY.md | 1 | 0 | docs/DWCP-PHASE0-BENCHMARK-RESULTS.md:249 |  |  |
+| docs/testing/initialization-test-validation-report.md | 1 | 0 | src/init.js:499 |  |  |
+| docs/v4/PHASE_10_AGENT_2_FINAL_REPORT.md | 1 | 0 | backend/core/v4/:695 |  |  |
+| docs/workload_pattern_frequency_semantics_fix.md | 1 | 0 | ai_engine/workload_pattern_recognition.py:5 |  |  |
+| frontend/docs/ADMIN_PANEL_FEATURES.md | 1 | 0 | config/page.tsx:36 |  |  |
+| research/PHASE13_COMMERCIALIZATION_SUMMARY.md | 1 | 0 | research/business/research_revenue.go:141 |  |  |
+| research/PHASE13_FINAL_REPORT.md | 1 | 0 | research/business/research_revenue.go:94 |  |  |
+| research/functional-gaps.md | 1 | 0 | backend/orchestration/adapters.go:99 |  |  |
+| research/profitability/ai-gpu-angle.md | 1 | 0 | backend/core/vm/drivers/kvm/libvirt_driver.go.disabled:156 |  |  |
+| research/profitability/monetization-models.md | 1 | 0 | marketplace/listings/aws/product-description.md:5 |  |  |
+| tests/e2e/docs/API.md | 1 | 0 | config/test.env:584 |  |  |
+| tests/e2e/docs/CI_CD.md | 1 | 0 | .github/workflows/pr-e2e.yml:180 |  |  |
+| tests/e2e/docs/MIGRATION_PLAN.md | 1 | 0 | frontend/src/__tests__/e2e/:37 |  |  |
+| tests/e2e/docs/QUICK_REFERENCE.md | 1 | 0 | tests/e2e/reports/:215 |  |  |
+| tests/hive_build_test_results.md | 1 | 0 | frontend/.next/server/chunks/6379.js:162 |  |  |
+| tests/load/TEST-EXECUTION-LOG.md | 1 | 0 | tests/load/results/TIMESTAMP/:78 |  |  |
+| docs/PBA_LSTM_IMPLEMENTATION_SUMMARY.md | 0 | 0 |  |  | (targets exist in the Makefile of the dir the doc cd's into — not a finding) |
+| docs/PBA_QUICK_REFERENCE.md | 0 | 0 |  |  | (targets exist in the Makefile of the dir the doc cd's into — not a finding) |
+| docs/ebpf_migration_optimization.md | 0 | 0 |  |  | (targets exist in the Makefile of the dir the doc cd's into — not a finding) |
+| tests/integration/TESTING_GUIDE.md | 0 | 0 |  |  | test-integration-docker |
+
+====================================================================================================
+SUMMARY (confirmed; every item above carries its path:line)
+====================================================================================================
+1. Unreferenced code volume: the 45 UNREFERENCED dirs in Q1/Q1b/Q1c hold 449 files / 218,351 lines; the 47 unreferenced backend/core/network
+   packages (dwcp/**, dwcp/v3/**, segmentation/**) add 317 Go files / 122,364 lines. None is in the import closure of backend/cmd/api-server
+   (30 in-repo pkgs) or of the hypervisor agent backend/core/cmd/novacron (16 in-repo pkgs). The backend/core-module ones still cost CI time:
+   ci.yml:116-125 and :170-206 compile and -short test every one of them on x86 and arm64.
+2. Fabricated / unsubstantiated capability claims inside unreferenced trees: research/README.md:7-15, research/AGENT4_PHASE13_COMPLETE.txt:13-34
+   (revenue, customers, 10,000x), community/SECURITY.md:66-71 (HIPAA/SOC2/ISO/PCI), backend/core/federation/multicloud/providers/aws_provider.go:474-511
+   (hard-coded "compliant" + FedRAMP list), backend/core/neuromorphic/inference_engine.py:20-27, backend/ml/AGENT_26_DELIVERABLES.txt:11,68,203,
+   backend/ml/reports/ML_TRAINING_FINAL_REPORT.md:22,30, backend/core/network/dwcp/v3/BENCHMARK_RESULTS.md:114,397, root
+   BENCHMARK_RESULTS_QUICK_REFERENCE.md:5-17, backend/core/backup/providers/local_provider.go:154-163 (reports "completed" without copying data).
+3. go.mod hygiene: dead replace lines go.mod:288-296 (one points at a nonexistent dir); backend/core/go.mod:55-56 require two in-repo modules nothing
+   imports, resolved from remote pseudo-versions.
+4. License contradiction: LICENSE + package.json:118 MIT vs backend/api/openapi.yaml:9-11, sdk/typescript/package.json:22, sdk/rust/Cargo.toml:7
+   Apache-2.0; ai-engine/pyproject.toml:12 points at a nonexistent ai-engine/LICENSE.
+5. Current docs wrong about the running system: README.md:35 and CLAUDE.md:146,158 (WS_PORT 8091 does not exist); CLAUDE.md:148 (NATS /
+   OrchestrationAdapters not wired), :150 (core/migration not on server path), :152 (NovaCronMonitoringSystem has no caller), :100 (prefetching
+   behind an unset build tag), :134 and :175 (dirs deleted this session); deploy/README.md:17-20 (symlink deleted this session);
+   backend/cmd/api-server/billing_usage.go:14-19 (says invoices/Stripe do not exist; they do).
+6. Root clutter: of 56 rows in Q2, 20 are UNREFERENCED and 14 more are used only by the code-memory tooling (34 used by nothing in build/CI/deploy). The Qdrant code-memory cluster (13 files + tools/indexer) lost
+   its only automation (.github/workflows/update-code-memory.yml is D). .env.production is tracked while docker-compose.yml:11 (M) calls it gitignored.
+7. Tracked >1 MB: 6 files, 17.1 MB, all agent state or offline ML artifacts (Q4).
+LEADS (need another owner): e2e-nightly.yml:67-68,170,254-334 and e2e-visual-regression.yml reference absent lockfiles/scripts/dirs (CIWorkflows-3);
+docker-compose.yml:34 names absent scripts/ops/pg-*.sh (ComposeStack-3, file is mid-edit).
+Files mid-edit by other workers when read (marked in the rows): AGENTS.md, CLAUDE.md, cli/README.md, docker-compose.yml, nginx/nginx.conf, go.mod,
+WATCHDOG.yml; ~70 frontend/src files and docker/api-{simple,improved}.Dockerfile deleted during this review.
+STATUS: DONE — Q1, Q1b-d, Q2, Q3a-c, Q4 and summary written | NEXT: nothing

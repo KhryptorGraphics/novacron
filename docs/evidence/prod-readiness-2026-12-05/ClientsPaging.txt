@@ -1,0 +1,26 @@
+ClientsPaging worker log (2026-12-05)
+STATUS: started | NEXT: inventory consumers of paged lists
+[CLI] cli/pkg/service/paging.go listAll (limit 1000 VMs / 500 others, offset+=len, stop on !has_more or empty page); VM List, ListOffers, ListOrders, ListInvoices use it. Tests: TestListsReadEveryPage (4 lists, 5 items over 2 pages, second query offset=3), TestListStopsOnEmptyPage; existing vm/marketplace command tests updated to envelope/limit query. go test ./... ok.
+STATUS: CLI done | NEXT: Go SDK, Python SDK, ai-engine
+[Go SDK] sdk/go/novacron/paging.go listAll; ListVMs, ListOffers, ListOrders, ListInvoices page. Tests TestListsReadEveryPage(4)+TestListVMsStopsOnEmptyPage; client_test VM mock -> envelope, invoice query limit=500&offset=0&status=open. go vet + go test -race ./... ok (cli 3 pkgs ok, sdk/go ok).
+[Py SDK] _list_all + list_vms pages; tests test_list_vms_reads_every_page (queries offset 0 then 3), test_list_vms_stops_on_empty_page. pytest: 13 passed 1 skipped (live).
+STATUS: CLI+Go SDK+Py SDK unit done | NEXT: ai-engine client
+[ai-engine] get_vm_metrics walks {vms,...} pages (limit 1000, offset+=len), raises NovaCronAPIError on any other shape (callers already catch it and back off); _request gains params. Tests TestVMMetricsPaging (every page, empty page ends, 3 bad shapes raise). Full pytest running.
+[e2e] smoke: /api/v1/vms mock -> {vms,limit,offset,has_more} honouring limit/offset; power-action mock -> {id,state}. Smoke spec visits no marketplace/invoice/monitoring-vms route (no mocks to change). live-stack: VM step asserts the paged body and accepts "N shown, more available".
+STATUS: clients+e2e edits done | NEXT: frontend load-more, run smoke, sdk/typescript, live run
+[TS SDK] VM list is DWCP binary protocol (no REST paging). listInvoices, listOffers, listOrders now walk pages (APIClientBase.listAll, limit 500). Tests: reads every page of invoices / offers+orders, stops on empty page. npm ci --ignore-scripts ok; npm test 3 suites 39 passed; npm run build (tsc) ok.
+[frontend] marketplaceApi list* return pages; hooks useOffers/useOrders/useOperators/usePayouts -> useInfiniteQuery PagedList {data,hasMore,loadMore,isLoadingMore}; useAllOperators walks all pages for node picker/payout lookup; LoadMoreButton on offers, orders, sell offers+payouts, admin operators+payouts, billing invoices. tsc --noEmit (before test edits) exit 0.
+STATUS: code done | NEXT: jest, lint, full jest, smoke e2e, live run
+STATUS: all code+unit tests done (cli, sdk/go, sdk/py, sdk/ts, ai-engine client file, 5 frontend suites 33 passed) | NEXT: waiting heavy slots (load ~26) for tsc/lint/full jest/api build/full pytest; then live run + smoke
+[live] PG17 clientspaging-pg 127.0.0.1:18401 migrated to 27, seed.sh seed (10 VMs) + 1205 inserted rows = 1215 vms; api-server /tmp/nc-pr-clients/api on 18402 (node cp-a).
+  curl limit=1000: offset 0 -> 1000 items has_more true; offset 1000 -> 215 has_more false; default page 100 has_more true.
+  novacron vm list -o json: 1215 rows, 1215 unique ids (1205 paging-vm rows); table 1216 lines (header+1215).
+  Go SDK examples/basic: "1215 VMs visible", create/get/delete ok.
+  Python SDK list_vms: 1215 rows, 1215 unique; sdk/python pytest with NOVACRON_SDK_LIVE_URL: 14 passed (live test included).
+[frontend gate] tsc=0, lint=0 (warnings only, none in changed lines), jest --ci: 44 suites, 195 tests passed.
+STATUS: live CLI/Go/Py done, frontend gate green | NEXT: ai-engine full pytest count, e2e smoke, cleanup
+[ai-engine] full pytest (engine venv, NC_HEAVY_MAXLOAD=40): exit 0, 95 passed (72+23 progress dots; was 90 before the 5 new tests), 0 failed.
+[e2e smoke] frontend built with NEXT_PUBLIC_API_URL=http://127.0.0.1:18402, next start 127.0.0.1:18410; playwright install chromium (headless shell v1243 was missing); CI=true PLAYWRIGHT_BASE_URL=... playwright test canonical-release-smoke.spec.ts: 1 passed (9.4s).
+[e2e live] live-usage.sql fixture loaded; api-server restarted with NOVACRON_RATE_PER_MIGRATION=0.5; CI=true NOVACRON_E2E_LIVE=1 playwright test live-stack.spec.ts against 1215 VMs (has_more=true path): 1 passed (6.4s).
+[cleanup] services cp-api/cp-api2/cp-fe stopped, container clientspaging-pg removed, /tmp/nc-pr-clients binaries/venv/storage removed (logs kept).
+STATUS: DONE | NEXT: parent: commit; add the new frontend tests already in ci.yml list (billing/marketplace suites unchanged names)

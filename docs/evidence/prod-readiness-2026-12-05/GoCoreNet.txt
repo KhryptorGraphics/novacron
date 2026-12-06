@@ -1,0 +1,226 @@
+GoCoreNet evidence — backend/core/network/** (module backend/core), 2026-12-05
+Plan:
+ 1. Verify/finish partial ONNX work: dwcp/onnxinfer (new), prediction/lstm_bandwidth_predictor.go, v3/prediction/lstm_predictor_v3.go; port partition/dqn_agent.go to onnxinfer.
+ 2. Census: go build/vet ./network/... (cgo and CGO_ENABLED=0); go test -short -race; go test without -short (90m).
+ 3. RDMA cgo packages (host has /usr/include/infiniband/verbs.h -> run on host).
+ 4. Fix failing tests; list every t.Skip; benchmarks -benchtime 1x; dwcp scenarios -race -count=5.
+
+[onnxinfer] ONNX Runtime 1.22.1 shared lib taken from PyPI wheel onnxruntime-1.22.1-cp313-cp313-manylinux_2_27_x86_64 (sha256 b0c37070268ba4e02a1a9d28560cd00cd1e94f0d4f275cbef283854f861a65fa), extracted to /tmp/nc-pr-net/ort/onnxruntime/capi/libonnxruntime.so.1.22.1
+$ go test -race -count=1 -v ./network/dwcp/onnxinfer/            -> 4 SKIP (no lib), 2 PASS, ok
+$ NOVACRON_ONNXRUNTIME_LIB=<lib> go test -race -count=3 -v ./network/dwcp/onnxinfer/ -> all 6 tests PASS x3, ok
+
+STATUS: onnxinfer verified with real ORT | NEXT: baseline build census, DQN port, predictor tests, test census
+
+[baseline] go build -p 4 ./network/... rc=0 ; CGO_ENABLED=0 go build -p 4 ./network/... no errors (before DQN port)
+
+[onnx finish] partition/dqn_agent.go ported from raw onnxruntime_go (placeholder runInference returned zeros) to onnxinfer: real Q-network inference, LoadModel swap keeps old model on failure, heuristic fallback when model/runtime missing; UpdateEpsilon clamps to epsilonMin (TestEpsilonDecay was hidden by a skip, then failed 0.009986 < 0.01; fixed).
+ prediction_service.go: package-level metrics (2nd NewPredictionService panicked), Start no longer always fails "already started" (ctx was set in constructor), warm-up interruptible, loops take ctx, modelVersion read under lock, idle-link divide-by-zero.
+ v3/prediction/pba_v3.go: Close cancels mode-detection goroutine (leaked).
+ New tests: prediction/lstm_predictor_test.go, v3/prediction/lstm_predictor_v3_test.go, partition/dqn_onnx_test.go; unconditional t.Skip removed in prediction_test.go (6) and pba_v3_test.go (8) -> capability-probed ONNX skip or no skip.
+$ go test -race -count=1 onnxinfer prediction v3/prediction partition (no lib)        -> ok x4
+$ NOVACRON_ONNXRUNTIME_LIB=<ort 1.22.1> go test -race -count=5 -v (same 4 pkgs)      -> ok x4, 0 FAIL, 0 SKIP
+$ CGO_ENABLED=0 go test -count=1 (same 4 pkgs)                                        -> ok x4
+ READMEs dwcp/metrics, dwcp/monitoring: dropped refs to configs ComposeStack deleted.
+
+STATUS: ONNX work finished+verified | NEXT: full ./network/... vet + short -race census, non-short, benches, scenarios x5, skip list
+
+[census short] $ go vet -p 4 ./network/...  -> rc=0 (host, cgo on, RDMA cgo compiled against host /usr/include/infiniband/verbs.h)
+$ NOVACRON_ONNXRUNTIME_LIB=<ort> go test -short -race -p 4 -json ./network/...  -> rc=0 (all on host)
+pass  network                                                 pass=51 fail=0 skip=1 1.5030000000000001s
+pass  network/dwcp                                            pass=168 fail=0 skip=3 46.432s
+pass  network/dwcp/compression                                pass=18 fail=0 skip=0 16.981s
+pass  network/dwcp/conflict                                   pass=18 fail=0 skip=0 1.251s
+pass  network/dwcp/consensus                                  pass=17 fail=0 skip=0 1.301s
+pass  network/dwcp/health                                     pass=24 fail=0 skip=0 1.06s
+pass  network/dwcp/hybrid                                     pass=5 fail=0 skip=0 1.052s
+pass  network/dwcp/lifecycle                                  pass=13 fail=0 skip=0 2.163s
+pass  network/dwcp/loadbalancing                              pass=55 fail=0 skip=0 2.331s
+pass  network/dwcp/metrics                                    pass=13 fail=0 skip=0 15.622s
+pass  network/dwcp/monitoring                                 pass=23 fail=0 skip=0 1.2770000000000001s
+pass  network/dwcp/multiregion                                pass=9 fail=0 skip=0 1.24s
+skip  network/dwcp/observability                              pass=0 fail=0 skip=0 0s
+pass  network/dwcp/onnxinfer                                  pass=6 fail=0 skip=0 1.357s
+pass  network/dwcp/optimization                               pass=5 fail=0 skip=1 1.213s
+skip  network/dwcp/optimization/lockfree                      pass=0 fail=0 skip=0 0s
+skip  network/dwcp/optimization/simd                          pass=0 fail=0 skip=0 0s
+pass  network/dwcp/partition                                  pass=28 fail=0 skip=0 1.7029999999999998s
+skip  network/dwcp/partition/training                         pass=0 fail=0 skip=0 0s
+pass  network/dwcp/prediction                                 pass=32 fail=0 skip=0 4.026s
+pass  network/dwcp/resilience                                 pass=27 fail=0 skip=0 1.694s
+pass  network/dwcp/security                                   pass=15 fail=0 skip=2 1.986s
+pass  network/dwcp/sync                                       pass=11 fail=0 skip=0 1.541s
+skip  network/dwcp/sync/crdt                                  pass=0 fail=0 skip=0 0s
+pass  network/dwcp/testing                                    pass=17 fail=0 skip=0 173.455s
+pass  network/dwcp/testing/scenarios                          pass=14 fail=0 skip=0 278.183s
+pass  network/dwcp/transport                                  pass=13 fail=0 skip=1 3.291s
+pass  network/dwcp/transport/rdma                             pass=2 fail=0 skip=8 1.067s
+pass  network/dwcp/upgrade                                    pass=1 fail=0 skip=0 1.03s
+skip  network/dwcp/v3                                         pass=0 fail=0 skip=0 0s
+pass  network/dwcp/v3/consensus                               pass=46 fail=0 skip=0 1.3900000000000001s
+pass  network/dwcp/v3/consensus/bullshark                     pass=9 fail=0 skip=0 2.7119999999999997s
+pass  network/dwcp/v3/consensus/probft                        pass=21 fail=0 skip=0 1.26s
+pass  network/dwcp/v3/consensus/tpbft                         pass=9 fail=0 skip=0 1.058s
+pass  network/dwcp/v3/encoding                                pass=23 fail=0 skip=0 1.635s
+skip  network/dwcp/v3/integration                             pass=0 fail=0 skip=0 0s
+pass  network/dwcp/v3/monitoring                              pass=36 fail=0 skip=0 7.062s
+skip  network/dwcp/v3/optimization                            pass=0 fail=0 skip=0 0s
+pass  network/dwcp/v3/partition                               pass=22 fail=0 skip=0 1.04s
+pass  network/dwcp/v3/prediction                              pass=18 fail=0 skip=0 2.543s
+pass  network/dwcp/v3/security                                pass=70 fail=0 skip=0 19.411s
+pass  network/dwcp/v3/sync                                    pass=15 fail=0 skip=0 1.283s
+pass  network/dwcp/v3/tests                                   pass=150 fail=0 skip=11 8.821s
+pass  network/dwcp/v3/transport                               pass=11 fail=0 skip=0 3.023s
+skip  network/ovs                                             pass=0 fail=0 skip=0 0s
+pass  network/provision                                       pass=27 fail=0 skip=5 1.057s
+skip  network/segmentation                                    pass=0 fail=0 skip=0 0s
+skip  network/segmentation/firewall                           pass=0 fail=0 skip=0 0s
+skip  network/segmentation/qos                                pass=0 fail=0 skip=0 0s
+skip  network/segmentation/sdn                                pass=0 fail=0 skip=0 0s
+skip  network/segmentation/tenant                             pass=0 fail=0 skip=0 0s
+skip  network/topology                                        pass=0 fail=0 skip=0 0s
+FAILS 0 []
+Counter({'pass': 37, 'skip': 15})
+skipped tests:
+SKIP network TestOVSTestSuite
+SKIP network/dwcp/optimization TestPerformanceGoals/Sub-Microsecond_Latency
+SKIP network/dwcp/security TestVaultIntegration
+SKIP network/dwcp/security TestACMEIntegration
+SKIP network/dwcp/transport TestStreamReconnection
+SKIP network/dwcp/transport/rdma TestCheckAvailability
+SKIP network/dwcp/transport/rdma TestGetDeviceList
+SKIP network/dwcp/transport/rdma TestRDMAInitialization
+SKIP network/dwcp/transport/rdma TestRDMAManager
+SKIP network/dwcp/transport/rdma TestMemoryRegistration
+SKIP network/dwcp/transport/rdma TestRDMAManagerStats
+SKIP network/dwcp/transport/rdma TestRDMALatencyTracking
+SKIP network/dwcp/transport/rdma TestConcurrentRDMAOperations
+SKIP network/dwcp TestRaceDetectorStress
+SKIP network/dwcp TestRaceConditionFix
+SKIP network/dwcp TestMetricsCollectionStress
+SKIP network/dwcp/v3/tests TestV1StillWorks
+SKIP network/dwcp/v3/tests TestDisasterRecovery
+SKIP network/dwcp/v3/tests TestV3WithMigration
+SKIP network/dwcp/v3/tests TestV3WithFederation
+SKIP network/dwcp/v3/tests TestPhase4_FinalIntegrationValidation
+SKIP network/dwcp/v3/tests TestPhase5_ProductionMonitoring
+SKIP network/dwcp/v3/tests TestPhase5_ProductionSimulation
+SKIP network/dwcp/v3/tests TestPhase5_ChaosEngineering
+SKIP network/dwcp/v3/tests TestProductionValidationComplete
+SKIP network/dwcp/v3/tests TestProductionValidationFast
+SKIP network/dwcp/v3/tests TestPerformanceRegression
+SKIP network/provision TestLinuxEnsureConvergesAndRemoves
+SKIP network/provision TestLinuxVLANNetwork
+SKIP network/provision TestLinuxNeverTouchesForeignLinks
+SKIP network/provision TestLinuxRemoveRefusesBridgeWithPorts
+SKIP network/provision TestLinuxRefusesGatewayOverlappingHostAddress
+STATUS: ONNX done; vet+short-race census green (0 fail) | NEXT: non-short run, benches, scenarios x5, quarantined v3/tests probe, skip table
+
+[skips fixed]
+ dwcp/race_test.go: TestRaceConditionFix + TestMetricsCollectionStress + 3 benches skipped/failed "requires reachable peer" -> now use setupTestManager loopback sink on 127.0.0.1:0 (setupTestManager/startTestServer take testing.TB). Stress test gated by -short (12s).
+   $ go test -race -count=3 -run 'TestRaceConditionFix|TestMetricsCollectionStress' ./network/dwcp/ -> 6 PASS, ok
+ dwcp/transport: TestStreamReconnection was an unconditional "Manual test" skip; implemented (drop a stream's conn, Send fails, stream leaves rotation, Send works on rest, performHealthCheck reconnects).
+   Found and fixed 4 defects in multi_stream_tcp.go: (1) write errors never marked a stream unhealthy, so a broken stream was never reconnected; (2) Send kept routing chunks to unhealthy streams; (3) idle probe logic inverted (timeout on live conn => "dead", EOF => "alive") and the probe read consumed framed peer data -> removed, rely on write errors + 30s keepalive; (4) performHealthCheck counted successfully reconnected streams as unhealthy (activeStreams 7 of 8).
+   $ go test -race -count=5 -run 'TestStreamReconnection|TestHealthCheck' ./network/dwcp/transport/ -> ok ; go test -race ./network/dwcp/transport/... ./network/dwcp/ -> ok x3
+ v3/tests quarantine probe (private copy /tmp/nc-pr-net/core-copy with the 12 novacron-v4y skips stripped): 10 FAIL / 35 PASS top-level.
+   TestV1StillWorks, TestV3WithMigration, TestV3WithFederation: failed only because they asserted that crypto/rand data compresses. Test data -> vmMemoryImage (3/4 zero pages), added round-trip equality; skips removed.
+   $ go test -race -count=3 -run 'TestV1StillWorks|TestV3WithMigration|TestV3WithFederation' ./network/dwcp/v3/tests/ -> all PASS (3.98x ratio, round-trip equal)
+   Remaining skipped (unchanged): disaster_recovery, phase4_final_validation, phase5_production_validation x3, production_validation x2, regression -> these files import NO product package (test-local fakes only); failures are in their own stubs. Proposed for deletion to parent (rule forbids deleting runnable files).
+
+STATUS: ONNX done; short census green; 6 skips converted to real tests | NEXT: non-short run, benches -benchtime 1x, scenarios -race x5, final rerun build/vet both cgo modes
+
+[census non-short] $ NOVACRON_ONNXRUNTIME_LIB=<ort> go test -p 4 -timeout 90m -json ./network/... -> rc=0, 0 FAIL (host)
+pass  network                                                 pass=51 fail=0 skip=1 0.069s
+pass  network/dwcp                                            pass=171 fail=0 skip=0 34.332s
+pass  network/dwcp/compression                                pass=18 fail=0 skip=0 3.017s
+pass  network/dwcp/conflict                                   pass=18 fail=0 skip=0 0.246s
+pass  network/dwcp/consensus                                  pass=17 fail=0 skip=0 0.225s
+pass  network/dwcp/health                                     pass=24 fail=0 skip=0 0.016s
+pass  network/dwcp/hybrid                                     pass=5 fail=0 skip=0 0.008s
+pass  network/dwcp/lifecycle                                  pass=13 fail=0 skip=0 1.146s
+pass  network/dwcp/loadbalancing                              pass=55 fail=0 skip=0 1.28s
+pass  network/dwcp/metrics                                    pass=13 fail=0 skip=0 14.554s
+pass  network/dwcp/monitoring                                 pass=23 fail=0 skip=0 0.091s
+pass  network/dwcp/multiregion                                pass=9 fail=0 skip=0 0.209s
+skip  network/dwcp/observability                              pass=0 fail=0 skip=0 0s
+pass  network/dwcp/onnxinfer                                  pass=6 fail=0 skip=0 0.306s
+pass  network/dwcp/optimization                               pass=6 fail=0 skip=0 0.231s
+skip  network/dwcp/optimization/lockfree                      pass=0 fail=0 skip=0 0s
+skip  network/dwcp/optimization/simd                          pass=0 fail=0 skip=0 0s
+pass  network/dwcp/partition                                  pass=28 fail=0 skip=0 0.335s
+skip  network/dwcp/partition/training                         pass=0 fail=0 skip=0 0s
+pass  network/dwcp/prediction                                 pass=32 fail=0 skip=0 1.167s
+pass  network/dwcp/resilience                                 pass=27 fail=0 skip=0 0.609s
+pass  network/dwcp/security                                   pass=15 fail=0 skip=2 0.463s
+pass  network/dwcp/sync                                       pass=11 fail=0 skip=0 0.096s
+skip  network/dwcp/sync/crdt                                  pass=0 fail=0 skip=0 0s
+pass  network/dwcp/testing                                    pass=17 fail=0 skip=0 29.133s
+pass  network/dwcp/testing/scenarios                          pass=14 fail=0 skip=0 43.925s
+pass  network/dwcp/transport                                  pass=14 fail=0 skip=0 2.043s
+pass  network/dwcp/transport/rdma                             pass=2 fail=0 skip=8 0.019s
+pass  network/dwcp/upgrade                                    pass=1 fail=0 skip=0 0.011s
+skip  network/dwcp/v3                                         pass=0 fail=0 skip=0 0s
+pass  network/dwcp/v3/consensus                               pass=46 fail=0 skip=0 0.324s
+pass  network/dwcp/v3/consensus/bullshark                     pass=9 fail=0 skip=0 0.373s
+pass  network/dwcp/v3/consensus/probft                        pass=21 fail=0 skip=0 0.019s
+pass  network/dwcp/v3/consensus/tpbft                         pass=9 fail=0 skip=0 0.005s
+pass  network/dwcp/v3/encoding                                pass=23 fail=0 skip=0 0.098s
+skip  network/dwcp/v3/integration                             pass=0 fail=0 skip=0 0s
+pass  network/dwcp/v3/monitoring                              pass=36 fail=0 skip=0 6.034s
+skip  network/dwcp/v3/optimization                            pass=0 fail=0 skip=0 0s
+pass  network/dwcp/v3/partition                               pass=22 fail=0 skip=0 0.015s
+pass  network/dwcp/v3/prediction                              pass=18 fail=0 skip=0 1.779s
+pass  network/dwcp/v3/security                                pass=70 fail=0 skip=0 18.228s
+pass  network/dwcp/v3/sync                                    pass=15 fail=0 skip=0 0.282s
+pass  network/dwcp/v3/tests                                   pass=161 fail=0 skip=8 4.176s
+pass  network/dwcp/v3/transport                               pass=11 fail=0 skip=0 0.828s
+skip  network/ovs                                             pass=0 fail=0 skip=0 0s
+pass  network/provision                                       pass=27 fail=0 skip=5 0.014s
+skip  network/segmentation                                    pass=0 fail=0 skip=0 0s
+skip  network/segmentation/firewall                           pass=0 fail=0 skip=0 0s
+skip  network/segmentation/qos                                pass=0 fail=0 skip=0 0s
+skip  network/segmentation/sdn                                pass=0 fail=0 skip=0 0s
+skip  network/segmentation/tenant                             pass=0 fail=0 skip=0 0s
+skip  network/topology                                        pass=0 fail=0 skip=0 0s
+FAILS 0 []
+SKIP network TestOVSTestSuite
+SKIP network/dwcp/security TestVaultIntegration
+SKIP network/dwcp/security TestACMEIntegration
+SKIP network/dwcp/transport/rdma TestCheckAvailability
+SKIP network/dwcp/transport/rdma TestGetDeviceList
+SKIP network/dwcp/transport/rdma TestRDMAInitialization
+SKIP network/dwcp/transport/rdma TestRDMAManager
+SKIP network/dwcp/transport/rdma TestMemoryRegistration
+SKIP network/dwcp/transport/rdma TestRDMAManagerStats
+SKIP network/dwcp/transport/rdma TestRDMALatencyTracking
+SKIP network/dwcp/transport/rdma TestConcurrentRDMAOperations
+SKIP network/dwcp/v3/tests TestDisasterRecovery
+SKIP network/provision TestLinuxEnsureConvergesAndRemoves
+SKIP network/provision TestLinuxVLANNetwork
+SKIP network/provision TestLinuxNeverTouchesForeignLinks
+SKIP network/provision TestLinuxRemoveRefusesBridgeWithPorts
+SKIP network/provision TestLinuxRefusesGatewayOverlappingHostAddress
+SKIP network/dwcp/v3/tests TestPhase4_FinalIntegrationValidation
+SKIP network/dwcp/v3/tests TestPhase5_ProductionMonitoring
+SKIP network/dwcp/v3/tests TestPhase5_ProductionSimulation
+SKIP network/dwcp/v3/tests TestPhase5_ChaosEngineering
+SKIP network/dwcp/v3/tests TestProductionValidationComplete
+SKIP network/dwcp/v3/tests TestProductionValidationFast
+SKIP network/dwcp/v3/tests TestPerformanceRegression
+[provision under unprivileged userns] $ go test -race -c ./network/provision/ && unshare -rn sh -c 'ip link set lo up; provision.test -test.run Linux -test.v' -> 5/5 PASS (TestLinuxEnsureConvergesAndRemoves, TestLinuxVLANNetwork, TestLinuxNeverTouchesForeignLinks, TestLinuxRemoveRefusesBridgeWithPorts, TestLinuxRefusesGatewayOverlappingHostAddress)
+STATUS: short+long census green; provision netns tests run via unshare -rn | NEXT: vault probe, benches, scenarios x5, final rerun
+
+[vault] TestVaultIntegration was an unconditional skip; now env-gated (NOVACRON_TEST_VAULT_ADDR/TOKEN) and asserts CN + TTL.
+ docker run public.ecr.aws/hashicorp/vault:1.17 server -dev (throwaway random root token, 127.0.0.1 ephemeral port); vault secrets enable pki; pki/root/generate/internal; pki/roles/dwcp-role allowed_domains=example.com
+ $ NOVACRON_TEST_VAULT_ADDR=... go test -race -count=3 -run TestVaultIntegration ./network/dwcp/security/ -> 3 PASS ; container removed
+[acme] TestACMEIntegration: unconditional skip -> env-gated NOVACRON_TEST_ACME_DOMAIN (+ optional NOVACRON_TEST_ACME_DIRECTORY). NOT RUN: needs a public domain answering HTTP-01/TLS-ALPN-01 from Let's Encrypt staging.
+
+[bench] $ NOVACRON_ONNXRUNTIME_LIB=<ort> go test -run xxx -bench . -benchtime 1x -p 4 ./network/... -> rc=0, 37 packages ok, 282 Benchmark result lines, 0 FAIL (incl. dwcp BenchmarkGetMetrics* now on loopback peer)
+
+[scenarios] $ go test -race -count=5 -v ./network/dwcp/testing/scenarios/ -> rc=0, 14 tests x5 = 70 PASS, 0 FAIL (1191s under load ~30)
+[dep drift] GoCore bumped klauspost/compress v1.18.1 -> v1.20.2 (backend/core/go.mod, uncommitted) mid-run: TestTrainDictionaryRecoversFromBuildDictPanic then failed ("0 literals found" error instead of a recovered panic). Test pinned the old upstream panic; now accepts either error form, still requires an error.
+ $ go test -race -count=1 ./network/dwcp/ -> ok
+ $ go test -short -race (dwcp transport/... security v3/tests provision partition prediction v3/prediction onnxinfer) -> 9 ok (dwcp failed before the fix above, ok after)
+[final] cgo: go build + go vet ./network/... rc=0
+STATUS: done except CGO_ENABLED=0 final vet (running) | NEXT: none
+[final] CGO_ENABLED=0: go build + go vet ./network/... -> nocgo_rc=0
+STATUS: all items done | NEXT: none (see final report)

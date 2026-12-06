@@ -1,0 +1,156 @@
+DeployArtifacts evidence transcript — 2026-12-05 (worker DeployArtifacts-3, resume of an earlier worker)
+Target: deploy/**, apparmor/**, deleted legacy trees (deployment/, deployments/, config/, configs/* non-compose, snap/, systemd/, terraform/, policies/, ~130 scripts/).
+Plan: (1) verify the 210 deletions by reference search; (2) inventory + validate what remains;
+(3) two-node install in ubuntu:24.04 containers (systemd PID1) via install-node.sh/join-cluster.sh, restart, upgrade a93b6477->HEAD, rollback;
+(4) systemd-analyze security before/after hardening; (5) AppArmor exec rules + apparmor_parser -Q; (6) ops procedures (pg backup/restore, logs, drain, TLS two-node https).
+Build: private worktree /tmp/nc-pr-dep/wt (HEAD 6196a576) and /tmp/nc-pr-dep/wt-old (a93b6477), CGO_ENABLED=0.
+
+== 1. Deletion verification
+$ git status --short -- deployment deployments systemd snap terraform policies config configs scripts | awk '$1=="D"' | wc -l
+210   (0 *.go files among them, so neither Go module's build can depend on them)
+Method: for each deleted path, git grep -F <full path> and <basename> over the tracked tree excluding docs/archive; hits in docs/*.md and agent-state dirs (.beads .codemap .swarm .hive-mind .claude .serena) are doc/state only.
+Full-path hits outside docs/*.md:
+  deployment/monitoring/{prometheus.yml,alerting-rules.yml} <- docker-compose.dev.yml:120-121, docker-compose.test.yml:115-116 (bind mounts)  => owner ComposeStack-3 confirmed: keep deleted, they rework those compose files
+  deployment/kubernetes/deployments.yaml <- docker/migrate.Dockerfile:10 (comment)  => ComposeStack-3 drops that Dockerfile
+  configs/config.yaml (MLE-Star template with {{author}} placeholders) <- notebooks/0{1,2}_*.ipynb, tests/test_mle_star_workflow.js (expected-file list)  => template nothing loads; reported
+  scripts/fix_*.py, consolidate_types.py, fix_all_compilation_errors.sh <- AGENT_29_QUICK_REFERENCE.txt (root notes file)  => doc only
+Basename-only hits: systemd/novacron-api.service <- deploy/scripts/restore-db.sh:111 (unit name in a stop-guard list, harmless) and deploy/README.md:18,358,409-410 (fixed below); configs/ufw/* basenames ("novacron", "novacron-api") are generic words, no file path reference.
+Missing script refs in Makefile/.github/docker/compose/package.json/tests/deploy/database/cli (git grep -o 'scripts/...' then test -e): none caused by these deletions;
+  pre-existing (never in HEAD): .github/workflows/e2e-nightly.yml:254,266 scripts/{analyze,compare}-performance.js, e2e-visual-regression.yml:124 scripts/compare-visual.js (E2EBrowser's files).
+  doc only: tests/integration/README.md:75 ./scripts/run_integration_tests.sh (deleted).
+Verdict: all 210 deletions stand.
+
+== 2. Inventory of what remains in the Target (tracked files present)
+deploy/README.md, deploy/systemd/{novacron-api-server,novacron-fabric-peer}.service, deploy/scripts/{install-node,join-cluster,backup-db,restore-db,node-loss-drill,soak-test}.sh (+ new lib-secrets.sh),
+deploy/p2pnet/** (CI job p2pnet-toolkit: shellcheck + python unittest + bats), apparmor/novacron-api, scripts/init-test-db.sql (mounted by docker-compose.test.yml:22).
+configs/{prometheus,grafana,monitoring*,docker-compose.monitoring.yml,postgres,redis} belong to ComposeStack. Nothing else remains in deployment/ deployments/ config/ snap/ systemd/ terraform/ policies/.
+No k8s/Helm/Terraform remain in the Target -> kubeconform/helm/terraform: NOT APPLICABLE.
+
+== 3. Validators (host)
+$ bash -n on deploy/scripts/*.sh deploy/p2pnet/{install.sh,bin/p2pnet,libexec/*.sh,lab/lab.sh}  -> all OK
+$ uv tool run --from shellcheck-py shellcheck -x -P deploy/scripts deploy/scripts/*.sh   (0.11.0) -> rc=0
+$ shellcheck -x -P deploy/p2pnet/libexec <same file list as ci.yml p2pnet-toolkit>        -> rc=0
+$ python3 -m unittest discover -s deploy/p2pnet/tests/python  -> Ran 16 tests ... OK
+$ apparmor_parser -Q -K apparmor/novacron-api (host parser 5.0.2) -> rc=0 (host kernel has AppArmor disabled: /sys/module/apparmor/parameters/enabled = N)
+$ lib-secrets.sh hmac_sha256_hex vs `openssl dgst -sha256 -hmac` for keys of length 0,1,6,64,65,100 and 'p@ss w%rd', 2 messages each -> fail=0
+SecEdge F10/F14 (from Main): install-node.sh now TLS by default (cluster CA + per-node cert, --no-tls lab opt-out, --tls-ca-dir, --enable-tls, --fabric-secret, --db-url-file);
+  psql/pg_dump/pg_restore get the password via PGPASSWORD, the migrator via DB_URL env; join-cluster signs with a bash HMAC (key never on argv).
+
+
+== 4. Two-node container drill (systemd as PID 1)
+Image nc-pr-dep-ubuntu-systemd:24.04 = public.ecr.aws/docker/library/ubuntu:24.04 + `apt-get install systemd systemd-sysv dbus ca-certificates iproute2 sudo less procps`, CMD /sbin/init.
+$ docker network create nc-pr-dep-net
+$ docker run -d --name nc-pr-dep-n{1,2} --hostname node{1,2} --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock --device /dev/kvm --network nc-pr-dep-net nc-pr-dep-ubuntu-systemd:24.04
+  -> systemctl is-system-running: running; PID 1 = systemd (both)
+Packages (README section 1 line), both nodes:
+$ apt-get install -y --no-install-recommends postgresql postgresql-client qemu-system-x86 qemu-utils socat iproute2 openssl curl bubblewrap ca-certificates apparmor -> apt rc=0
+  (container artefact: the image strips *.wants, so `systemctl enable --now postgresql@16-main` was needed; apt enables it on a real host)
+  (container artefact: no udev, so /dev/kvm is gid 991 from the host: `groupadd --system -g 991 kvm` stands in for udev before the install)
+Per-node DB: CREATE ROLE novacron LOGIN PASSWORD <random>; CREATE DATABASE novacron OWNER novacron; URL in /root/db-url (0600)
+Binaries: HEAD 6196a576 built in /tmp/nc-pr-dep/wt with CGO_ENABLED=0 (api-server + database migrator), passed with --binary/--migrator.
+
+node1 (control, first node, TLS default):
+$ deploy/scripts/install-node.sh --role control --node-id node1 --db-url-file /root/db-url --binary ... --migrator ...
+  creating system user novacron / wrote env+secret (0600 root:root) / creating the cluster CA in /etc/novacron/tls
+  issued /etc/novacron/tls/node.pem for DNS:node1,DNS:localhost,IP:127.0.0.1,IP:::1,IP:172.19.0.2
+  Migration up completed successfully; schema version: Current version: 22, Dirty: false
+  health ok: https://127.0.0.1:8090/health      (install took 3.1 s)
+Ownership/modes on node1:
+  drwxr-x--- root:novacron /etc/novacron ; -rw------- root:root novacron.env, migration.secret
+  drwxr-x--- root:novacron /etc/novacron/tls ; -rw------- root:root ca.key ; -rw-r--r-- ca.pem, node.pem ; -rw------- novacron:novacron node.key
+  -rwxr-xr-x root:root /opt/novacron/bin/{api-server,novacron-migrate}
+  drwxr-x--- novacron:novacron /var/lib/novacron{,/vms,/volumes} /var/log/novacron ; uid=999(novacron) groups=novacron,kvm
+  curl --cacert ca.pem https://127.0.0.1:8090/health -> {"checks":{"database":"ok","storage":"ok"},...,"status":"healthy"} ; plain http -> 400
+node2 (compute, joins; secret + CA copied from node1 to /root/fabric, 0600):
+$ install-node.sh --role compute --node-id node2 --db-url-file /root/db-url --binary ... --migrator ... --fabric-secret /root/fabric/migration.secret --tls-ca-dir /root/fabric
+  issued node.pem for DNS:node2,...,IP:172.19.0.3 (signed with the copied ca.key; ca.key NOT kept on node2); schema 22; health ok: https://127.0.0.1:9000/health
+$ deploy/scripts/join-cluster.sh --seed 172.19.0.2:8090 && rm -rf /root/fabric
+  joined: 172.19.0.2:8090 registered node2 ; persisted NOVACRON_JOIN_PEERS ; restarted novacron-fabric-peer
+node1 GET /api/cluster/nodes (admin JWT) -> nodes node1 + node2 {"addr":"172.19.0.3:9000","reachable":true,"link":{"rtt_ms":1.289,"inbound":{"throughput_bps":1.3e9,...,"stale":false}}}
+https fabric: node1 `openssl s_client -connect 172.19.0.3:9000 -CAfile ca.pem` -> subject=CN = node2, TLSv1.3, Verify return code: 0 (ok); plain http to node2 -> 400; https without the CA -> curl fails (000)
+KVM guest under the hardened unit (cirros 0.6.2): POST /api/vms + /start -> running; qemu runs as novacron with -machine pc,accel=kvm in cgroup /system.slice/novacron-api-server.service; console.log shows the Linux boot; disk files 0640 (UMask=0027)
+  DEFECT found: qemu `-vnc :0` listened on 0.0.0.0:5900 / [::]:5900 without auth; node2 read "RFB 003.008" from node1:5900 -> reported to GoCore-3, fixed in working tree (-vnc 127.0.0.1:N), HEAD binary still has it.
+Work units under bubblewrap + hardened unit (SystemCallFilter, RestrictAddressFamilies, DevicePolicy=closed, ProtectHostname, ProtectProc):
+  ok-node1 / ok-node2 (sha256 of the artifact into the checkpoint; asserts DB_URL/AUTH_SECRET/NOVACRON_MIGRATION_SECRET are empty inside) -> completed, checkpoint available
+  net-node1 / net-node2 (bash /dev/tcp to 172.19.0.2:8090) -> failed, stderr "/bin/bash: connect: Network is unreachable"
+Restart keeps state: VM stopped, `systemctl restart novacron-api-server` -> active, VM row + users intact.
+Reboot (docker restart both): postgresql@16-main, novacron-api-server (n1) / novacron-fabric-peer (n2) active, NRestarts=0; node2 back in node1's /api/cluster/nodes reachable with fresh link stats; VM rows intact.
+systemd-analyze verify (in container, systemd 255) both units -> rc=0
+
+== 5. systemd hardening
+systemd-analyze security --offline=true (host systemd 259 and container systemd 255 agree):
+  HEAD units:  novacron-api-server 5.1 MEDIUM, novacron-fabric-peer 5.1 MEDIUM
+  new units:   novacron-api-server 2.9 OK,     novacron-fabric-peer 2.9 OK   (live, loaded units in the containers: 2.9 OK)
+Added: ProtectKernelLogs, ProtectClock, ProtectHostname, ProtectProc=invisible, RemoveIPC, KeyringMode=private, UMask=0027, SystemCallArchitectures=native,
+  SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap (+EPERM), RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK,
+  DevicePolicy=closed + DeviceAllow=/dev/kvm rw, char-pts rw; Delegate=yes and ProtectControlGroups=no (BackupSandbox-3 request: cgroup v2 limits for process VMs).
+Kept: Restart=on-failure + StartLimitIntervalSec=300/Burst=5 in [Unit], LimitNOFILE=65536, TasksMax, TimeoutStopSec=45 (> SHUTDOWN_TIMEOUT 30s), KillMode=control-group, journald.
+Not possible for this workload (documented in the unit): RestrictNamespaces/PrivateUsers (bwrap), PrivateDevices/MemoryDenyWriteExecute (kvm, TCG), ProcSubset=pid (host alerts), PrivateNetwork/IPAddressDeny.
+
+== 6. AppArmor (bead novacron-dhkq)
+apparmor/novacron-api rewritten: profile `novacron-api` attaches to /opt/novacron/bin/api-server; qemu-system-*/qemu-img Cx -> //qemu (kvm, vfio, firmware, state dir, inet/unix), /usr/bin/bwrap Cx -> //sandbox (userns, mount, pivot_root, sys_admin...), seed-ISO tools Px -> novacron-api-child; abi <abi/4.0>.
+$ apparmor_parser -Q -K apparmor/novacron-api   host parser 5.0.2 -> rc=0
+$ apparmor_parser -Q -K /root/novacron-api.aa   Ubuntu 24.04 parser 4.0.1 (container) -> rc=0 ; -S emits 73025 bytes of policy
+Enforce/complain mode: NOT RUN — the WSL kernel has AppArmor disabled (/sys/module/apparmor/parameters/enabled=N), so no container here can load a profile. Documented as optional and unverified in deploy/README.md.
+
+
+== 7. Operations procedures, executed on node1/node2
+Postgres backup/restore (node1):
+$ deploy/scripts/backup-db.sh --keep 3 -> dumping novacron (schema version 22) ... backup ok (103655 bytes, sha256 file, .meta)
+  DEFECT fixed: dumps were 0644 in a 0755 dir (they hold password hashes and tokens) -> backup-db.sh now umask 077 + mkdir -m 0700: re-run shows drwx------ dir, -rw------- dump/.sha256/.meta
+$ systemctl stop novacron-api-server; DROP DATABASE novacron; CREATE DATABASE novacron OWNER novacron
+$ deploy/scripts/restore-db.sh --from <dump> -> restore ok: novacron now has 38 public tables; start unit; login ok; drill VM row back
+$ restore-db.sh with the unit running -> REFUSED: novacron-api-server.service is running ...
+argv check: 3 backups in a loop while sampling `ps -eo args` -> samples-with-pg-process=128 password-in-argv=0 ; api-server cmdline = "/opt/novacron/bin/api-server"
+Drain and remove node2:
+$ POST /api/nodes/node2/drain (admin JWT on node1) -> {"drain_state":"drained","vms_total":0,...}; GET /api/nodes/node2 -> drained
+$ node2: systemctl disable --now novacron-fabric-peer -> inactive
+$ node1: curl --cacert ca.pem -X POST https://127.0.0.1:8090/internal/cluster/leave -H @<(printf 'X-Migration-Secret: %s\n' "$(cat /etc/novacron/migration.secret)") -d '{"node_id":"node2"}'
+  -> {"left":true,"node_id":"node2"}; /api/cluster/nodes lists node1 only; cluster_peers empty; still only node1 35 s later
+Logs: journald by default (journalctl -u novacron-api-server). LOG_OUTPUT=/var/log/novacron/api.log: file 0640 novacron; only the structured logger's lines go there
+  (startup/shutdown), everything else stays on journald. New deploy/logrotate/novacron (copytruncate; installed by install-node.sh as /etc/logrotate.d/novacron):
+$ logrotate -f /etc/logrotate.d/novacron -> api.log (0 B) + api.log.1; after stop the running process's later lines ("Shutting down server...", "Server exited gracefully") start at offset 0 of api.log (O_APPEND, no hole)
+Re-run of install-node.sh --skip-build on an installed node -> "keeping existing env", health ok (idempotent)
+
+== 8. p2pnet (deploy/p2pnet) validation
+$ npx bats@1.11.1 deploy/p2pnet/tests/bats -> 1..9, ok 1-9
+$ node2: bash deploy/p2pnet/install.sh -> Installed p2pnet to /opt/p2pnet
+$ systemd-analyze verify /opt/p2pnet/systemd/*.service *.timer -> rc=1 without wireguard-tools/openssh-server (wg-quick@wg0.service not found, /usr/sbin/sshd missing);
+  after apt-get install wireguard-tools openssh-server iperf3 python3 -> rc=0 (all 11 units)
+
+== Inventory table (what remains in the Target)
+| path | deploys/configures | referenced by | validates |
+| deploy/systemd/*.service | the two node roles | install-node.sh, README, STATUS, ci.yml (docs) | systemd-analyze verify rc=0 (container), security 2.9 OK, ran live |
+| deploy/scripts/install-node.sh, join-cluster.sh, rollback-node.sh, lib-secrets.sh | install/upgrade/join/rollback | README | bash -n, shellcheck rc=0, ran live in the drill |
+| deploy/scripts/backup-db.sh, restore-db.sh | per-node postgres backup | README | shellcheck rc=0, ran live |
+| deploy/scripts/node-loss-drill.sh, soak-test.sh | wrappers around scripts/fabric harness | README, ci.yml | shellcheck rc=0; NOT RUN here (need sudo on the host) |
+| deploy/logrotate/novacron (new) | file-log rotation | install-node.sh | logrotate -f ran live |
+| deploy/p2pnet/** | optional WireGuard/MPTCP plane | ci.yml p2pnet-toolkit, migration_ports.go comment | shellcheck rc=0, unittest 16 OK, bats 9 ok, units verify rc=0 |
+| apparmor/novacron-api | optional profile | README, units' comments, bead novacron-dhkq | apparmor_parser -Q -K rc=0 (4.0.1 and 5.0.2); enforce NOT RUN |
+| scripts/init-test-db.sql | extensions for the test postgres | docker-compose.test.yml:22 | SQL read by postgres entrypoint (ComposeStack runs it) |
+
+== 9. Upgrade a93b6477 -> HEAD 6196a576, rollback, TLS switch-on (same two containers, wiped and reinstalled)
+old install (a93b6477 binaries, --no-tls) on node1 + node2, join -> schema 19, health ok http, node2 reachable
+data: 1 user, VM "upgrade-vm" (00f52a15-...) ; backup-db.sh -> backup ok
+upgrade node1: install-node.sh --binary <HEAD api-server> --migrator <HEAD migrator>
+  kept the replaced api-server/novacron-migrate as *.previous ; stopping novacron-api-server.service for the upgrade ; recorded schema version 19
+  Migration up completed successfully ; schema 22 ; health ok ; VM row intact ; node2 (still old) reachable
+rollback node1: deploy/scripts/rollback-node.sh --yes
+  migrate schema 22 -> 19 (3 down migrations) ; restored the previous binaries ; rollback complete: healthy at schema version 19
+  -> users=1 vms=1 schema=19 new_tables(invoices,vm_backups,marketplace_offers)=0 ; VM row intact ; node2 reachable
+re-upgrade with --enable-tls: node1 creates the CA, schema 22, health ok https, users=1 vms=1 new_tables=3
+node2 --enable-tls --tls-ca-dir <copy>:
+  DEFECT found + fixed: a re-run without --role defaulted to control and started novacron-api-server on the compute node (health 000).
+  install-node.sh now infers the role from the enabled unit. Re-run (--skip-build): role compute, stopping novacron-fabric-peer for the upgrade, schema 22, health ok https://127.0.0.1:9000/health
+  node1 /api/cluster/nodes 35 s later: node2 reachable:true with fresh measured_at (02:39:25Z) -> https fabric after upgrade
+working-tree binary (uncommitted edits of other workers, built CGO_ENABLED=0 from the main tree at 20:35) on node1 as a further upgrade:
+  recorded schema version 22 ; schema 25 ; health ok ; /livez 200 /readyz 200 /health 200 ;
+  journal: "process driver: resource limits enforced by cgroup v2 under /sys/fs/cgroup/system.slice/novacron-api-server.service (cpu controller: true)"
+  -> Delegate=yes + ProtectControlGroups=no work under the hardened unit; <unit cgroup>/novacron-server exists ; users=1 vms=1
+Cleanup: docker rm -f nc-pr-dep-n1 nc-pr-dep-n2; docker network rm nc-pr-dep-net; docker rmi nc-pr-dep-ubuntu-systemd:24.04; git worktree remove (wt, wt-old); rm -rf /tmp/nc-pr-dep -> nothing left
+
+NOT RUN: AppArmor enforce/complain (kernel AppArmor disabled); soak-test.sh / node-loss-drill.sh (need host sudo); source build inside the container
+(Ubuntu 24.04 golang-go 1.22 < go 1.25: documented as "build elsewhere, pass --binary/--migrator"); cross-node live migration over the
+hardened units (covered by the fabric harness, not re-run here); ProtectProc/SystemCallFilter with PCI passthrough (no device).
+
+STATUS: all done (deletions verified, units hardened + exercised, apparmor compiles, TLS-by-default 2-node install/join/restart/reboot, backup/restore, drain/remove, logs, upgrade/rollback, working-tree build) | NEXT: none

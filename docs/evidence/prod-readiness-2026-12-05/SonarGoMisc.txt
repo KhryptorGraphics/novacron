@@ -1,0 +1,167 @@
+SonarGoMisc evidence (2026-12-06). Go: /snap/go/current/bin (go1.27.4).
+
+## Shipped backend/core package list
+$ go list -deps ./backend/cmd/api-server | grep 'novacron/backend/core'
+github.com/khryptorgraphics/novacron/backend/core/audit
+github.com/khryptorgraphics/novacron/backend/core/auth
+github.com/khryptorgraphics/novacron/backend/core/netutil
+github.com/khryptorgraphics/novacron/backend/core/network/provision
+github.com/khryptorgraphics/novacron/backend/core/orchestration
+github.com/khryptorgraphics/novacron/backend/core/orchestration/autoscaling
+github.com/khryptorgraphics/novacron/backend/core/orchestration/events
+github.com/khryptorgraphics/novacron/backend/core/orchestration/healing
+github.com/khryptorgraphics/novacron/backend/core/orchestration/placement
+github.com/khryptorgraphics/novacron/backend/core/orchestration/policy
+github.com/khryptorgraphics/novacron/backend/core/storage
+github.com/khryptorgraphics/novacron/backend/core/storage/compression
+github.com/khryptorgraphics/novacron/backend/core/storage/deduplication
+github.com/khryptorgraphics/novacron/backend/core/storage/encryption
+github.com/khryptorgraphics/novacron/backend/core/vm
+$ (cd cli && go list -deps ./cmd/novacron | grep backend/core)  -> none
+$ (cd database && go list -deps . | grep backend/core)          -> none
+backend/core/cmd/novacron: no Dockerfile, release.yml (builds cli/cmd/novacron), deploy script or Makefile target builds it; only docs/archive/root-cruft/deployment-automation.sh mentions it.
+Subdirectories of shipped dirs that are not shipped packages: backend/core/vm/ebpf_programs (C eBPF source) -> excluded.
+
+## Checks
+$ cd backend/core && go build ./... && go vet ./auth/ ./vm/ ./storage/        -> OK
+$ cd backend/core && go test -short -count=1 ./auth/... ./storage/
+ok  backend/core/auth 0.705s
+ok  backend/core/storage 21.457s
+$ cd backend/core && go test -short -count=1 ./vm/
+ok  backend/core/vm 132.188s
+$ go build ./backend/cmd/api-server/ && go vet ./backend/cmd/api-server/       -> OK (vet first failed on another agent's in-progress vm_list_test.go; passed on retry)
+$ go test -count=1 -run 'WorkUnit|Artifact|Cluster|Join|Peer|Capacity|Heartbeat|NormalizePeerAddr' ./backend/cmd/api-server/
+ok  backend/cmd/api-server 1.393s  (52 top-level PASS, 1 SKIP: TestClusterIdentityModelCrossNodeForeignOwner needs postgres)
+New tests: TestNormalizePeerAddr, TestFetchPeerCapacityWithSecretRefusesInvalidAddr, TestWorkUnitArtifactPathRejectsNonDigestNames, TestStoreWorkUnitArtifactAtHashRejectsInvalidExpectedHash -> PASS
+
+## Final .sonarcloud.properties
+# Scope rule: SonarCloud analyses shipped code (STATUS.md). The Go binaries that
+# ship are backend/cmd/api-server (root module) and the migrator in database/;
+# of backend/core only the packages api-server links are analysed. Regenerate
+# that package list from the repo root with
+#   go list -deps ./backend/cmd/api-server | grep 'novacron/backend/core'
+# and keep the backend/core entries of sonar.sources and sonar.tests equal to
+# it. A listed directory is analysed recursively, so any subdirectory of it that
+# is not itself in the list goes into sonar.exclusions (today:
+# backend/core/vm/ebpf_programs). scripts/fabric is the two-node acceptance
+# harness and is analysed as test code.
+sonar.sources=backend/cmd,backend/api,backend/pkg,backend/core/audit,backend/core/auth,backend/core/netutil,backend/core/network/provision,backend/core/orchestration,backend/core/storage,backend/core/vm,frontend/src,cli,sdk/typescript,sdk/go,database,deploy,docker,ai-engine,.github/workflows
+sonar.tests=backend/cmd,backend/api,backend/pkg,backend/core/audit,backend/core/auth,backend/core/netutil,backend/core/network/provision,backend/core/orchestration,backend/core/storage,backend/core/vm,frontend/src,cli,sdk/typescript,deploy,scripts/fabric
+sonar.test.inclusions=**/*_test.go,**/__tests__/**,**/*.test.ts,**/*.test.tsx,**/tests/**,**/testing/**,**/network_test_suite.go,scripts/fabric/**
+sonar.exclusions=**/*_test.go,**/__tests__/**,**/*.test.ts,**/*.test.tsx,**/tests/**,**/testing/**,**/network_test_suite.go,**/training/**,backend/core/vm/ebpf_programs/**,**/*.pb.go,**/node_modules/**
+
+## Live SonarCloud findings (fetched 2026-12-06, analysis of d9d1ab97) classified against the new scope
+open vulnerabilities: 68; hotspots TO_REVIEW: 32
+
+== OUTSIDE new scope (50) ==
+HOTSPOT go:S1313 backend/core/hypervisor/kvm_manager.go:661
+HOTSPOT go:S1313 backend/core/hypervisor/kvm_manager.go:662
+HOTSPOT go:S1313 backend/core/network/dwcp/multiregion/tunnel_manager.go:238
+HOTSPOT go:S1313 backend/core/network/dwcp/multiregion/tunnel_manager.go:238
+HOTSPOT go:S1313 backend/core/network/network_manager.go:148
+HOTSPOT go:S1313 backend/core/network/network_manager.go:149
+HOTSPOT go:S1313 backend/core/network/network_manager.go:150
+HOTSPOT go:S1313 backend/core/network/network_manager.go:151
+HOTSPOT go:S1313 backend/core/network/network_manager.go:151
+HOTSPOT go:S1313 backend/core/network/segmentation/tenant/tenant_manager.go:240
+HOTSPOT go:S1313 backend/core/network/segmentation/tenant/tenant_manager.go:240
+HOTSPOT go:S1313 backend/core/network/segmentation/tenant/tenant_manager.go:240
+HOTSPOT go:S1313 backend/core/network/segmentation/tenant/tenant_manager.go:620
+HOTSPOT go:S1313 backend/core/network/segmentation/tenant/tenant_manager.go:620
+HOTSPOT go:S1313 backend/core/network/topology/discovery_engine.go:101
+HOTSPOT go:S4507 backend/core/network/dwcp/optimization/profiling.go:109
+HOTSPOT go:S4507 backend/core/network/dwcp/optimization/profiling.go:123
+HOTSPOT go:S4507 backend/core/network/dwcp/optimization/profiling.go:81
+HOTSPOT go:S4507 backend/core/network/dwcp/optimization/profiling.go:95
+HOTSPOT go:S4507 backend/core/network/dwcp/v3/optimization/performance_profiler.go:418
+HOTSPOT go:S4507 backend/core/network/dwcp/v3/optimization/performance_profiler.go:448
+VULN go:S2092 backend/core/cmd/novacron/runtime_auth.go:914
+VULN go:S2092 backend/core/cmd/novacron/runtime_auth.go:924
+VULN go:S2092 backend/core/cmd/novacron/runtime_auth.go:938
+VULN go:S5332 backend/core/consensus/transport.go:113
+VULN go:S5332 backend/core/consensus/transport.go:130
+VULN go:S5332 backend/core/consensus/transport.go:81
+VULN go:S5332 backend/core/consensus/transport.go:97
+VULN gosecurity:S5145 backend/core/consensus/raft.go:1077
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:116
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:119
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:1347
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:1399
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:1402
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:1553
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:1554
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:400
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:419
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:421
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:423
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:424
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:469
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:477
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:479
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:480
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:728
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:732
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:733
+VULN shell:S5332 scripts/fabric/two-node-fabric-test.sh:738
+VULN shell:S6506 scripts/fabric/two-node-fabric-test.sh:539
+
+== INSIDE scope (50) ==
+HOTSPOT go:S1313 backend/core/auth/security_integration.go:491
+HOTSPOT go:S1313 backend/core/auth/security_integration.go:491
+HOTSPOT go:S1313 backend/core/auth/security_integration.go:491
+HOTSPOT go:S1313 backend/core/auth/security_integration.go:494
+HOTSPOT go:S1313 backend/core/auth/security_integration.go:494
+HOTSPOT go:S1313 backend/core/auth/security_integration.go:494
+HOTSPOT go:S1313 backend/core/vm/vm.go:974
+HOTSPOT go:S2077 backend/cmd/api-server/main.go:2617
+HOTSPOT go:S2077 backend/cmd/api-server/main.go:2631
+HOTSPOT go:S2077 backend/cmd/api-server/main.go:2786
+HOTSPOT go:S4036 backend/core/vm/driver_kvm_enhanced.go:1243
+VULN docker:S8545 database/Dockerfile.migrate:11
+VULN githubactions:S6505 .github/workflows/ci.yml:296
+VULN githubactions:S8541 .github/workflows/ci.yml:348
+VULN githubactions:S8543 .github/workflows/ci.yml:296
+VULN githubactions:S8544 .github/workflows/ci.yml:348
+VULN githubactions:S8545 .github/workflows/e2e-tests.yml:130
+VULN go:S2077 backend/cmd/api-server/backup_sidecar.go:278
+VULN go:S2077 backend/cmd/api-server/backup_transfer.go:313
+VULN go:S2077 backend/cmd/api-server/marketplace.go:188
+VULN go:S2077 backend/cmd/api-server/marketplace.go:217
+VULN go:S2077 backend/cmd/api-server/marketplace.go:259
+VULN go:S2077 backend/cmd/api-server/marketplace.go:313
+VULN go:S2077 backend/cmd/api-server/marketplace.go:349
+VULN go:S2077 backend/cmd/api-server/marketplace.go:688
+VULN go:S2077 backend/cmd/api-server/marketplace_orders.go:151
+VULN go:S2077 backend/cmd/api-server/marketplace_payouts.go:66
+VULN go:S2077 backend/cmd/api-server/networks.go:176
+VULN go:S2077 backend/cmd/api-server/networks.go:213
+VULN go:S2077 backend/cmd/api-server/networks.go:397
+VULN go:S2077 backend/cmd/api-server/networks.go:460
+VULN go:S2077 backend/cmd/api-server/networks.go:565
+VULN go:S2077 backend/cmd/api-server/vm_backups.go:130
+VULN go:S2077 backend/cmd/api-server/vm_backups.go:243
+VULN go:S2077 backend/cmd/api-server/vm_list.go:190
+VULN go:S2077 backend/cmd/api-server/vm_list.go:192
+VULN go:S2077 backend/cmd/api-server/vm_list.go:194
+VULN go:S4036 backend/cmd/api-server/vm_backups.go:87
+VULN go:S5332 backend/core/storage/http_replicator.go:72
+VULN go:S6437 backend/core/auth/simple_auth_manager.go:50
+VULN gosecurity:S2083 backend/cmd/api-server/fabric_work_units.go:903
+VULN gosecurity:S5144 backend/cmd/api-server/cluster.go:229
+VULN pythonsecurity:S5145 ai-engine/ai_engine/core/workload_optimizer.py:603
+VULN pythonsecurity:S8707 ai-engine/ai_engine/bootstrap.py:183
+VULN pythonsecurity:S8707 deploy/p2pnet/lab/lab_inventory.py:111
+VULN pythonsecurity:S8707 deploy/p2pnet/libexec/inventory.py:27
+VULN pythonsecurity:S8707 deploy/p2pnet/libexec/inventory.py:537
+VULN pythonsecurity:S8707 deploy/p2pnet/libexec/inventory.py:539
+VULN pythonsecurity:S8707 deploy/p2pnet/libexec/swarm_make.py:50
+VULN typescript:S5332 frontend/src/lib/auth.ts:151
+
+## Disposition of the assigned findings
+- go:S6437 auth/simple_auth_manager.go:50: dummy password is 32 crypto/rand bytes generated once inside the sync.OnceValue; no literal.
+- gosecurity:S2083 fabric_work_units.go:903: workUnitArtifactPath now returns (path, error): name must match ^[0-9a-f]{64}$ and the join goes through safeJoin (direct child of the artifact cache); storeWorkUnitArtifactAtHash also rejects a non-digest expected hash before touching disk. Every caller uses the checked path.
+- gosecurity:S5144 cluster.go:229: fetchPeerCapacityWithSecret dials only normalizePeerAddr(addr): host:port parsed with net.SplitHostPort, port 1..65535, IP literal (unmapped) or DNS hostname, rebuilt with net.JoinHostPort; refuses scheme/path/userinfo, zones, unspecified, multicast and link-local (169.254/16, fe80::/10 metadata) addresses. Loopback and 10.96.0.0/16 (harness) pass.
+- go:S5332 storage/http_replicator.go:72: file and its test deleted: HTTPReplicator/NewReplicaHandler had no caller outside their own test (rg over the repo); backend/core/storage/README.md already listed it as "not wired into any binary".
+- go:S1313 vm/vm.go:974: removed setupNetwork, which stamped a fabricated "10.0.0.1" on every legacy process VM with a NetworkID; VMInfo.IPAddress is now empty instead of a false address.
+- go:S4036 vm/driver_kvm_enhanced.go:1243: qemu-img create now runs netutil.FixedPath("qemu-img") like the driver's other four qemu-img calls (cmd/novacron tests no longer fake qemu-img on PATH).
+- go:S1313 auth/security_integration.go:491,494: RESIDUAL. RFC 1918 ranges (10/8, 172.16/12, 192.168/16) define the "allow-internal-services" zero-trust policy; they are the functional meaning of "internal", not a host address. Reached only via NewSecurityManager (backend/core/cmd/novacron, tests).

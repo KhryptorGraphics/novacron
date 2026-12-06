@@ -1,0 +1,112 @@
+DBSchema evidence transcript (worker DBSchema-3, resume of partial edits) -- 2026-12-05
+Scope: database/**, backend/pkg/services/monitoring_service.go (+tests), Makefile db-* targets.
+Containers: nc-pr-db-pg15 (127.0.0.1:15440, postgres:15-alpine), nc-pr-db-pg17 (127.0.0.1:15441, postgres:17-alpine); api port 18191; temp /tmp/nc-pr-db.
+
+Plan:
+ 1. Seeds 01..05 apply on fresh migrated DB, twice (idempotent), clean.sql removes exactly seeded rows (bead novacron-e7aj).
+ 2. up -> down -all leaves only schema_migrations in public (bead novacron-x4iv); every down file.
+ 3. Monitoring persistence: service SQL == schema (node_metrics/vm_metrics), retention prune by timestamp index (bead novacron-h0d4);
+    sqlmock + env-gated real-Postgres tests; live api-server >=100 s with zero "Failed to store".
+ 4. Makefile db-migrate/db-rollback/db-reset/db-seed/db-test-setup/db-migrate-create against own container.
+ 5. cd database && go build/vet/test.
+
+Harness scripts (outside repo): /tmp/nc-pr-db/cycle.sh <port> runs: migrate up; insert one non-seed org/vm/vm_metric/node_metric;
+ seeds 01..05; seeds again; compare table counts; clean.sql; compare with baseline; reseed; migrate down -all; leftover-object
+ query (relations/types/functions/extensions/triggers/schemas in public other than schema_migrations); migrate up.
+
+== Milestone 1: seed/down cycle on Postgres 17 (partial edits from previous worker, unchanged) ==
+$ bash /tmp/nc-pr-db/cycle.sh 15441
+[15441] up rc=0
+[15441] baseline: 2 0 0 1 0 0 0 1 1 0      (orgs users nodes vms snaps vols nics vm_metrics node_metrics api_keys)
+[15441] seed1 rc=0 -> 7 9 9 11 3 3 3 169 172 3
+[15441] seed2 rc=0 -> 7 9 9 11 3 3 3 169 172 3   idempotent: OK
+[15441] clean rc=0 -> 2 0 0 1 0 0 0 1 1 0        clean restores baseline: OK
+[15441] reseed rc=0
+[15441] down-all rc=0
+[15441] leftover rows: 0
+[15441] up-again rc=0, version 23
+
+
+== Milestone 2: pg15 cycle + stepwise down check ==
+$ bash /tmp/nc-pr-db/cycle.sh 15440   -> identical result lines to pg17: seed1/seed2 rc=0 idempotent OK, clean restores baseline OK, down-all rc=0, leftover rows: 0, up-again rc=0, version 23
+$ bash /tmp/nc-pr-db/stepwise.sh <port> <container>   (for each migration N: pg_dump --schema-only before "up 1" == after "up 1; down 1")
+  first run (pg17): 000017 DIFF: sessions.token left nullable + sessions.expires_at comment left behind; all other 22 OK
+  fix: database/migrations/000017_session_refresh_tokens.down.sql deletes token-NULL sessions (unrepresentable in old schema), restores NOT NULL, clears the expires_at comment
+  rerun: pg17 23/23 OK stepwise fail=0; pg15 23/23 OK stepwise fail=0
+
+== Milestone 3: monitoring persistence (bead novacron-h0d4) ==
+Root cause: MonitoringService wrote through backend/pkg/database MetricsRepository into a nonexistent system_metrics table and nonexistent vm_metrics columns (disk_usage, network_sent, network_recv, iops), with simulated random values.
+Change: backend/pkg/services/monitoring_service.go rewritten: samples /proc/stat, /proc/meminfo, statfs(STORAGE_PATH), /proc/net/dev, /proc/loadavg into node_metrics (node_id = cluster node id) and each running VM's process tree (/proc/<pid>/stat, io) into vm_metrics; SQL constants are the single writer, units per 000023 column comments; hourly batched prune (LIMIT 10000 per DELETE) by the 000023 timestamp indexes, retention NOVACRON_METRICS_RETENTION (default 168h, min 1h).
+Constructor now NewMonitoringService(db *sql.DB, vmManager, nodeID, storagePath); APIHardening-3 applied the main.go call + memory_percent selects (reported go build ./backend/cmd/api-server rc=0).
+$ NOVACRON_TEST_DATABASE_URL=postgres://postgres:***@127.0.0.1:15441/postgres go test -race -v ./backend/pkg/services/
+  PASS TestMetricsDBCollectAndStore, TestMetricsDBPrune (real PG17), TestSampleHostFromProcCounters, TestParseProcStatCommandWithSpacesAndParens,
+  TestSampleVMsReadsTheProcessTree, TestMetricsRetentionEnv, TestStoreSamplesSQL (sqlmock), TestPruneDeletesInBatchesUntilShort (sqlmock); ok
+$ same against 127.0.0.1:15440 (PG15): ok
+$ without NOVACRON_TEST_DATABASE_URL: the two DB tests SKIP with reason "NOVACRON_TEST_DATABASE_URL is not set"
+
+
+== Milestone 4: dev-seed guard (SecEdge F13), Makefile db-*, scripts, database module ==
+Defects found and fixed in database/scripts + Makefile:
+ - seed.sh: SEED_DIR defaulted to ../seeds (wrong dir from database/); psql without ON_ERROR_STOP and output to /dev/null hid SQL errors; interactive prompts; no production guard.
+   Now: refuses unless NOVACRON_ALLOW_DEV_SEEDS=1 (exit 2) and refuses when users exist that the seeds did not create (exit 3); ON_ERROR_STOP with the error shown.
+ - migrate.sh drop used golang-migrate drop (tables only) -> enum types/functions remained and the next up failed; now DROP SCHEMA public CASCADE + recreate. drop/down-all confirmations: tty or ASSUME_YES=1; cancel exits 1.
+ - migrate.sh/migrate.go create used timestamp versions (sort after 000023 but collide with later sequential numbers); now next sequential NNNNNN; name validated.
+ - Makefile: `read -p` under /bin/sh=dash is invalid; NAME/FILE collide with environment (NAME=lenovo here made `make db-migrate-create` create 000025_lenovo) -> MIGRATION_NAME/BACKUP_FILE; db-backup printed a different timestamp than it wrote; db-reset checks the seed flag before dropping; new db-help (ComposeStack-3 added it to `make help`).
+ - Deleted: database/schemas/optimized_schema.sql (needs timescaledb/pg_partman, not on vanilla PG; `grep -rn optimized_schema` over the repo: no reference); stray untracked ELF database/database (built by my own `go build ./...` in database/, now built with -o /dev/null).
+ - database/docker-compose.yml: removed the initdb mount of 000001 (it created the schema without schema_migrations, so the compose migrate service failed); ports bound to 127.0.0.1.
+Runs against nc-pr-db-pg17 (fresh database mk):
+ make db-migrate rc=0 (->23); db-version rc=0; db-rollback rc=0 (->22); db-migrate rc=0 (->23); db-validate rc=0
+ make db-seed (no flag)            rc=2 "Refusing to seed: the seed users have the published password"
+ NOVACRON_ALLOW_DEV_SEEDS=1 db-seed rc=0 (orgs 6 users 9 nodes 9 vms 10); again rc=0 same counts
+ + one real user inserted: NOVACRON_ALLOW_DEV_SEEDS=1 db-seed rc=2 (script exit 3) "database holds 1 user(s) the seeds did not create"
+ make db-clean rc=0, users left 0
+ make db-reset (no flag) rc=2; with flag, no tty, no ASSUME_YES: rc=2 "needs confirmation"; with ASSUME_YES=1: rc=0 (drop, migrate 1..23, seed)
+ make db-test-setup DB_TEST_URL=<mk> rc=0; db-backup DB_BACKUP_DIR=/tmp/nc-pr-db/bk rc=0; db-test-clean rc=0 and leftover-object query 0 rows
+ make db-restore BACKUP_FILE=<dump> rc=0 -> users 9, schema_migrations 23
+ MIGRATIONS_DIR=<copy> make db-migrate-create MIGRATION_NAME=add_widget -> 000024_add_widget.{up,down}.sql; piped name -> 000025_add_gadget; Bad-Name rc=2; validate OK
+$ cd database && go build -p 4 -o /dev/null . && go vet -p 4 ./... && go test -p 4 -count=1 ./...  -> ok (TestCreateMigrationNumbersAfterHighest)
+
+
+== Milestone 5: migrations requested by other workers ==
+000024_networks_tenancy (TenancyFix, finding M6): networks.organization_id (backfilled to the default org, NOT NULL, FK RESTRICT) + shared.
+  PG15 check: pre-existing network -> org 00000000-0000-0000-0000-000000000001, shared f; INSERT without org -> NOT NULL error; down 1 keeps row, drops both columns; up rc=0.
+000025_payout_paying_totp_step (MoneyAuthFix, M1+L2): payout status 'paying'; user_two_factor.last_step BIGINT NOT NULL DEFAULT 0.
+  Constraint name verified (marketplace_payouts_status_check). PG15 check: 'paying' accepted, 'bogus' rejected, last_step default 0, down turns paying->accrued, up rc=0.
+000017 down fixed (see milestone 2).
+
+== Milestone 6: final cycles after all migration edits (versions 1..25) ==
+$ bash /tmp/nc-pr-db/cycle.sh 15440 ; bash /tmp/nc-pr-db/cycle.sh 15441
+  both: up rc=0; seed1 rc=0 (7 9 9 11 3 3 3 169 172 3); seed2 rc=0 identical, idempotent OK; clean rc=0, restores baseline (2 0 0 1 0 0 0 1 1 0) OK;
+        reseed rc=0; down-all rc=0; leftover rows: 0; up-again rc=0; version 25
+$ bash /tmp/nc-pr-db/stepwise.sh 15441 nc-pr-db-pg17 ; ... 15440 nc-pr-db-pg15
+  both: 24/24 "down restores prior schema: OK", stepwise fail=0
+
+== Milestone 7: live api-server on PG17 (bead novacron-h0d4 acceptance) ==
+$ heavy go build -p 4 -o /tmp/nc-pr-db/api-server ./backend/cmd/api-server   rc=0 (main.go with APIHardening-3's constructor change)
+DB live: migrate up -> 25; NOVACRON_ALLOW_DEV_SEEDS=1 seed.sh seed rc=0
+run: API_PORT=18191 NOVACRON_NODE_ID=dbschema-live STORAGE_PATH=/tmp/nc-pr-db/storage AUTH_SECRET/NOVACRON_MIGRATION_SECRET=<openssl rand -hex 32>
+log: "Monitoring service started (node dbschema-live, every 30s, retention 168h0m0s)" at 20:22:22
+POST /api/auth/login (seed admin) -> token; POST /api/compute/jobs (X-NovaCron-Trusted-Operator, /bin/sh busy loop + sleep) -> 201-style body status running, vm_id 587933ac-...
+checked at 20:24:46 (144 s after start): grep -c 'Failed to store' api.log -> 0
+node_metrics (node_id dbschema-live): 5 rows 02:22:22..02:24:22 UTC; first cpu NULL then 84.07/87.45/93.27/94.14 %; memory_usage ~4.1e10 bytes (48-55 %); disk_usage ~7.8e9 bytes; load {20.49,23.71,23.93}..
+vm_metrics (vm 587933ac-...): 3 rows; cpu NULL, 13.93, 0.00 %; memory_usage 1937408 -> 10022912 bytes (2.89 -> 14.94 % of 64 MiB); disk read/write 0/0
+server stopped; job process gone (pid from vm.pid not present).
+
+== Checks after the last edit ==
+$ go vet ./backend/pkg/services/ -> clean; gofmt -l backend/pkg/services database -> none
+$ NOVACRON_TEST_DATABASE_URL=<pg17> go test -race -count=1 ./backend/pkg/services/ -> ok (8 tests); PG15 MetricsDB tests -> 2 PASS
+$ cd database && go build -o /dev/null . && go vet ./... && go test -count=1 ./... -> ok
+$ bash -n database/scripts/{migrate,seed}.sh -> ok (shellcheck not installed: NOT RUN)
+
+
+== Milestone 8: 000026_vms_org_created_index (PerfDrills request) ==
+000023-000025 full; asked Main for a number (Main blocked on the user); used 000026 because database/migrations is written only by DBSchema, so no other worker can take that number. Parent to confirm.
+CREATE INDEX IF NOT EXISTS idx_vms_org_created ON vms (organization_id, created_at DESC); down drops it.
+Fresh containers nc-pr-db-pg15/pg17, /tmp/nc-pr-db/run.sh <port> <container> (same cycle + leftover + stepwise checks as before, versions 1..26):
+ [15440] up/seed1/seed2/clean/reseed/down-all/up-again rc=0; idempotent OK; baseline restored OK; leftover rows 0; version 26; stepwise ok=25 bad=0
+ [15441] identical; stepwise ok=25 bad=0
+Plan check of the index: NOT RUN by me (my sample insert hit the org FK and the containers were already removed); PerfDrills measured Bitmap Index Scan 8.9 ms vs 26.2 ms seq scan+sort at 100k rows.
+Containers removed, /tmp/nc-pr-db removed.
+
+Main approved 000026 and reserved 000027-000030 for further requests (DBSchema is the only migration author).
+STATUS: all assignment items + migrations 000024/000025/000026 done and verified on PG15+PG17 | NEXT: none; 000027-000030 reserved for future requests

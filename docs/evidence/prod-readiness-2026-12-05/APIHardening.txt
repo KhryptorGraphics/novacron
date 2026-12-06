@@ -1,0 +1,146 @@
+APIHardening evidence — 2026-12-05 (worker APIHardening-3, resume of partial edits)
+Scope: backend/cmd/api-server/{main.go,middleware.go,server_*.go}, backend/pkg/config/**, backend/pkg/middleware/**
+Plan: (1) build+vet+race tests of partial work; (2) unit tests for 12 items: shutdown, live/ready, startup DB retry + config exit,
+timeouts, DB pool, security headers, CORS+WS origin, rate limit, request id/access log, 500 masking, /metrics, pprof off;
+(3) live proofs with built binary (pg container nc-pr-api-pg :15443, api :18193, tmp /tmp/nc-pr-api).
+
+[baseline] go build -p 4 ./backend/cmd/api-server/ ./backend/pkg/config/ ./backend/pkg/middleware/... -> rc=0; go vet same -> rc=0
+STATUS: partial edits compile | NEXT: baseline race tests, add tests, gaps, live proofs
+
+[milestone 2 — implementation, 2026-12-05]
+- baseline race run: go test -race -p 4 ./backend/cmd/api-server/ ./backend/pkg/config/ ./backend/pkg/middleware/... -> config ok; api-server FAIL (3 tests pinned 500 error text: TestVMMigrateCleanupFailureReportsMovedLocation, TestVMDeleteDriverFailurePreservesDatabaseRow, TestNetworksCreateRollsBackWhenProvisionFails) -> contract change below; GoRoot updated its 2 tests.
+- 500 contract: writeJSONError(500)->writeInternalError (generic/curated sentence + request_id, detail logged); statusWriter masks any raw 500 body (http.Error from backend/api) and logs it.
+- added: applyPoolSettings, waitForDatabase clock injection, NOVACRON_METRICS_PPROF (metrics listener only), boot listener failures return 1 (defers run).
+- DBSchema-3 request applied: NewMonitoringService(db, vmManager, selfNodeID(), vmBasePath(cfg)); vm_metrics reads memory_percent (sqlLatestVMMetrics consts).
+- SecBackend H2/L1/L3/L4/L5/L7: NOVACRON_ALLOW_REGISTRATION (default off; 403 register / 404 check-email), self-registration = new org + viewer + password policy + generic 409, signup limiter; VM mutations need operator+; validateJWT HS256-only + exp required; login 503 when 2FA lookup fails (MoneyAuthFix wrapped sql.ErrNoRows); /internal/* failed-auth limiter; NOVACRON_MIGRATION_SECRET >= 32 chars at startup; NOVACRON_TRUSTED_PROXIES validated.
+- go test -race -p 4 ./backend/pkg/config/ -> ok
+STATUS: code + unit tests written | NEXT: full api-server race run (blocked by other workers' in-progress test compile errors: billing_stripe_test.go, migrate_security_test.go, networks.go), live proofs
+
+[milestone 3 — live proofs with the built binary, 2026-12-05 ~20:26 CST]
+binary: go build -p 4 -o /tmp/nc-pr-api/api-server ./backend/cmd/api-server (rc=0); Postgres nc-pr-api-pg (postgres:17-alpine) 127.0.0.1:15443, database/scripts/migrate.sh up -> version 25; API_PORT=18193; NOVACRON_METRICS_ADDR=127.0.0.1:0 (ephemeral; no extra port assigned); secrets = openssl rand -hex 32 (not printed)
+script: /tmp/nc-pr-api/live.sh; output below verbatim except lines 3-4 of section 1 truncated by grep
+
+=== 1. invalid configuration exits non-zero naming the variable
+API_PORT=notaport -> exit 1
+"message":"Failed to load configuration"
+"error":"API_PORT: \"
+NOVACRON_MIGRATION_SECRET=<5 chars> -> exit 1
+"error":"NOVACRON_MIGRATION_SECRET must be at least 32 characters (generate it with openssl rand -hex 32)"
+CORS_ALLOWED_ORIGINS=* -> exit 1
+"error":"CORS_ALLOWED_ORIGINS must list origins explicitly: \"
+
+=== 2. Postgres stopped at boot: bounded retries, then non-zero exit
+exit 1 after 8.2 s (DB_CONNECT_MAX_WAIT=8s)
+retry log lines: 4
+"retry_in":"1s" "retry_in":"2s" "retry_in":"4s" "retry_in":"992.937958ms" 
+"message":"Failed to initialize database"
+"error":"database unreachable after 5 attempts over 8s (DB_CONNECT_MAX_WAIT=8s): dial tcp 127.0.0.1:15443: connect: connection refused"
+
+=== 3. boot, bootstrap admin, probes
+ready
+"message":"Bootstrap admin created"
+metrics listener: 127.0.0.1:36087
+/livez -> {"status":"alive"}
+ [200]
+/readyz -> {"status":"ready"}
+ [200]
+/health -> {"checks":{"database":"ok","storage":"ok"},"service":"novacron-api","status":"healthy","timestamp":"2026-12-06T02:26:26Z","version":"1.0.0"}
+ [200]
+admin login OK (token obtained, not printed)
+
+=== 4. security headers + request id (curl -s -D -)
+HTTP/1.1 200 OK
+Cache-Control: no-store
+Referrer-Policy: no-referrer
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+X-Request-Id: live-hdr-1
+--- request id minted when absent:
+X-Request-Id: 897faa23-90c5-4f40-8650-4b4bd34417d6
+--- CORS preflight allowed origin:
+HTTP/1.1 204 No Content
+Access-Control-Allow-Credentials: true
+Access-Control-Allow-Origin: http://localhost:8092
+--- CORS preflight foreign origin:
+HTTP/1.1 403 Forbidden
+--- registration (default off):
+{"error":"registration is disabled"}
+ [403]
+--- check-email (registration off):
+[404]
+--- pprof/metrics not on API port:
+/metrics 404
+/debug/pprof/ 404
+/debug/vars 404
+
+=== 5. burst over the API limit (RPS=5, BURST=10): 30 requests
+     30 200
+HTTP/1.1 200 OK
+--- /internal/* and /livez exempt during the burst:
+livez 200
+
+=== 6. /metrics after traffic
+go_goroutines 35
+go_sql_max_open_connections{db_name="novacron"} 25
+go_sql_open_connections{db_name="novacron"} 2
+novacron_http_request_duration_seconds_count{method="GET",route="/api/vms",status_class="2xx"} 31
+novacron_http_requests_total{method="GET",route="/api/vms",status_class="2xx"} 31
+pprof on metrics listener (off): 404
+
+=== 7. Postgres stopped while running: readiness 503, liveness 200, recovers
+/livez -> {"status":"alive"}
+ [200]
+/readyz -> {"reason":"database unreachable","status":"not_ready"}
+ [503]
+/health -> {"checks":{"database":"error: database unreachable","storage":"ok"},"service":"novacron-api","status":"unhealthy","timestamp":"2026-12-06T02:26:41Z","version":"1.0.0"}
+ [503]
+after Postgres restart: /readyz -> {"status":"ready"}
+ [200]
+
+=== 8. SIGTERM during a slow in-flight request: it completes, exit 0
+SIGTERM sent at +1.5s
+during drain: /readyz ->  [000]connection refused
+slow request finished at +6.0s with HTTP 200; body has token: 1
+server exit code: 0
+"message":"Shutdown signal received; draining in-flight requests"
+"message":"HTTP server stopped; stopping background services"
+"message":"Shutdown complete"
+
+=== 9. second signal exits immediately
+exit 1 0.3s after the first signal (grace 30s)
+"message":"Second shutdown signal received; exiting immediately"
+done
+
+NOTE section 5 above: sequential curl at ~0.4 s/request on this loaded host refills faster than it drains (5 rps), so no 429; also a stray instance of mine (./api-server, not matched by pkill) held 18193 during two follow-up attempts (their 'API listener failed' logs) — killed; re-run on a clean port:
+RPS=1 BURST=5, 12 sequential GET /api/info: 200 200 200 200 200 200 200 200 429 429 200 429 (5169 ms)
+RPS=1 BURST=5, 15 parallel GET /api/info: 6x HTTP/1.1 200 OK, 9x HTTP/1.1 429 Too Many Requests, 9x Retry-After: 1, 9x {"error":"rate limit exceeded; retry later"}
+after kill -TERM: ss -ltn | grep -c :18193 -> 0
+STATUS: live proofs done (all 12 items) | NEXT: full race test run once other workers' in-progress compile errors clear (backend/api/security/handlers.go, core/auth two_factor_service.go, migrate_security_test.go)
+
+[milestone 4 — final checks, 2026-12-05]
+- go test -race -p 4 -count=1 ./backend/pkg/config/ -> ok (TestLoadDefaults, TestLoadReadsHardeningSettings, TestLoadRejectsInvalidValuesNamingTheVariable (19 vars), TestValidateHardeningRules (10 cases), existing secret/TLS tests)
+- earlier (before the SecBackend round): go test -overlay (stubbing billing_stripe_test.go + migrate_security_test.go, mid-edit by other workers) -run <lifecycle|middleware|ratelimit|metrics|registration subset> ./backend/cmd/api-server -> all my tests passed; only failure TestOrgScopeMetricsAndInterfacesHideCrossOrgVM (GoRoot's test; viewer on interface mutations now 403 by the H2 order; change sent to GoRoot-3)
+- final full api-server run NOT RUN: package does not compile at the end of my session because of in-progress edits by other workers: backend/api/security/handlers.go:924 (DisableTwoFactor signature, MoneyAuthFix), earlier backend/core/auth/two_factor_service.go (missing errors import), backend/cmd/api-server/migrate_security_test.go:67 (GoRoot), realtime_events.go:170 (TenancyFix). Retried 3x over ~5 min.
+- cleanup: docker rm -f nc-pr-api-pg; no api-server of mine running; port 18193 free.
+STATUS: implementation + config tests + live proofs done | NEXT: once the package compiles, run `go test -race -p 4 ./backend/cmd/api-server/ ./backend/pkg/config/ ./backend/pkg/middleware/...` and FABRIC_PGPORT=<pg> go test -run 'AgainstPostgres' ./backend/cmd/api-server/ (server_db_integration_test.go)
+
+[milestone 5 — follow-up fixes + full run, 2026-12-05 late]
+- PerfDrills: login username-lookup DB error -> 503 (was 401); Authenticate ErrAuthUnavailable -> 503 (MoneyAuthFix contract); requestDeadlineMiddleware cancels r.Context() at WRITE_TIMEOUT (extendWriteDeadline extends it; WS/SSE//internal/uploads exempt); DB_URL gets connect_timeout=5 unless set; SHUTDOWN_DRAIN_DELAY (default 0s); /api/vms + /monitoring/vms use QueryContext. Pagination of /api/vms NOT done.
+- TenancyFix: GET /monitoring/alerts -> listAlertsHandler (org-filtered); requiredSchemaVersion 19 -> 24.
+- main_test.go newRateLimitedLoginTestRouter: sqlmock answers the email lookup with no rows (401) instead of erroring.
+- FABRIC_PGPORT=15443 heavy go test -race -p 4 -count=1 ./backend/cmd/api-server/ ./backend/pkg/config/ ./backend/pkg/middleware/... -> ok (96.3s) / ok / no test files
+- FABRIC_PGPORT=15443 go test -run AgainstPostgres -v ./backend/cmd/api-server/ -> PASS TestSelfServiceAccountAgainstPostgres, TestBootstrapAdminAgainstPostgres, TestLatestVMMetricsAgainstPostgres (+ 2 others' tests) ok
+- cleanup: nc-pr-api-pg removed; port 18193 free.
+STATUS: done | NEXT: none in my area (open: /api/vms pagination)
+
+[milestone 6 — Main follow-ups + package gate, 2026-12-05 late]
+- requiredSchemaVersion 24 -> 26 (000025 user_two_factor.last_step needed by login); startup refusal text: "database schema at migration N, this server requires 26: apply database/migrations (make db-migrate) before starting".
+- main_test.go login-limiter helper: sqlmock answers the email lookup with no rows (401).
+- Power routes: vmActionAllowed pre-check -> 409 "cannot <action> VM in state <s>"; core "is in state X, cannot Y" errors -> 409 (TestPowerActionStateConflictIs409).
+- NOVACRON_2FA_ENCRYPTION_KEY (>=32 bytes; required with ENVIRONMENT=production; else AUTH_SECRET fallback with one startup warning) wired into NewTwoFactorService (TestTwoFactorEncryptionKeySelection, config cases).
+- PerfDrills: login bcrypt bounded to max(GOMAXPROCS,2) concurrent checks; 503 + Retry-After: 1 after 2 s wait (TestPasswordCheckSlotsBounded).
+- Gate (first attempt blocked: core/auth undefined nullableString, fixed by GoCore-3): Postgres 17 container nc-pr-api-pg migrated to 26; stripe-mock (gh release, linux_amd64) on 127.0.0.1:12114;
+  FABRIC_PGHOST=127.0.0.1 FABRIC_PGPORT=15443 FABRIC_PGUSER/PASSWORD=postgres NOVACRON_TEST_DATABASE_URL=... STRIPE_MOCK_URL=http://127.0.0.1:12114 heavy go test -race -p 4 -count=1 -json ./backend/cmd/api-server/ ./backend/pkg/config/
+  -> rc=0; api-server pass (85.3 s): 584 passed, 0 failed, 0 skipped; config pass: 46 passed, 0 failed, 0 skipped.
+- cleanup: stripe-mock stopped, nc-pr-api-pg removed, ports 12114/15443/18193 free.
+STATUS: done | NEXT: none in my area (open: /api/vms pagination; duplicate user_two_factor lookup in auth_session.go is GoRoot-3's)

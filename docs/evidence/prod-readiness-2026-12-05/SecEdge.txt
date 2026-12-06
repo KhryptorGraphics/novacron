@@ -1,0 +1,173 @@
+SecEdge — read-only security review of browser client, AI engine, deployment/config, clients (2026-12-05)
+Tree: /home/kp/repos/novacron main @ 6196a576 plus other workers' uncommitted edits. [WT-M] = file modified in the working tree, [WT-D] = deleted.
+Method: read-only (git status/diff/log/grep, read, grep, gh api repos/khryptorgraphics/novacron/actions/permissions*). No builds, tests, servers, browsers.
+Working-tree state relevant to this review: [WT-M] ai-engine/ai_engine/config.py, cli/pkg/{api,auth,config,service}/*, deploy/scripts/install-node.sh,
+database/seeds/03..05,clean.sql, frontend/package.json, .github/workflows/integration-tests.yml; [WT-D] configs/{config,dwcp*}.yaml, configs/{grub,kernel,sysctl,ufw}/*,
+.github/workflows/{deploy-production,dwcp-phase1-deploy,dwcp-v3-cd,update-code-memory}.yml, deployment/**, deployments/**.
+
+================================================================
+CONFIRMED FINDINGS (ranked)
+================================================================
+
+[HIGH] F1 DOM XSS / open redirect / token planting via a crafted /auth/github/callback fragment
+  Where: frontend/src/app/auth/github/callback/page.tsx:39-49 (reads token, refresh_token, user, memberships, selected_cluster, session, redirect_to from
+  location.hash; no state/nonce), :65-72 (stores them), :73 router.replace(authService.resolvePostLoginPath(memberships, selectedCluster, redirectTo));
+  frontend/src/lib/auth.ts:583-585 returns any requestedPath other than '/dashboard' unchanged; auth.ts:301-306 overwrites the refresh token only when one is supplied.
+  Next 15.5.29 path (node_modules): client/add-base-path.js:14-15 passes a path not starting with '/' through unchanged; app-router-instance.js:205-218 builds
+  new URL(href) and flags a different origin as external; router-reducer/reducers/navigate-reducer.js:44-50,163-164 sets mpaNavigation; app-router.js:270-277
+  calls location.replace(canonicalUrl). No javascript: check exists on that path (grep for "javascript" in those files: none).
+  Attacker action: send a logged-in victim a link to
+    https://<frontend>/auth/github/callback#token=x&user=e30&session=e30&memberships=<base64url of [{"admitted":true}]>&redirect_to=javascript:<payload>
+  (redirect_to=https://evil.example gives a plain open redirect). The route exists whether or not GitHub OAuth is enabled.
+  Precondition: anonymous attacker; victim is any logged-in user (operator/admin included) who opens one link.
+  Impact: script runs on the app origin; because the fragment omits refresh_token, the victim's novacron_refresh_token stays in localStorage and the payload
+  can read it -> account takeover. With the https variant: open redirect from the trusted origin plus login-CSRF (attacker-chosen access token planted).
+  The server side already sanitizes (backend/core/cmd/novacron/runtime_auth.go:988 sanitizeRuntimeRedirectPath) but the client trusts any fragment.
+  Fix (smallest): in the callback page use redirectTo only when it starts with "/" and not "//" or "/\\", else '/dashboard'; apply the same check in
+  resolvePostLoginPath; store a random nonce in sessionStorage in onGitHubLogin (app/auth/login/page.tsx:94) and reject a fragment without the matching value;
+  remove REFRESH_TOKEN_KEY when the fragment carries none.
+  Not run: browser execution of the javascript: variant (read-only role). Live proof belongs to E2EBrowser.
+
+[HIGH] F2 docker-compose.yml publishes Postgres with fixed superuser credentials on every interface
+  Where: docker-compose.yml postgres service: POSTGRES_USER postgres / POSTGRES_PASSWORD postgres (literal, not an env reference), ports "11432:5432";
+  same literal in the migrate and api DB_URL. .env.example:17-18,23 repeats postgres/postgres.
+  Precondition: anyone who can reach the host's TCP 11432 (compose publishes on 0.0.0.0).
+  Impact: superuser login -> read/modify every tenant's rows (users.password_hash, sessions, invoices, VMs); superuser COPY ... TO PROGRAM runs commands in the
+  postgres container.
+  Fix: POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD} (and the two DB_URLs), and publish "127.0.0.1:11432:5432" or drop the port.
+
+[MEDIUM] F3 AI engine: every route is unauthenticated and the port is published on all interfaces
+  Where: ai-engine/ai_engine/api/main.py (unmodified at HEAD) lines 150-634: no dependency or middleware checks a credential. [WT-M] config.py:103-106 adds
+  security.api_key with the comment "Unset: /api/* answers only loopback clients (see api.main)" but main.py never reads it, so the control exists only in the comment.
+  Exposure: docker-compose.yml ai-engine ports "8093:8093"; ai-engine/docker-compose.ai.yml ports 8093 and 9100; ai-engine/Dockerfile CMD --host 0.0.0.0.
+  Anonymous caller can: POST /api/v1/failure/predict, /anomaly/detect|batch, /placement/optimize|batch, /resource/optimize|optimize-single (model CPU per request;
+  [WT-M] ml.max_request_items exists in config but nothing in main.py enforces it); POST /api/v1/models/{svc}/activate?model_id= switches the model every caller
+  uses (only among already-loaded models, core/failure_predictor.py:587-593); read model metadata/performance. Every 500 returns detail=str(e)
+  (main.py:285,307,345,380,394,424,446,465,504,545,564,601,634).
+  Checked and NOT present: no route takes a file path or loads/saves a caller-chosen file; model files load only from ML_MODEL_STORAGE_PATH at startup
+  (models/persistence.py:60-130).
+  Fix: one FastAPI dependency on the /api/* routes comparing request.headers[settings.security.api_key_header] to settings.security.api_key with
+  hmac.compare_digest (loopback-only when unset, as config.py says); bind "127.0.0.1:8093:8093" in docker-compose.yml; return a fixed 500 detail.
+
+[MEDIUM] F4 ai-engine/docker-compose.ai.yml: default Jupyter token + shared writable model volume -> code execution path into the AI engine
+  Where: ai-notebook service: JUPYTER_TOKEN ${JUPYTER_TOKEN:-novacron}, ports "8888:8888", volume ai_models:/home/jovyan/models (read-write); profile development.
+  Precondition: anyone reaching :8888 while the development profile runs.
+  Impact: token "novacron" gives a Python kernel (by design) that can write a *.joblib carrying a forged "NOVACRON <type>" header into ai_models; the ai-engine
+  unpickles it at its next start (persistence.py:60-70; the type tag is not authentication, joblib.load is pickle).
+  Same file: redis "6379:6379" with no requirepass; ai-dashboard Grafana GF_SECURITY_ADMIN_PASSWORD ${AI_GRAFANA_PASSWORD:-admin} on 3002.
+  Fix: remove the notebook service or bind 127.0.0.1:8888 with ${JUPYTER_TOKEN:?} and mount models :ro; drop the redis port; ${AI_GRAFANA_PASSWORD:?}.
+
+[MEDIUM] F5 docker-compose.cache.yml: Redis with no password, protected-mode off, published on all interfaces
+  Where: docker-compose.cache.yml redis-master command --bind 0.0.0.0 --protected-mode no, no --requirepass, ports "6379:6379" (also 6380/6381 replicas,
+  26379-26381 sentinels, 7001-7006 cluster); configs/redis/redis-master.conf:4,6,33 and sentinel-*.conf:5-6 same; redis-commander HTTP_PASSWORD
+  ${REDIS_COMMANDER_PASSWORD:-admin} on 8081.
+  Precondition: anonymous network attacker reaching the host.
+  Impact: full read/write of cached data; CONFIG SET dir/dbfilename and MODULE LOAD are the standard Redis-to-code-execution primitives in the container.
+  Fix: --requirepass ${REDIS_PASSWORD:?}, remove --protected-mode no, publish on 127.0.0.1 only; ${REDIS_COMMANDER_PASSWORD:?}.
+
+[MEDIUM] F6 No Content-Security-Policy or security headers on the frontend
+  Where: frontend/next.config.js:1-66 has no headers(); no frontend/middleware.* or src/middleware.*; nginx/nginx.conf:47-117 adds none (no HSTS, CSP,
+  X-Frame-Options, nosniff, Referrer-Policy).
+  Precondition: anonymous attacker able to frame the app or inject script.
+  Impact: admin pages can be framed (clickjacking); no CSP backstop for F1 while bearer and refresh tokens live in localStorage (lib/auth.ts:301-306).
+  Fix: headers() in next.config.js: CSP default-src 'self'; connect-src 'self' <API origin> wss:; frame-ancestors 'none'; object-src 'none'; base-uri 'self';
+  plus X-Frame-Options DENY, X-Content-Type-Options nosniff, Referrer-Policy strict-origin-when-cross-origin; nginx 443 server: add_header Strict-Transport-Security.
+
+[MEDIUM] F7 Next image optimizer fetches any https URL
+  Where: frontend/next.config.js:4-10 images.remotePatterns [{protocol:'https', hostname:'**'}]. Only next/image use is app/auth/setup-2fa/page.tsx:137 (unoptimized).
+  Attacker action (anonymous): GET /_next/image?url=https://<any-host>/<path>&w=64&q=75.
+  Impact: the frontend server fetches and resizes arbitrary https resources (SSRF to https services reachable from the frontend container; CPU/bandwidth abuse).
+  Fix: delete remotePatterns and set images: { unoptimized: true }.
+
+[MEDIUM] F8 Prometheus lifecycle API published unauthenticated
+  Where: docker-compose.yml and docker-compose.prod.yml prometheus: '--web.enable-lifecycle' and ports "9090:9090".
+  Attacker action (anonymous): POST http://<host>:9090/-/quit (stops metrics) or /-/reload; GET /api/v1/targets lists internal hosts.
+  Fix: drop --web.enable-lifecycle (restart the container to reload) and publish "127.0.0.1:9090:9090".
+
+[MEDIUM] F9 Grafana default admin password on published ports
+  Where: docker-compose.yml grafana GF_SECURITY_ADMIN_PASSWORD ${GRAFANA_ADMIN_PASSWORD:-admin} on "3001:3000"; .env.example:101-102 admin/admin123;
+  docker-compose.improved.yml:180 ${GRAFANA_ADMIN_PASSWORD:-admin123}; docker-compose.dev.yml:140 admin; configs/monitoring-stack.yml:34-35 admin/admin;
+  configs/docker-compose.monitoring.yml:38-39 admin/dwcp-admin-2025. (docker-compose.prod.yml uses ${GRAFANA_PASSWORD} with no default.)
+  Precondition: anonymous attacker reaching :3001.
+  Impact: Grafana admin -> datasource credentials, Prometheus query access to every target.
+  Fix: ${GRAFANA_ADMIN_PASSWORD:?} in each file and remove the example values from .env.example.
+
+[MEDIUM] F10 Fabric shared secret travels in cleartext by default
+  Where: backend/core/netutil/peer.go:17-22 PeerScheme() returns "http" unless NOVACRON_PEER_SCHEME=https; deploy/scripts/install-node.sh:220-252 never writes
+  TLS_* or NOVACRON_PEER_SCHEME; peers send X-Migration-Secret on every /internal call (cluster.go:194,450; billing_collect.go:190).
+  Precondition: attacker on the network path between two nodes installed with the documented script.
+  Impact: captures NOVACRON_MIGRATION_SECRET -> every /internal/* RPC (VM create/delete/migrate, usage export) on every node.
+  Fix: install-node.sh writes NOVACRON_PEER_SCHEME=https plus TLS_ENABLED/TLS_CERT_FILE/TLS_KEY_FILE when given --tls-cert/--tls-key, and warns loudly otherwise.
+
+[LOW] F11 docker-compose.prod.yml publishes Postgres and Redis on all interfaces
+  Where: postgres ports "5432:5432", redis "6379:6379" (both password-protected via env). Only api/migrate need them on the compose network.
+  Fix: remove both ports: entries (docker-compose.production.yml already does this for Postgres).
+
+[LOW] F12 Hypervisor container runs seccomp-unconfined with NET_ADMIN
+  Where: docker-compose.yml and docker-compose.prod.yml hypervisor: security_opt seccomp:unconfined, cap_add NET_ADMIN. Not published, but any code execution in
+  it gets the full syscall surface for kernel exploits. Fix: a seccomp profile listing what qemu/netlink need instead of unconfined.
+
+[LOW] F13 Seed users with a known password and no production guard
+  Where: database/seeds/02_users.sql:3-17 admin@novacron.io / superadmin / operators, all "Password123!" (role admin), plus api_keys rows; database/scripts/seed.sh
+  has no environment check; applied only by make db-seed / db-reset (Makefile:66-86), not by the migrate service or install-node.sh.
+  configs/postgres/init.sql:50-56 inserts admin/admin123 (role admin) and is mounted by docker-compose.improved.yml:17; that init.sql creates users before
+  migration 000001 runs CREATE TABLE users (000001_init_schema.up.sql:29, no IF NOT EXISTS), so that stack's migrate step should fail first [INFERENCE, not run].
+  Fix: seed.sh refuses when NODE_ENV/ENVIRONMENT is production or the DB host is not local; delete configs/postgres/init.sql's user insert.
+
+[LOW] F14 Secrets on process command lines during install/join
+  Where: deploy/scripts/install-node.sh:314,319,339,341 pass DB_URL (with password) as psql / novacron-migrate arguments; --db-url itself is an argv value;
+  install-node.sh:304,308 echo the full DB_URL in die() messages; deploy/scripts/join-cluster.sh:139 openssl dgst -hmac "$SECRET".
+  Precondition: another local user running ps during install/join. Fix: export PGPASSWORD/use a 0600 service file for psql; read the HMAC key via -macopt from a fd.
+
+[LOW] F15 Frontend image on an end-of-life Node
+  Where: docker/frontend.Dockerfile:2,29 node:18-alpine (Node 18 left support 2025-04-30; no further security fixes). Fix: node:22-alpine.
+
+================================================================
+CHECKED, NO FINDING
+================================================================
+- XSS sinks: no dangerouslySetInnerHTML / innerHTML / insertAdjacentHTML / document.write / eval in frontend/src. Dynamic href/src only from static nav data
+  (app/analytics/page.tsx:227, components/ui/breadcrumb.tsx:187) and the server-issued 2FA QR (setup-2fa/page.tsx:137). No VM console/iframe code.
+- Billing: app/billing/page.tsx:276-277 assigns server-returned payment_url to window.location.href; the server sets it from the Stripe session reply only.
+  Defense-in-depth: check it starts with https:// before assigning.
+- Tokens: no token in URLs, no console logging of tokens/headers, no third-party scripts. WebSocket token goes in Sec-WebSocket-Protocol
+  (hooks/useWebSocket.ts:81-82, lib/ws/client.ts:24-27, MonitoringDashboard.tsx:473-474, lib/ws/useAdminWebSocket.ts:37-38); ws/wss follows the API scheme (lib/api/origin.ts:14-16).
+- Client-only authorization: admin UI (app/admin/layout.tsx:11 RBACGuard) is backed by server gates: /api/admin/* (main.go:2468-2470 requireAnyRoleMiddleware admin,super-admin),
+  billing generate/mark-paid/void (billing_invoices.go:372-376,489-493,517-521), marketplace node/operator/payout/admin-stats (marketplace.go:303-307,448-452;
+  marketplace_payouts.go:156-160,453-457). lib/api/admin.ts calls /api/admin/database/{query,execute} and /api/admin/config/* which no server route serves (404, dead client code).
+- nginx X-Forwarded-For: $proxy_add_x_forwarded_for appends; backend/core/netutil/clientip.go:81-114 walks right to left skipping trusted hops, so a client cannot
+  spoof its rate-limit key through nginx; docker-compose.production.yml trusts only the pinned compose subnet.
+- install-node.sh writes /etc/novacron/novacron.env and migration.secret 0600 root:root (lines 218-220,257); units run as novacron with NoNewPrivileges,
+  ProtectSystem=strict, CapabilityBoundingSet=CAP_NET_BIND_SERVICE.
+- Dockerfiles: every final stage sets a non-root USER (api*, hypervisor, migrate, frontend, cache-monitor, test-runner, ai-engine); ai-engine installs from a
+  hashed lock with --only-binary. No secrets baked in.
+- Workflows: triggers are pull_request/push/schedule/dispatch only (no pull_request_target/workflow_run); every uses: pinned to a 40-hex SHA; no curl|sh, npx, go install @latest;
+  inputs reach run: through env (release.yml:46-48); repo default token is read (gh api .../actions/permissions/workflow: default_workflow_permissions=read,
+  can_approve_pull_request_reviews=false; fork PR approval first_time_contributors); write scopes only per job in release.yml:181-183,257-259,316-317 and
+  e2e-visual-regression.yml:269-270. allowed_actions=all and sha_pinning_required=false at repo level (pinning is by convention, not enforced).
+- CLI: tokens in ~/.novacron/tokens.json written 0600 in a 0700 dir via temp+rename (cli/pkg/auth/auth.go:108-123); config holds no credentials, written 0600
+  (config.go:89-98); password read without echo / --password-stdin / env (commands/auth.go:253-281); InsecureSkipVerify only with per-cluster --insecure
+  (pkg/api/client.go:70-76). Note: HEAD config.go wrote 0644; a file created by an old CLI keeps 0644 (WriteFile does not chmod) but holds no secret.
+- SDKs: sdk/typescript/src, sdk/go, sdk/python: no TLS-verify disabling, no token logging, no credential files. (sdk/javascript/src/enhanced-client.ts:294,298 logs
+  only "Token refreshed" text, no value.)
+- Secrets: no live-looking key in the listed paths (pattern scan for sk-/sk_live_/AKIA/ghp_/xox*/private-key/AIza/glpat-). .env.production holds REPLACE placeholders;
+  .env.test test-only values; .env.template "your_..." placeholders.
+- backend/examples/backup/examples/enhancement_combinations.go:168: the value is AWS-access-key-shaped (the scanner and this harness both treat it as an AWS key),
+  not "sk-"; it is paired at :169 with secret_key "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", AWS's published documentation example secret. The pair is the AWS docs
+  sample, i.e. a placeholder [INFERENCE: the access-key value itself was not printed or decoded]. Replace both with "EXAMPLE-ACCESS-KEY"/"EXAMPLE-SECRET" or env lookups
+  so scanners stop flagging it.
+
+================================================================
+LEADS (unconfirmed)
+================================================================
+L1 Redis with an unset REDIS_PASSWORD (docker-compose.yml redis-master, docker-compose.prod.yml redis): the folded command becomes
+   "--requirepass --maxmemory 1gb"; Redis 7 reads an option followed by another --option as empty, and an explicit --bind 0.0.0.0 disables protected-mode's guard,
+   giving an open Redis on 6379. Missing: a run with the variable unset. Fix regardless: ${REDIS_PASSWORD:?}.
+L2 apparmor/novacron-api grants no exec for /usr/bin/qemu-system-*, qemu-img or /usr/bin/bwrap and no /dev/kvm, so loading it (deploy units say opt-in) should break
+   VM start and sandboxed jobs; operators therefore run unconfined. Missing: aa-enforce test on a node.
+L3 F1 javascript: execution: code path traced through Next 15.5.29 internals to location.replace; browsers run javascript: navigations initiated by the same document.
+   Missing: one browser run.
+L4 F3 [WT-M] the AI-engine worker appears mid-change (config.py api_key + max_request_items added, main.py not yet); re-check main.py when that lands.
+L5 docker-compose.test.yml mounts /var/run/docker.sock (lines 216,318) and runs a privileged service (line 338) with ports on all interfaces; test-only stack, but
+   anyone reaching those ports during a test run controls the host Docker. Missing: which services expose an API on those ports.
+
+STATUS: all four target areas reviewed; findings F1-F15, leads L1-L5 written | NEXT: none (live proofs L1/L3 belong to E2EBrowser/ComposeStack)

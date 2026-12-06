@@ -1,0 +1,552 @@
+Cleanup worker evidence transcript, 2026-12-05 (HEAD 6196a576, uncommitted working tree shared with other workers)
+Evidence standard per deletion: `git grep` of path / dir name / Go import path across the whole repo
+(excluding hits inside the deleted tree itself and docs/archive / docs/evidence), plus module builds.
+
+
+== Step 1: delete unused trees (plain rm -rf) ==
+Command per target: git grep -l -F <path> -- ':!<path>' ':!docs/archive' ':!docs/evidence' ':!.codemap' ':!.beads'
+plus Go import-path grep across *.go/*.mod and `go list ./...` at the root.
+Non-markdown hits found and judged (markdown hits are historical reports moved in step 8, or canonical docs listed for the parent):
+- backend/ml (100 files, 13M): hits only in historical md, STATUS.md:235,389-390 (dated history), a tracked
+  .venv pyvenv.cfg inside backend/core (GoCore-3 told), docs/swarm-coordination/*.json (report). No build/CI/compose ref.
+- data/ (3 files: synthetic dwcp_training.csv 3.2MB, metrics.csv, a stray sqlite -shm): only default --data-path
+  strings in backend/core offline training scripts (GoCore-3 told) and historical md.
+- notebooks/ (2 .ipynb): no code ref; .claude/agents/data/ml/data-ml-model.md:55 is a generic glob, not this dir.
+- k8s-operator/ (44 files, own module github.com/khryptorgraphics/novacron/k8s-operator): no importer, no go.mod replace,
+  no Makefile/workflow/compose ref; only 3 md reports.
+- plugins/ (4 files, root-module pkgs plugins/{kubernetes,prometheus,terraform}): `go list ./...` before deletion:
+  "plugins/kubernetes/operator.go:17:2: no required module provides package github.com/novacron/dwcp-sdk-go" (broke root build);
+  no importer. .claude/helpers/hook-handler.cjs hits are ~/.claude/plugins (unrelated). GoRoot-3 told.
+- test-strategies/ (6 md): only AGENTS.md:34 (parent request below).
+- backend/api/backup (own module .../backend/api/backup): no importer, no replace pointing at it; .beads + research md only.
+- backend/examples/backup (own module): imports backend/core/backup (being deleted by GoCore-3); no ref anywhere.
+  Makefile run-example uses backend/examples ./vm_migration (kept).
+- backend/cmd/auth-test, backend/cmd/loadtest: no Makefile/workflow/docker/scripts ref; scripts/perf (perfdrill.py, seed.sh,
+  seed.sql, server.sh) contains no "loadtest"/"auth-test".
+- backend/pkg/middleware: only importer was backend/cmd/auth-test/main.go (deleted in same step).
+- backend/services (Python): `grep services/` over docker/*.Dockerfile, docker-compose*.yml, Makefile, .github: no hit.
+  AGENTS.md:83 still claims it is baked into the api image (parent request below).
+- tests/ml: only referenced from backend/ml (deleted) and docs reports.
+- backend/{deployment,enterprise,monitoring,operations,research} (root-module pkgs, see `go list`), backend/{analysis,backend,docs,data,.claude-flow},
+  backend/coverage.out: no import of any of these packages (grep of import paths in *.go), no build/CI ref;
+  STATUS.md:622,681 mention backend/enterprise historically.
+- tools/: already deleted in the working tree by an earlier worker (git status D); remaining refs were the Qdrant files (step 3) and .codemap/state.json (generated cache, parent request).
+Result: rm -rf of all of the above. Root `go build ./...` right after: fails only in backend/core/auth
+(undefined: nullableString in postgres_role_store.go / postgres_tenant_store.go) = GoCore-3 mid-edit, not this step.
+
+
+== Step 2: archive research/ and community/ (plain mv) ==
+mv research docs/archive/research; mv community docs/archive/community.
+research/common/research_framework.go was a root-module package (`go list ./...` listed .../research/common);
+`git grep "research/common\|novacron/research" -- '*.go'`: no importer. Per Main it was deleted, not archived.
+Archive notes written at the top of docs/archive/research/README.md and new docs/archive/community/README.md, citing:
+research README.md revenue path $23M->$26.5B and "10,000x speedup"/"99.2% fidelity"/"98% autonomous", PHASE13_FINAL_REPORT.md:11-13
+("23 pilot customers", "$23M pilot revenue validated"), AGENT4_PHASE13_COMPLETE.txt:13-34 ("10 pilot customers, $5M revenue"),
+profitability/business-models.md:14 (claims repo is AGPLv3; it is MIT); community SECURITY.md:66-71 (HIPAA/SOC 2/ISO 27001/GDPR/PCI DSS),
+security@dwcp.io (SECURITY.md:9, CONTRIBUTING.md:579).
+Current (non-archive) references to old paths: STATUS.md:20,544,635,694 (parent request), backend/cmd/api-server/billing_usage.go:4 and
+database/migrations/000010_usage_events.up.sql:3 (comments naming research/profitability/*; owners GoRoot-3/APIHardening-3 and DBSchema-3: request below).
+Other hits are historical md reports (moved in step 8).
+
+== Step 3: Qdrant code-memory tooling ==
+git grep of each of the 16 file names outside themselves/docs/archive/evidence/.beads/.codemap: only CRUSH.md (deleted in step 4) names .env.template.
+`git grep -i qdrant` outside these files and md: only .gitignore lines 1-2 (qdrant_data/; no such dir, no other user). Deleted all 16 files and those 2 lines (+ blank).
+
+== Step 4: root files ==
+Per file `git grep` (word-bounded) excluding docs/archive/evidence/.beads/.codemap and the deleted set itself:
+.codeboardingignore, AGENT_29_QUICK_REFERENCE.txt, README-LARGE-FILES.md, healthcheck.js, pyproject.toml, ralph.yml, test-auth.sh, uv.lock: no refs.
+CRUSH.md, SETUP.md, QUICK_DEPLOY.md, PROMPT.md, BENCHMARK_RESULTS_QUICK_REFERENCE.md: only AGENTS.md:34 ("legacy, do not edit") -> parent request.
+.env.test: only tests/integration/INTEGRATION_TEST_GUIDE.md (deleted in step 7). requirements.txt: hits are ai-engine/'s own requirements.txt and
+generic agent templates. start_development.{ps1,sh}: only .serena/memories/suggested_commands.md:35,38 (tracked stale agent memory; parent request).
+Build/CI check: grep healthcheck.js|pyproject|uv.lock|requirements.txt|.env.test|ralph over .github/workflows, docker/, compose files, Makefile,
+package.json, playwright.config.ts: no hit for the root files. start_development.sh was 0 bytes; uv.lock 52 bytes. All 17 deleted.
+
+== Main addition: SDK leftovers ==
+sdk/rust (lib.rs:47-50 declares client/protocol/vm modules; src/ has only error.rs, lib.rs), sdk/javascript (client.js:250,273,289 call
+/api/metrics/system, /api/migrations), sdk/partners (sdk.go:154 /api/v1/partners/*), sdk/examples, sdk/README-Enhanced.md.
+git grep of each path / package path: only historical md and .codemap/state.json. docker/api.Dockerfile:16 `COPY sdk ./sdk` copies the
+whole dir (sdk/go still present, the only replace target: go.mod:154). No go.mod change needed. Deleted.
+
+== Step 5: license ==
+ai-engine/pyproject.toml: `license = {file = "LICENSE"}` (file absent) -> `license = "MIT"` (PEP 639), dropped the legacy
+"License :: OSI Approved :: MIT License" classifier, and added [tool.hatch.build.targets.wheel] packages = ["ai_engine"].
+Before (HEAD file, temp copy): `uv build --wheel` -> "OSError: License file does not exist: LICENSE"; after the license fix alone it failed
+with "Unable to determine which files to ship inside the wheel" (dist name != package dir); after both: built
+novacron_ai_engine-0.1.0-py3-none-any.whl, METADATA "License-Expression: MIT", 16 ai_engine/ entries.
+sdk/python/pyproject.toml already `license = "MIT"`; requires setuptools>=70 -> >=77 (first setuptools accepting an SPDX string);
+`uv build --wheel` -> METADATA "License-Expression: MIT".
+sdk/rust dropped (deleted per Main). openapi.yaml info.license requested from GoRoot-3; sdk/typescript already MIT (FrontendApp-3).
+
+== Step 6: env templates ==
+mv .env.production .env.production.example (plain mv; .gitignore:18 ignores .env.production); content rewritten (old values not reused or printed).
+Key set check: `grep -o '\${[A-Z_]+' docker-compose.yml | sort -u` vs template keys (commented or not): identical (diff empty).
+docker-compose.yml passes no NOVACRON_BOOTSTRAP_ADMIN_* -> not in the template.
+Proof: cp template /tmp/nc-pr-clean/e, CHANGE_ME -> openssl rand -hex 32:
+  docker compose --env-file /tmp/nc-pr-clean/e -f docker-compose.yml config -q -> rc=0
+  same with REDIS_PASSWORD/AI_ENGINE_* uncommented, --profile ai config -q -> rc=0
+  with AUTH_SECRET removed -> "required variable AUTH_SECRET is missing a value" (template keys are what compose requires).
+  Note: the unfilled template also passes config -q (placeholders are non-empty strings).
+.env.example: removed `DB_PASSWORD=` and its comment "Required by docker-compose.prod.yml" (git grep DB_PASSWORD: no reader anywhere,
+docker-compose.yml does not use it); added NOVACRON_METRICS_RETENTION=168h (backend/pkg/services/monitoring_service.go:147-162:
+Go duration, default 168h, min 1h, pruned hourly) and NOVACRON_ALLOW_DEV_SEEDS=1 (Makefile:147-174 db-seed/db-reset gate).
+
+== Step 7: root tests/ leftovers ==
+tests/verification (module "verification", run in a temp copy with absolute replaces + go mod tidy; in-tree go.mod was stale:
+"updates to go.mod needed"): build ok, vet ok, `go test -race`: 3 PASS. backup_vmid_test.go tests backend/core/backup (library being
+deleted by GoCore-3/CoreFinish); vm_update_test.go tests real vm.ApplyUpdateSpec/VMManager.UpdateVM with no equivalent in backend/core/vm
+-> CoreFinish adopted it as backend/core/vm/vm_update_spec_test.go (package vm_test, passes per CoreFinish). Module deleted.
+tests/integration (own module; nothing runs it: no Makefile/workflow ref): temp copy, go mod tidy, build ok, vet ok;
+`go test -race`: TestMigrationAIFallback panics (nil *LiveMigrationOrchestrator from NewLiveMigrationOrchestrator), with it skipped
+TestE2EWithoutAI fails (ai_fallback_test.go:391 unexpected error) and panics again; API suites (auth/consensus/e2e/storage/vm_lifecycle/
+performance) target routes the server does not serve (/api/consensus/*, /api/storage/tiers, /api/autoscaling/*, /api/templates, /api/quotas/*).
+Deleted. Only kept-file ref: docker-compose.test.yml:3 comment -> reworded. tests/coverage and tests/unit were already D in git;
+removed their leftover untracked dirs (empty dir + __pycache__).
+
+
+== Step 8: historical docs -> docs/archive/reports/<same relative path> (plain mv) ==
+Input: RepoHygiene.txt Q3c table (383 rows). 41 rows already gone from the tree (tests/e2e/*, tests/load/*, tests/chaos/*, tests/reports/*,
+tests/*.md, test-strategies/*, research/*, backend/ml/* removed by other workers or steps 1-2). 12 rows under backend/core left to
+CoreFinish (owner of backend/core; list sent). 2 rows under tests/integration deleted in step 7. No canonical doc was in the table.
+All moved files were tracked; no target existed. Batch 1 (328 files, Q3c):
+  frontend/claudedocs/component-improvement-roadmap.md
+  docs/implementation/COMPILATION_FIXES_FINAL_REPORT.md
+  docs/DWCP-NOVACRON-INTEGRATION-ROADMAP.md
+  docs/DWCP-V3-PHASE-13-COMPLETION-REPORT.md
+  docs/CLAUDE-FLOW-DWCP-V3-IMPLEMENTATION-PROMPT.md
+  docs/implementation/AGENT_29_FILE_MANIFEST.md
+  docs/TEST-INFRASTRUCTURE-ASSESSMENT.md
+  docs/implementation/compilation-fixes-summary.md
+  docs/phase8/community/GETTING_STARTED_GUIDE.md
+  docs/implementation/AGENT_29_COMPLETION_SUMMARY.md
+  docs/training/DWCP_V3_DEVELOPER_TRAINING.md
+  docs/architecture/ARCHITECTURE_STATE_ASSESSMENT.md
+  docs/DWCP-V3-PHASE-8-COMPLETION-REPORT.md
+  docs/DWCP_V3_PHASE4_SUMMARY.md
+  docs/SWARM_ANALYSIS_REPORT.md
+  docs/DWCP-V3-PHASE-4-COMPLETION-REPORT.md
+  docs/deployment/PRODUCTION_DEPLOYMENT_GUIDE.md
+  docs/CLAUDE_CODE_PHASES_2_6_MEGA_SWARM_PROMPT.md
+  docs/DWCP-V3-PHASE-5-COMPLETION-REPORT.md
+  docs/DWCP_V3_PHASE5_DELIVERY_SUMMARY.md
+  docs/PHASE4_AGENT4_COMPLETION_SUMMARY.md
+  docs/compilation-error-analysis.md
+  docs/DWCP_ML_PIPELINE.md
+  docs/implementation/neural-training-execution-plan.md
+  docs/phase8/PHASE8_SRE_OPERATIONAL_EXCELLENCE_SUMMARY.md
+  docs/phase8/developer/PHASE8_AGENT3_COMPLETION_REPORT.md
+  docs/phase9/automation/README.md
+  docs/DISTRIBUTED_COMPUTING_DEVELOPMENT_PLAN_V2.md
+  docs/DWCP-V3-COMPLETE-UPGRADE-SUMMARY.md
+  docs/DWCP_INTELLIGENT_CACHING.md
+  docs/DWCP_KUBERNETES_DEPLOYMENT.md
+  docs/DWCP_V3_CICD_GUIDE.md
+  docs/PHASE-1-CRITICAL-BLOCKERS-PROMPT.md
+  docs/DWCP_PHASE5_AGENT8_COMPLETION.md
+  docs/DWCP_V3_PHASE5_STAGING_VALIDATION.md
+  docs/DWCP_AUTO_TUNING.md
+  docs/DWCP_V3_IAC_GUIDE.md
+  docs/deployment/INFRASTRUCTURE-AS-CODE.md
+  docs/review/COMPREHENSIVE_CODE_REVIEW_REPORT.md
+  docs/swarm-coordination/NOVACRON-SWARM-INITIALIZATION-REPORT.md
+  docs/CRITICAL_FIXES_REQUIRED.md
+  docs/DWCP-V3-PHASE4-COMPLETION-SUMMARY.md
+  docs/DWCP_PHASE5_AGENT2_COMPLETION.md
+  docs/QUANTUM_IMPLEMENTATION_SUMMARY.md
+  docs/TEST-RECOMMENDATIONS-PRIORITY.md
+  docs/deployment/DEPLOYMENT_SUMMARY.md
+  docs/ml/NEURAL_TRAINING_QUICK_START.md
+  docs/mle-star-research.md
+  docs/phase9/PHASE9_AGENT1_IMPLEMENTATION_SUMMARY.md
+  docs/phase9/PHASE9_COMPLETE_SUMMARY.md
+  docs/quantum/PHASE_11_AGENT_4_QUANTUM_NEUROMORPHIC_REPORT.md
+  docs/research/initialization-system-analysis.md
+  docs/PHASE-13-1B-ARR-ACHIEVEMENT.md
+  docs/SIMPLIFIED_LAUNCH_NO_CLAUDE_FLOW.md
+  docs/deployment/DEPLOYMENT-RUNBOOK.md
+  docs/models/SUPERVISED_LEARNING_IMPLEMENTATION_PLAN.md
+  docs/operations/implementation-roadmap/implementation-guides.md
+  docs/phase7/PHASE7_DELIVERABLES.md
+  docs/swarm-coordination/code-quality-analysis.md
+  docs/training/TRAINING_MATERIALS_INDEX.md
+  docs/DWCP_V3_GO_LIVE_RUNBOOK.md
+  docs/PHASE-13-IMPLEMENTATION-SUMMARY.md
+  docs/architecture/COMPREHENSIVE_ARCHITECTURE_ANALYSIS.md
+  docs/architecture/GIT_MANAGEMENT_RECOMMENDATIONS.md
+  docs/backend-compilation-report.md
+  docs/ml/NEURAL_TRAINING_SUMMARY.md
+  docs/phase8/PHASE8_COMPLIANCE_SUMMARY.md
+  docs/DOCUMENTATION_ANALYSIS_REPORT.md
+  docs/DWCP-V5-GA-DEPLOYMENT-SUMMARY.md
+  docs/PHASE-13-AGENT-5-IPO-PREPARATION-SUMMARY.md
+  docs/PHASE4_AGENT8_GOVERNANCE_SUMMARY.md
+  docs/QUICK_START_AUTO_SPAWNING.md
+  docs/REPOSITORY_INVESTIGATION_REPORT.md
+  docs/TEST-COVERAGE-REPORT.md
+  docs/architecture/NOVACRON_ARCHITECTURE_ANALYSIS.md
+  docs/models/compression_selector_go_integration.md
+  docs/operations/implementation-roadmap/modules/devops-roadmap.md
+  docs/phase6/ML_OPTIMIZATION_SUMMARY.md
+  docs/phase6/PRODUCTION_ALERT_PLAYBOOKS.md
+  docs/phase8/developer/INSTALLATION_SUMMARY.md
+  docs/qa/PRODUCTION_SECURITY_VALIDATION.md
+  docs/smart-agent-auto-spawning-guide.md
+  docs/COMPREHENSIVE_SWARM_COMPLETION_REPORT.md
+  docs/DWCP-PHASE1-DEPLOYMENT.md
+  docs/DWCP_RESEARCH_INNOVATION.md
+  docs/FRONTEND_TESTING_REPORT.md
+  docs/PHASE-12-ECOSYSTEM-MATURITY.md
+  docs/PHASE-12-MARKET-DOMINATION-DEPLOYMENT.md
+  docs/PHASE-13-COMPLETION-REPORT.md
+  docs/PHASE-13-QUICK-REFERENCE.md
+  docs/PLAYWRIGHT-E2E-SETUP-SUMMARY.md
+  docs/code-review/BACKEND_CODE_QUALITY_ANALYSIS.md
+  docs/future/DWCP_V10_VISION.md
+  docs/implementation/initialization-modules-completed.md
+  docs/ml/NEURAL_TRAINING_VALIDATION_REPORT.md
+  docs/models/compression_selector_eval.md
+  docs/multicloud/IMPLEMENTATION_SUMMARY.md
+  docs/multicloud/QUICK_START.md
+  docs/phase6/README.md
+  docs/phase7/PHASE7_IMPLEMENTATION_SUMMARY.md
+  docs/phase8/sre/SRE_AUTOMATION_GUIDE.md
+  docs/phase9/mlops/PHASE9_AGENT3_MLOPS_SUMMARY.md
+  docs/reports/system-health-report.md
+  docs/BACKPRESSURE_IMPLEMENTATION_SUMMARY.md
+  docs/COMPREHENSIVE_DEPLOYMENT_GUIDE.md
+  docs/DWCP-V3-BUILD-WORKAROUNDS.md
+  docs/DWCP_PHASE4_AGENT2_COMPLETION_REPORT.md
+  docs/INITIALIZATION-QUICK-START.md
+  docs/KERNEL_OPTIMIZATION_GUIDE.md
+  docs/LOAD-TEST-READINESS-REPORT.md
+  docs/PHASE-12-IMPLEMENTATION-SUMMARY.md
+  docs/PHASE-12-MA-PARTNERSHIP-PLATFORM.md
+  docs/PHASE2-TEST-COVERAGE-SUMMARY.md
+  docs/SMART_AGENT_AUTO_SPAWNING_COMPLETION_REPORT.md
+  docs/TEST-COVERAGE-REPORT-PHASE2.md
+  docs/WEEK2_DEVELOPMENT_COMPLETE.md
+  docs/architecture/NOVACRON_ARCHITECTURE_ASSESSMENT_2025.md
+  docs/deployment/runbooks/01_DWCP_MANAGER.md
+  docs/future/DWCP_V7_VISION.md
+  docs/future/DWCP_V9_VISION.md
+  docs/multicloud/DWCP_MULTI_CLOUD.md
+  docs/operations/maintenance-runbook.md
+  docs/performance/DWCP_PERFORMANCE_REPORT.md
+  docs/phase7/ADVANCED_SECURITY_GUIDE.md
+  docs/phase8/PHASE8_ANALYTICS_SUMMARY.md
+  docs/runbooks/DR-DATABASE-FAILURE.md
+  docs/v4/DWCP_V4_OVERVIEW.md
+  docs/DWCP-PHASE-2-COMPLETION-SUMMARY.md
+  docs/DWCP-V1-TO-V3-COMPLETE-TRANSFORMATION-FINAL-REPORT.md
+  docs/DWCP-V3-PHASE-10-COMPLETION-REPORT.md
+  docs/DWCP_V3_PHASE5_BENCHMARK_EXECUTION_SUMMARY.md
+  docs/FINAL_PROJECT_COMPLETION_REPORT.md
+  docs/MASTER_SWARM_COORDINATION.md
+  docs/ML-RESEARCH-ANALYSIS.md
+  docs/PRODUCTION_VALIDATION_SCORECARD.md
+  docs/iteration-1-completion-report.md
+  docs/monitoring/DWCP_MONITORING_QUICKSTART.md
+  docs/operations/implementation-roadmap/modules/database-roadmap.md
+  docs/performance/QUICK_START_MONITORING.md
+  docs/phase6/INCIDENT_RESPONSE_PLAYBOOKS.md
+  docs/phase6/PHASE6_COMPLETION_SUMMARY.md
+  docs/phase6/PHASE6_MONITORING_IMPLEMENTATION_SUMMARY.md
+  docs/phase6/PRODUCTION_OPERATIONS_RUNBOOK.md
+  docs/phase6/PRODUCTION_RESILIENCE_REPORT.md
+  docs/phase6/QUALITY_ASSURANCE_SUMMARY.md
+  docs/phase8/sre/OBSERVABILITY_BEST_PRACTICES.md
+  docs/swarm-coordination/SWARM-INITIALIZATION-COMPLETE.md
+  docs/v5/DWCP-V5-ALPHA-ARCHITECTURE.md
+  docs/v5/DWCP-V5-QUICK-START.md
+  frontend/claudedocs/enhanced-auth-system.md
+  docs/AI_ENGINE_FIXES_SUMMARY.md
+  docs/CLAUDE_CODE_PROMPT_REMAINING_FIXES.md
+  docs/CODE-QUALITY-CLEANUP-REPORT.md
+  docs/DWCP_V3_PRODUCTION_READINESS_SUMMARY.md
+  docs/FINAL_FIX_COMPLETE.md
+  docs/FRONTEND_ANALYSIS_SUMMARY.md
+  docs/PBA-V3-IMPLEMENTATION-SUMMARY.md
+  docs/PHASE1_COMPLETION_STATUS.md
+  docs/QUICK-FIX-TODOS-COMPLETE.md
+  docs/QUICK_START_MASSIVE_PARALLEL_SWARMS.md
+  docs/TEST-STRATEGY-SUMMARY.md
+  docs/UFW_CONFIGURATION.md
+  docs/WEEKS_1-4_COMPLETION_REPORT.md
+  docs/architecture/ARCHITECTURE_ANALYSIS_EXECUTIVE_SUMMARY.md
+  docs/architecture/distributed-wan-communication-protocol.md
+  docs/architecture/init-architecture.md
+  docs/database-migration-plan.md
+  docs/implementation/NEURAL_TRAINING_COMPLETION_SUMMARY.md
+  docs/implementation/go-module-fix-report.md
+  docs/models/bandwidth_predictor_training_guide.md
+  docs/models/compression_data_pipeline.md
+  docs/monitoring/QUICK_REFERENCE.md
+  docs/operations/disaster-recovery-runbook.md
+  docs/operations/implementation-roadmap/phase-plans/phase-1-foundation.md
+  docs/operations/implementation-roadmap/testing-strategies.md
+  docs/performance/TELEMETRY_ARCHITECTURE.md
+  docs/phase6/PRODUCTION_KNOWLEDGE_BASE.md
+  docs/phase6/QUICK_REFERENCE.md
+  docs/phase9/PHASE9_EXECUTION_SUMMARY.md
+  docs/review/code-review-initialization.md
+  docs/security-audit-report-phase1.md
+  docs/swarm-coordination/coder-completion-report.md
+  docs/swarm-coordination/requirements-quick-reference.md
+  docs/ADMIN_PANEL_COMPLETION.md
+  docs/AI_ENGINE_NUMERIC_FIXES_SUMMARY.md
+  docs/AI_NEGATIVE_TEST_SUMMARY.md
+  docs/API_REFERENCE.md
+  docs/CONSENSUS_LATENCY_AUTOENCODER_SUMMARY.md
+  docs/DWCP-EXECUTIVE-SUMMARY.md
+  docs/DWCP-V3-PHASE-2-COMPLETION-REPORT.md
+  docs/DWCP-V3-PHASE-3-COMPLETION-REPORT.md
+  docs/DWCP_BLOCKCHAIN_IMPLEMENTATION_SUMMARY.md
+  docs/DWCP_V3_PHASE5_MONITORING_OPERATIONS.md
+  docs/LAUNCH_MASSIVE_PARALLEL_SWARMS.md
+  docs/LOAD-TEST-RESULTS.md
+  docs/ML_AI_ENGINE_ARCHITECTURE_ANALYSIS.md
+  docs/MODEL_PERSISTENCE_SUMMARY.md
+  docs/NOVACRON-DWCP-V3-UPGRADE-SUMMARY.md
+  docs/NOVACRON_SPRINT_COMPLETION_REPORT.md
+  docs/PHASE5_COMPLETION_SUMMARY.md
+  docs/PRODUCTION_DEPLOYMENT_GUIDE.md
+  docs/RDMA_SETUP_GUIDE.md
+  docs/STAGED-ROLLOUT-PLAN.md
+  docs/architecture/compression_selector_summary.md
+  docs/architecture/init-configuration-schema.md
+  docs/database-optimization-report.md
+  docs/deployment/AUTOMATED_ROLLBACK.md
+  docs/deployment/CANARY_DEPLOYMENT_RUNBOOK.md
+  docs/deployment/CI-CD-PIPELINE-DESIGN.md
+  docs/implementation/PHASE1_NEURAL_TRAINING_COMPLETION_REPORT.md
+  docs/implementation/init-requirements.md
+  docs/ml/TCS-FEEL-Integration-Guide.md
+  docs/models/COMPRESSION_SELECTOR_IMPLEMENTATION_SUMMARY.md
+  docs/models/README.md
+  docs/models/TRAINING_EXECUTION_SUMMARY.md
+  docs/models/TRAINING_REPRODUCIBILITY.md
+  docs/models/bandwidth_predictor_eval.md
+  docs/monitoring/IMPLEMENTATION_SUMMARY.md
+  docs/monitoring/PHASE2_ANOMALY_DETECTION_COMPLETE.md
+  docs/performance/README.md
+  docs/phase6/ANOMALY_DETECTION_REPORT.md
+  docs/phase6/CAPACITY_PLANNING_FORECAST.md
+  docs/phase6/POST_DEPLOYMENT_CHECKLIST.md
+  docs/phase6/PRODUCTION_BEST_PRACTICES.md
+  docs/phase6/REGRESSION_ANALYSIS.md
+  docs/phase6/ROLLBACK_PROCEDURES.md
+  docs/phase6/SECURITY_VALIDATION_REPORT.md
+  docs/phase6/SYNTHETIC_MONITORING_REPORT.md
+  docs/phase8/AGENT6-COMPLETION-REPORT.md
+  docs/phase8/PHASE8-DOCUMENTATION-SUMMARY.md
+  docs/phase8/compliance/SOC2_COMPLIANCE_GUIDE.md
+  docs/phase8/federation/GLOBAL_FEDERATION_ARCHITECTURE.md
+  docs/phase8/sre/CHAOS_ENGINEERING_GUIDE.md
+  docs/phase9/PHASE9-AGENT2-PARTNERSHIP-SUMMARY.md
+  docs/testing/COMPREHENSIVE-TESTING-INFRASTRUCTURE-ANALYSIS.md
+  docs/testing/TESTING-QUICK-REFERENCE.md
+  docs/testing/initialization-test-final-report.md
+  docs/BEADS_CLAUDE_FLOW_INTEGRATED_EXECUTION_PLAN.md
+  docs/CANONICAL_VM_SPEC.md
+  docs/COMMAND_COMPLIANCE_REPORT.md
+  docs/COMPILATION_JOURNEY_COMPLETE.md
+  docs/COMPREHENSIVE_GUIDE.md
+  docs/DEADCODE_TRIAGE.md
+  docs/DEPLOYMENT_AUTOMATION_GUIDE.md
+  docs/DOCUMENTATION_EXECUTIVE_SUMMARY.md
+  docs/DWCP-PHASE-1-COMPLETION-SUMMARY.md
+  docs/DWCP-QUICK-START.md
+  docs/DWCP-V3-PHASES-1-9-ULTIMATE-GRAND-SUMMARY.md
+  docs/DWCP-V3-QUICK-START.md
+  docs/DWCP-V3-TEST-COMPLETION-SUMMARY.md
+  docs/DWCP_ADVANCED_SECURITY.md
+  docs/DWCP_BLOCKCHAIN.md
+  docs/DWCP_QUANTUM_COMPUTING.md
+  docs/DWCP_V3_OPERATIONS.md
+  docs/DWCP_V3_PERFORMANCE_OPTIMIZATION.md
+  docs/DWCP_V3_PHASE_4_COMPLETION_REPORT.md
+  docs/E2E_TESTING_GUIDE.md
+  docs/FINAL_COMPILATION_FIX_COMPLETE.md
+  docs/FRONTEND_PRODUCTION_READINESS.md
+  docs/GO-NO-GO-DECISION.md
+  docs/HARDCODED-VALUES-CLEANUP-COMPLETE.md
+  docs/IMMEDIATE_ACTIONS_COMPLETION_REPORT.md
+  docs/MIGRATION_ACTION_CLARITY_FIX.md
+  docs/PHASE-2-QUALITY-STABILITY-PROMPT.md
+  docs/PHASE-3-COMPLETION-REPORT.md
+  docs/PHASE1_TEST_COMPLETION.md
+  docs/PHASE2_RDMA_COMPLETION_SUMMARY.md
+  docs/PHASE5_TRAINING_MATERIALS_SUMMARY.md
+  docs/PRODUCTION-READINESS-ROADMAP.md
+  docs/PRODUCTION_READINESS_REPORT.md
+  docs/SECRETS_MANAGEMENT_GUIDE.md
+  docs/SECURITY_MIGRATION_GUIDE.md
+  docs/UPGRADE_GUIDE_V1_TO_V3.md
+  docs/architecture/ARCHITECTURE_DELIVERABLES_INDEX.md
+  docs/architecture/ARCHITECTURE_QUICK_REFERENCE.md
+  docs/architecture/INITIALIZATION_ARCHITECTURE.md
+  docs/architecture/INITIALIZATION_REQUIREMENTS.md
+  docs/architecture/INIT_ARCHITECTURE_SUMMARY.md
+  docs/architecture/novacron-architecture.md
+  docs/code-review/DWCP-V3-CODE-REVIEW.md
+  docs/deployment/DEPLOYMENT-INFRASTRUCTURE-SUMMARY.md
+  docs/deployment/MASTER_DEPLOYMENT_GUIDE.md
+  docs/deployment/POST_ROLLOUT_VALIDATION.md
+  docs/deployment/RISK_ASSESSMENT_MATRIX.md
+  docs/deployment/runbooks/02_COMPRESSION_SELECTOR.md
+  docs/enterprise-architecture-analysis.md
+  docs/implementation/P0_COMPONENT_LIFECYCLE_IMPLEMENTATION.md
+  docs/import-cycle-report.md
+  docs/ml/reliability-predictor-performance.md
+  docs/models/LSTM_AUTOENCODER_CONSENSUS_IMPLEMENTATION.md
+  docs/models/NODE_RELIABILITY_MODEL_SUMMARY.md
+  docs/models/NODE_RELIABILITY_TRAINING_FINAL_REPORT.md
+  docs/models/README_NODE_RELIABILITY.md
+  docs/monitoring/ANOMALY_DETECTION.md
+  docs/monitoring/DWCP_MONITORING_OBSERVABILITY.md
+  docs/operations/ai-ml-operations-runbook.md
+  docs/operations/incident-response-runbook.md
+  docs/operations/performance-operations-runbook.md
+  docs/operations/scaling-operations-runbook.md
+  docs/operations/security-operations-runbook.md
+  docs/phase6/AUTO_OPTIMIZATION_RESULTS.md
+  docs/phase6/DATA_INTEGRITY_REPORT.md
+  docs/phase6/DISASTER_RECOVERY_VALIDATION.md
+  docs/phase6/ML_PREDICTIVE_MODEL.md
+  docs/phase6/PHASE6_DOCUMENTATION_INDEX.md
+  docs/phase7/EDGE_COMPUTING_GUIDE.md
+  docs/phase8/federation/GEO_ROUTING_GUIDE.md
+  docs/phase9/automation/INTELLIGENT_ORCHESTRATION_GUIDE.md
+  docs/phase9/qa/END_TO_END_TEST_GUIDE.md
+  docs/research/DISTRIBUTED_COMPUTING_RESEARCH_PHASE1.md
+  docs/research/DWCP-INTERNET-SCALE-DISTRIBUTED-HYPERVISOR.md
+  docs/research/INITIALIZATION-BEST-PRACTICES-RESEARCH.md
+  docs/security/DWCP_SECURITY_IMPLEMENTATION.md
+  docs/swarm-coordination/EXPLORATION_INDEX.md
+  docs/swarm-coordination/SWARM-INITIALIZATION-REPORT.md
+  docs/swarm-coordination/WORKER-INSTRUCTIONS.md
+  docs/swarm-coordination/project-structure-map.md
+  docs/test-coverage-analysis.md
+  docs/test-report.md
+  docs/testing/TEST-INFRASTRUCTURE-ASSESSMENT.md
+  docs/testing/TESTING-INFRASTRUCTURE-EXECUTIVE-SUMMARY.md
+  docs/testing/initialization-test-validation-report.md
+  docs/v4/PHASE_10_AGENT_2_FINAL_REPORT.md
+  docs/workload_pattern_frequency_semantics_fix.md
+  frontend/docs/ADMIN_PANEL_FEATURES.md
+  docs/PBA_LSTM_IMPLEMENTATION_SUMMARY.md
+  docs/PBA_QUICK_REFERENCE.md
+  docs/ebpf_migration_optimization.md
+Batch 2 (23 files): after steps 1-7, `git grep -l -F -f <removed-path list>` outside docs/archive|evidence|.beads|.codemap found these
+docs naming paths deleted in this pass (backend/ml, tests/ml, backend/monitoring, backend/deployment, tests/integration, sdk/partners,
+root research/...); same rule applied:
+  docs/AI_NEGATIVE_PATH_TESTS.md
+  docs/OBSERVABILITY-STACK.md
+  docs/PHASE-3-PRODUCTION-HARDENING-PROMPT.md
+  docs/architecture/INITIALIZATION_QUICK_REFERENCE.md
+  docs/deployment/DEPLOYMENT_DOCUMENTATION_INDEX.md
+  docs/global/GLOBAL_DEPLOYMENT_GUIDE.md
+  docs/global/PHASE10_AGENT3_COMPLETION_REPORT.md
+  docs/implementation/maddpg-implementation.md
+  docs/ml/AGENT-5-FINAL-REPORT.md
+  docs/ml/TCS-FEEL-Accuracy-Report.md
+  docs/ml/TCS-FEEL-COMPLETION-SUMMARY.md
+  docs/ml/TCS-FEEL-Implementation.md
+  docs/ml/TCS_FEEL_CALIBRATION_SUMMARY.md
+  docs/ml/bandwidth-predictor-model.md
+  docs/ml/compression-selector-model.md
+  docs/ml/consensus-latency-predictor.md
+  docs/ml/model-performance-summary.md
+  docs/operations/enhancement-reports/performance-optimization-report.md
+  docs/phase9/partnerships/PARTNER_SDK_REFERENCE.md
+  docs/research/ADVANCED-RESEARCH-LAB-SUMMARY.md
+  docs/research/PHASE-12-FINAL-DELIVERY-REPORT.md
+  docs/review/code-review-report.md
+  docs/swarm-coordination/agent-5-compression-selector-report.json
+Emptied directories under docs/ and frontend/docs removed.
+Links from canonical docs to moved files: README.md, CLAUDE.md, deploy/README.md, database/README.md, cli/README.md, ai-engine/README.md,
+sdk/*/README.md, tests/e2e/README.md, docs/CANONICAL_CONTRACT_MATRIX.md, docs/CONTRIBUTING.md: none (basename + markdown-link scan).
+STATUS.md and AGENTS.md references are parent requests (not editable here).
+Remaining non-archive refs to removed paths (final `git grep -l -F -f removed.txt`): .bmad-core/tasks/document-project.md,
+.claude/commands/BMad/tasks/document-project.md, .claude/agents/templates/implementer-sparc-coder.md (generic templates saying
+"tests/integration/", not this repo), docs/DWCP-V3-TEST-SUITE-REPORT.md (backend/core/network/dwcp/v3/tests/integration_test.go:
+substring false positive), .serena/memories/suggested_commands.md, AGENTS.md, STATUS.md (parent requests).
+.codemap/state.json (tracked, last updated 2026-03-02, watch.pid process not running, nothing in the repo regenerates it):
+dropped 64 keys and all list members naming paths removed or moved in this pass (63,813 -> 54,850 bytes of JSON).
+
+== Step 9: tracked files > 1 MB (git ls-files, stat on files present) ==
+Only .swarm/memory.db (4,419,584 bytes) remains; parent will untrack it. (backend/ml's 4 >1MB files and data/dwcp_training.csv are gone.)
+
+== Checks after last change ==
+backend/examples: go build ok; govulncheck ./... "No vulnerabilities found."
+backend/pkg/logger: go build ok; govulncheck ./... "No vulnerabilities found."
+root: go build ./... rc=0; go vet ./... rc=0.  backend/core: go build ./... rc=0.
+
+root: `go mod tidy -diff` rc=0, empty diff (no go.mod change needed after the deletions; plugins/ no longer breaks tidy).
+backend/examples/go.mod and cli/go.mod: no requirement on a deleted module (grep backup/dwcp-sdk: only cli's replace to ../sdk/go, kept).
+Lead for parent: docker-compose.test.yml:8,121-128 profile load-testing mounts ./tests/load, which no longer exists (deleted by another worker).
+
+
+== Follow-ups from Main ==
+F2 docker-compose.test.yml: removed service load-tester (profile load-testing, mounted ./tests/load, which no longer exists) and its
+header mention; header now points load drills at scripts/perf. `git grep "load-testing\|load-tester"` outside archive: only generic
+.claude agent capability strings and two historical docs (agent names) -> nothing uses the profile.
+  docker compose -f docker-compose.test.yml --env-file .env.example config -q -> rc=0; --profile testing -> rc=0; --profile security -> rc=0.
+F3 .serena/memories/suggested_commands.md: start_development.ps1/.sh lines -> `make serve` and `cd frontend && npm run dev`.
+F4 database/migrations/000010_usage_events.up.sql:3 comment: research/profitability/* -> docs/archive/research/profitability/*.
+F1 broken links. Checker /tmp/nc-pr-clean/linkcheck.py: every tracked or untracked-unignored *.md outside docs/archive and docs/evidence;
+every `](target)` outside code fences; skips URLs with a scheme, #anchors, templated targets; resolves relative to the file
+(leading / = repo root). Before: 217 broken in 30 files (141 under docs/).
+Moved to docs/archive/reports/<path> (index/status docs or reports whose links point at material that was never in the repo,
+e.g. runbooks/INDEX.md lists 23 RUNBOOK-*.md that do not exist; phase8/README.md and HDE/INITIALIZATION docs link /home/kp/novacron/...):
+  docs/DWCP-DOCUMENTATION-INDEX.md
+  docs/runbooks/INDEX.md
+  docs/RUNBOOK-LIBRARY-GUIDE.md
+  docs/architecture/INDEX.md
+  docs/deployment/README.md
+  docs/phase8/README.md
+  docs/operations/implementation-roadmap/README.md
+  docs/operations/enhancement-reports/README.md
+  docs/phase7/MULTICLOUD_INTEGRATION_GUIDE.md
+  docs/HDE-V3-IMPLEMENTATION-SUMMARY.md
+  docs/architecture/INITIALIZATION_ARCHITECTURE_DESIGN_V2.md
+  docs/architecture/ARCHITECTURE_DESIGN_SUMMARY.md
+  docs/DWCP_V3_BENCHMARK_RESULTS.md
+  docs/models/bandwidth_predictor_eval_template.md
+  docs/DWCP-INTEGRATION-ROADMAP.md
+  docs/DWCP_FEDERATION_INTEGRATION.md
+  docs/DWCP-MIGRATION-INTEGRATION.md
+Rewritten to archive paths (9 links): docs/DWCP_V3_QUICK_START.md, docs/PBA-V3-QUICK-REFERENCE.md, docs/PBA-V3-UPGRADE-GUIDE.md,
+docs/phase9/mlops/README.md.
+After: 0 broken links in docs/ and in every non-archive doc outside vendored agent tooling. Residual 76 in 9 files, all vendored agent
+prompt templates whose targets never existed in this repo and are unrelated to any moved/deleted path: .gemini/bmad-method/GEMINI.md (33)
+and .qwen/bmad-method/QWEN.md (33) (root-relative .bmad-core/agents/*.md links written as file-relative), .claude/commands/pair/*.md (6),
+.claude/skills/github-release-management/SKILL.md (2), .claude/skills/verification-quality/SKILL.md (1), .bmad-core/working-in-the-brownfield.md (1). Not edited.
+
+
+== Follow-up 2 from Main: refs to CoreFinish deletions (backend/core/backup, backend/core/discovery, 72 deleted backend/core *.md) ==
+Scan /tmp/nc-pr-clean/coreref.py: every tracked/untracked-unignored file outside docs/archive|evidence|.beads|.codemap, patterns =
+backend/core/{backup,discovery}, each deleted doc's path below backend/core/, and its basename when no file of that name still exists.
+Before: 17 files. Edited:
+  .paul/PROJECT.md:29 "Backup system with CBT - backend/core/backup/" -> VM disk backups ... backend/cmd/api-server/vm_backups.go (exists).
+  backend/core/auth/compliance_service.go checkBackupSecurity/checkDataRetention unknownCheck messages no longer name backend/core/backup
+    (no test asserts the strings: grep over *_test.go). gofmt -l clean; go build ./auth/ && go vet ./auth/ ok.
+Moved to docs/archive/reports/<path> (historical reports / stale agent memories):
+  .serena/memories/final_compilation_report.md
+  .serena/memories/novacron-compliance-final-analysis.md
+  docs/ASS_CRDT_IMPLEMENTATION_SUMMARY.md
+  docs/COMPREHENSIVE-VALIDATION-REPORT.md
+  docs/ERROR_RECOVERY_CIRCUIT_BREAKER_COMPLETION.md
+  docs/MULTIREGION_NETWORKING_IMPLEMENTATION.md
+  docs/OBSOLETE-TODOS-CLEANUP-COMPLETE.md
+  docs/PHASE-1-COMPLETION-REPORT.md
+  docs/RESEARCH_AND_DEVELOPMENT_SUMMARY.md
+  docs/architecture/COMPRESSION_SELECTOR_COMPLETION_REPORT.md
+  docs/code-review/CODEBASE-QUALITY-ANALYSIS-REPORT.md
+  docs/code-review/CODE_QUALITY_ANALYSIS_REPORT.md
+  docs/implementation/dwcp-test-suite-completion.md
+  docs/operations/enhancement-reports/backend-core-systems-report.md
+After: only README.md:142 (Main's) remains. docs/code-review/ remaining 3 files name no missing backend/core path.
+Link check: 0 broken outside vendored agent tooling; residual 76 in the same 9 vendored files as before.
+
+Final: root go build ./... rc=0, go vet ./... rc=0; backend/core go build ./... rc=0; linkcheck TOTAL 76 in 9 files of 783 (all vendored tooling).
+STATUS: done incl. follow-up 2 | NEXT: none

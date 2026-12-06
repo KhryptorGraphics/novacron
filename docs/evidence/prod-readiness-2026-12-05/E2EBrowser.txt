@@ -1,0 +1,73 @@
+E2EBrowser evidence — NovaCron prod-readiness 2026-12-05
+Plan: (1) fix canonical-release-smoke at /dashboard heading; (2) visual-regression wf: fix or remove;
+(3) e2e-nightly: fix or remove; (4) frontend Puppeteer test:e2e keep/remove; (5) live Playwright spec vs real
+api-server+Postgres; (6) one tests/e2e README; (7) workflow hygiene + actionlint; GitHub probe on ci-probe/e2e.
+
+== Census (2026-12-05)
+gh run list: e2e-nightly.yml 8/8 recent runs failure (47507529102 .. 45982325100)
+gh run list: e2e-visual-regression.yml 8/8 failure (47479094972 ..)
+gh run list: e2e-tests.yml 7 failure + 1 cancelled (47479094906 .. ); failing step: Run canonical browser smoke, spec:554 Dashboard heading not found
+tests/e2e/visual: does not exist (visual workflow targets it); tests/e2e/scripts has no compare-visual.js/generate-*.js
+POM census: 454 distinct data-testid values used by tests/e2e/pages+specs; 0 present in frontend/src (grep data-testid="<id>")
+
+
+== Step 1: canonical smoke root cause
+Private copy: rsync frontend -> /tmp/nc-pr-e2e/frontend; npm ci --ignore-scripts (1246 pkgs); npm run build rc=0
+Playwright 1.63.0 in /tmp/nc-pr-e2e (same pins as workflow); frontend `next start --port 18292`
+HEAD spec (git show HEAD:tests/e2e/canonical-release-smoke.spec.ts), CI=true, chromium, retries=0:
+  FAIL spec:554 getByRole('heading',{name:'Dashboard'}) element(s) not found; page snapshot = login page (img, "NovaCron")
+Root cause: AuthProvider bootstraps via authService.restoreSession() -> GET /api/auth/me. The spec's catch-all mock
+  answered 500 "Unhandled route", restoreSession then cleared the seeded token and AuthGuard redirected to /auth/login.
+Fix (spec only, no frontend change): mock GET /api/auth/me with CurrentUserResponse (admitted+selected local cluster).
+Next drift found once past login: /network moved to {bridge,cidr,mtu,vm_count} and labels CIDR / "Gateway (optional)";
+  /settings calls GET /api/auth/2fa/status. Updated mocks to the current contract (frontend/src/lib/api/networks.ts,
+  backend/api/security/handlers.go Get2FAStatus). Added guards: unmocked API calls -> fail; console/page errors -> fail.
+Result: 1 passed (6.8s), 0 console errors, 0 unmocked routes.
+
+== Step 4: frontend Puppeteer (npm run test:e2e in private copy)
+  "No tests found, exiting with code 1"; testMatch src/__tests__/e2e/** and e2e/** -> 0 matches (249 files checked) rc=1
+  Decision: remove (jest.e2e.config.js, test-setup/puppeteer-*.js, scripts test:e2e*/test:puppeteer, devDeps
+  jest-puppeteer, puppeteer, jest-html-reporter) -> package.json part sent to FrontendApp-3.
+
+== Steps 2/3: decisions
+e2e-visual-regression.yml REMOVED: tests/e2e/visual/ has 0 files, no @visual test exists, scripts compare-visual.js /
+  generate-visual-report.js absent, npm ci in tests/e2e (no package.json); every run failed (8/8 listed).
+e2e-nightly.yml REMOVED: runs the POM suite whose 454 data-testids match 0 elements in frontend/src; npm ci at root with no
+  lock, tests/e2e has no package.json, docker-compose.nightly.yml absent from use path, 3 absent .js scripts; 8/8 failed.
+Deleted with them (fabricated POM suite + docs): tests/e2e/{docs,pages,specs,utils,fixtures(old),docker,scripts}/,
+  example.spec.ts, critical-user-journeys.spec.ts (192 data-testid uses, 0 present), global-setup.ts, global-teardown.ts,
+  .env.example, DELIVERABLES_SUMMARY.md, E2E-TEST-SUITE-SUMMARY.md, POM_IMPLEMENTATION_SUMMARY.md, QUICK-START.md,
+  README-CI-CD.md, SETUP-COMPLETE.md. README.md rewritten (old one described nonexistent `go test ./tests/e2e`).
+Root package.json reduced to the Playwright suite (GoSatellites-3 confirmed tests/ JS deleted); package-lock.json generated.
+playwright.config.ts rewritten: chromium only, retries 0, no global setup/teardown, no bogus webServer (`npm run start:api` on :3000).
+tsc -p tests/e2e: OK. actionlint v1.7.7 + shellcheck v0.10.0 on e2e-tests.yml: clean.
+
+
+== GitHub probe (branch ci-probe/e2e from private worktree /tmp/nc-pr-e2e/wt = HEAD 6196a576 + my files
+   + FrontendApp's UnifiedDashboard "Sign out" button/theme-toggle aria-label + client.ts X-Role removal)
+47597899103 failure: smoke PASSED (1 passed 5.1s); migrate v4.20.1 needs go>=1.25.11 (go-version-file gave 1.25.0) -> go-version "1.25"
+47598133380 failure: /readyz not in HEAD api-server (404) -> readiness probe uses /health
+47598489342 failure: live spec /vms "Failed to fetch": apiGet sends X-Role, not in CORS allow-list -> preflight fails
+   cross-origin (frontend 8092 vs api 8090 default deployment is broken). Fix sent to FrontendApp-3 (landed in main tree).
+47598847298 failure: getByText('Migrations') strict-mode (card heading + rate-card cell) -> heading role selectors
+47599175689 failure: 4x console "401" -> split accounting: signed-in failures must be 0; anonymous ones only /api/auth/me|refresh 401
+47599571105 failure: anonymous GET /api/v1/networks 401, GET /api/admin/users 401 = dashboard overview calls still in flight
+   when Sign out clicked -> wait for the overview tile ("... memory in use") before signing out
+47599923488 SUCCESS: smoke + live-stack both green on ubuntu-24.04 GitHub runner.
+Defect noted (DBSchema): api-server logs "pq: relation system_metrics does not exist" every 30s (monitoring_service.go, no migration) at HEAD.
+
+
+== Local acceptance (after last edit), private frontend copy synced from main tree + `_opts` rename (FrontendApp
+   landed the same in main), NEXT_PUBLIC_API_URL=http://127.0.0.1:18198, npm run build rc=0;
+   api-server built from main tree (go build rc=0), Postgres 17 migrated to version 26, seeds 01/02 + live-usage.sql
+smoke x3 (CI=true, chromium, retries 0): 1 passed (7.5s) / 1 passed (6.5s) / 1 passed (4.9s)
+live  x3 (NOVACRON_E2E_LIVE=1):         1 passed (3.1s) / 1 passed (2.9s) / 1 passed (3.1s)
+(the smoke runs against the same API-URL build CI uses, proving one build serves both specs)
+Note: first local attempt failed with "Loading chunk 1360 failed" because my earlier `next start` (old build) still held
+  port 18292 (EADDRINUSE for the new one); killed it, reran: green as above.
+tsc -p tests/e2e: OK; actionlint v1.7.7 (+shellcheck 0.10.0) on e2e-tests.yml: clean.
+GitHub: run 47599923488 success on ci-probe/e2e (files byte-identical to main tree: cmp on all 10 kept files).
+Cleanup: remote ci-probe/e2e deleted (ls-remote 0 refs), worktree removed, api-server/next stopped, nc-pr-e2e-pg removed,
+  ports 18292/18198/15448 free.
+
+STATUS: DONE — smoke fixed, live spec added + CI-green, nightly/visual/Puppeteer removed | NEXT: parent commits; doc refs listed in report

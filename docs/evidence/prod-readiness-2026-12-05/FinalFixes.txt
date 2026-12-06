@@ -1,0 +1,23 @@
+FinalFixes worker log (2026-12-05)
+Scope: compute/jobs list fan-out bound; node-to-node credential routing.
+STATUS: started | NEXT: read fabric_jobs.go, marketplace_orders.go, capacity_cache.go
+
+## Milestone 1 (edits)
+- impact (gitnexus, upstream): fetchRemoteJobStatus LOW(13), fetchRemoteJobLogs LOW(4), postInternalVM LOW(15), startRemoteJob LOW(12), cancelRemoteJob LOW(11), deleteRemoteJob LOW(10), listFabricJobs LOW(3), liveJobStatus LOW(7); refreshOrders not in index (UNKNOWN, method; callers checked by grep: refreshOne/listOrders).
+- peer_fanout.go: refreshFromNodes (3 s budget, 4 per node, skip peers the capacity cache holds unreachable, stop asking a node after one failure), extracted from marketplace refreshOrders, now used by both orders and GET /compute/jobs.
+- fabric_jobs.go: listFabricJobs scans rows, closes them, resolves statuses once per job via refreshFromNodes, meters terminal transitions; handler uses j.Status (no second fetch) and adds status_stale.
+- fetchRemoteJobStatus/fetchRemoteJobLogs/postInternalVM (+start/cancel/delete) take the target node id and authenticate through setNodeCredential (nodeCredential: NOVACRON_NODE_SECRETS[node] else NOVACRON_MIGRATION_SECRET; none => error, not sent).
+STATUS: edits done, package tests running | NEXT: revert-proof, DB+stripe gate
+
+## Milestone 2 (proof + docs)
+- New tests: fabric_jobs_list_budget_test.go (TestFabricJobListBoundedByRefreshBudget: 40 jobs on a blackhole peer, budget 1 s, list returns within budget+1.5 s, all status_stale, peer dialled <= 4; known-down peer not dialled; TestFabricJobListAsksEachJobOnce: 10 jobs, live peer asked once per VM), peer_credential_calls_test.go (19 node-to-node call sites, fabric with NOVACRON_NODE_SECRETS only, httptest peer must see peer-x's own secret).
+- Revert proof (handler back to liveJobStatus per item + per-job serial liveJobStatus in listFabricJobs; setNodeCredential back to MIGRATION_SECRET-only), then restored from backup: TestFabricJobListBoundedByRefreshBudget FAIL both subtests (still running after 4 s / 3 s), TestFabricJobListAsksEachJobOnce FAIL (fetched 2 times), TestNodeToNodeCallsUseTargetNodeCredential FAIL in 9 subtests (vm-status, live status, exit reason, vm-logs, vm-start/stop/delete, marketplace order status/control: header ""); the other 10 call sites already passed.
+- fabric_exit_reason_test.go sets NOVACRON_MIGRATION_SECRET (calls now fail closed with no credential); marketplace_refresh_test.go renamed to peerRefreshBudget/peerRefreshPerNode.
+- Matrix row GET /api/compute/jobs + openapi description: status_stale and the budget.
+- Gate 1 (openapi edited during it): PG 17.12 :18500 novacron_ff migrated to 27 (migrate.sh), stripe-mock :18501; go test -race -p 4 -count=1 ./backend/cmd/... ./backend/api/... ./backend/pkg/... rc=0, 768 pass, 0 fail, 0 skip.
+STATUS: final gate rerunning after last edit | NEXT: record counts, stop containers
+
+## Final gate (after last edit)
+go vet ./backend/cmd/api-server/: clean. go test -race -p 4 -count=1 ./backend/cmd/... ./backend/api/... ./backend/pkg/... with FABRIC_PG* (127.0.0.1:18500, PG 17.12), NOVACRON_TEST_DATABASE_URL (novacron_ff migrated through 000027), DB_TEST_URL, STRIPE_MOCK_URL (:18501): rc=0, 768 pass, 0 fail, 0 test skips; packages 6 ok, 1 no-test-files (backend/api/orchestration). Containers ff-pg/ff-stripe removed.
+Not fixed (outside scope): backend/core/vm/vm_operations.go abortIncomingDest sends only NOVACRON_MIGRATION_SECRET to /internal/migrate/abort (fails on a NODE_SECRETS-only fabric); its own migrationCredentialForTarget prefers the fabric secret over the target's entry (opposite precedence to api-server nodeCredential).
+STATUS: done, both defects fixed with revert proof, gate green | NEXT: parent to route core abortIncomingDest credential fix

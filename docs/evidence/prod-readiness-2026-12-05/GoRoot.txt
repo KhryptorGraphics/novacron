@@ -1,0 +1,69 @@
+GoRoot evidence transcript (root Go module: backend/cmd/**, backend/api/** except api/backup, backend/pkg/** except pkg/logger, go.mod/go.sum, docs/CANONICAL_CONTRACT_MATRIX.md, backend/api/openapi.yaml)
+Worker: GoRoot-3, 2026-12-05. Resources: container nc-pr-root-pg (postgres:15-alpine, 127.0.0.1:15442), stripe-mock on 127.0.0.1:12112, temp /tmp/nc-pr-root.
+
+Plan:
+1. Route walk test: replace the unfinished zz_routedump_test.go (build-tagged, reflection on Server.Handler) with an always-on route_inventory_test.go that walks buildCanonicalRouter, probes each route unauthenticated / viewer / operator, and compares against a machine-checked route table in the matrix and against openapi.yaml.
+2. Census: go build/vet ./..., go test -race -p 4 ./... with FABRIC_PG* at nc-pr-root-pg and STRIPE_MOCK_URL; list gated tests.
+3. Fix failures. 4. Real-Postgres coverage of api-server SQL. 5. Route audit. 6. govulncheck.
+
+== Setup ==
+$ docker run -d --name nc-pr-root-pg -e POSTGRES_PASSWORD=postgres -p 127.0.0.1:15442:5432 public.ecr.aws/docker/library/postgres:15-alpine  -> started
+$ gh release download -R stripe/stripe-mock (0.206.0 linux_amd64); stripe-mock -http-port 12112 -> GET /v1/customers 200
+Note: the api-server real-Postgres helper (openTestDB/pgAdminDSN) reads FABRIC_PGHOST/PORT/USER/PASSWORD (the CI convention); NOVACRON_TEST_DATABASE_URL is not read by any root-module test.
+
+== Route dump (first walk, stub VM manager, db=nil) ==
+252 method+path routes registered; zz_routedump_test.go panicked (reflect Elem on func: Server.Handler is now wrapCanonicalHandler's func) -> replaced by route_inventory_test.go using buildCanonicalRouter directly.
+
+STATUS: setup done, route walk prototype runs | NEXT: matrix route table + openapi rewrite, census, SQL coverage, govulncheck
+
+== Build/vet census (first pass, before other workers' in-flight edits) ==
+$ heavy go build -p 4 ./...  -> rc=0
+$ heavy go vet -p 4 ./...    -> clean
+Full-module `go test -race -p 4 ./...` census started then cancelled: other workers' in-progress edits (config.go, core/vm, core/auth, websocket, realtime_events) kept the tree from compiling; per-package runs below.
+
+== Security fixes (Main/SecBackend priorities) ==
+Migrate RCE/SSRF: main.go migrate closure + migrate_jobs.go: operator+ role gate; `uri` refused 400; `target_addr` must be a registered peer address (migration_arch_gate.go newMigrationPreflight/registeredPeerAt); fetchPeerCapacityFor(peers, addr) refuses unregistered addr (errUnregisteredPeerAddr) without dialing and uses the credential of the peer registered at addr.
+C1 image path: vm_images.go (validImageName, resolveImageFile via safeJoin + Lstat regular file, resolveSpecImage), clusterCreateSpec.TrustedImagePath json:"-", createVMLocal refuses unresolved image; GET /api/images + GET /internal/images.
+H1/H2/L8/LD4/L6: node routes admin-only; POST /transfers operator+; topology addr/vm_count admin-only; concurrent order refresh (cap 8); 5xx/502 detail logged, fixed public sentences.
+Deleted (zero importers, grep + build): backend/api/auth (231 lines), backend/api/monitoring (331), backend/pkg/database (745), backend/pkg/services/{vm_service,migration_service}.go (1225); go.mod: 5 dead replace lines (core/backup, core/security, core/auth, core/ai, core/shared).
+$ go test -count=1 -run 'TestMigrate|TestFetchPeerCapacity|TestCheckMigrationArch|TestResolveImage|TestTrustedImage|TestCreateVMLocalRefuses|TestCreateRoutesRefuse|TestImagesRoute|TestFabricTopology|TestNodeAdmin|TestNodeDrain|TestNodeGet|TestTransfer|TestOrgScope|TestMarketplaceOrder|TestJobExitReason|TestVMDelete|TestVMMigrate|TestAccessMismatch' ./backend/cmd/api-server/
+   -> all PASS except TestNetworks* (TenancyFix's in-progress networks.go, not mine)
+$ go test -count=1 ./backend/api/security/ -> ok
+
+== Docs ==
+docs/CANONICAL_CONTRACT_MATRIX.md: route tables rewritten as one row per method+path with Access/Status (217 live + compat aliases + deferred channels).
+backend/api/openapi.yaml: rewritten from the same table: 217 operations, full paths, server http://localhost:8090, security schemes bearerAuth/nodeCredential, request schemas for the main mutations (was fiction: /api/v1/auth/login, snapshots, /migrations/{id}, PUT /vms/{id}).
+route_inventory_test.go replaces zz_routedump_test.go: walks buildCanonicalRouter, probes anon/viewer/operator, compares matrix + openapi both ways.
+
+STATUS: security fixes + docs + route walk test written; targeted tests pass | NEXT: run route_inventory_test once the package compiles (blocked by MoneyAuthFix's 2FA API change in canonical_routes_test.go), full-module census, SQL coverage list, govulncheck
+
+== Route walk ==
+$ api.test -test.run 'TestRouteInventoryMatchesContract|TestAccessMismatchRules'  -> PASS (matrix and openapi diff empty; 219 live rows incl. PATCH /api/v1/networks/{id} from TenancyFix and /api/v1/backups/import)
+Fixes it forced: POST /api/marketplace/offers/{id}/status checked the operator role after body validation (viewer got 400) -> role check first; register documented with its NOVACRON_ALLOW_REGISTRATION gate.
+
+== govulncheck ./backend/cmd/... ./backend/api/... ./backend/pkg/... ==
+1 reachable: GO-2026-6865 github.com/klauspost/compress@v1.18.1 (zstd/huff0) -> root go.mod upgraded to v1.20.2 (GoCore-3 bumped backend/core too). 34 more in required modules, not called.
+
+== Real-Postgres SQL coverage (postgres:15 log_statement=all during the race run; /tmp/nc-pr-root/sqlcov.py) ==
+72 of 126 SQL literals in my api-server files were executed by a real-Postgres test before this pass. New: sql_paths_db_test.go TestSessionSQLAgainstPostgres (sessions INSERT with ::inet cast, CAS rotation, revoke by previous hash, sweep) and TestFabricStateSQLAgainstPostgres (cluster_peers JSONB upsert/delete, cluster_nodes ON CONFLICT upsert, migration_jobs insert/finish) -> PASS. Still sqlmock-only writes: fabric_jobs/work-unit INSERT/UPDATEs, cluster.go /internal/vms/create fabric_jobs INSERT, node_admin vms state UPDATE, migrate_jobs source-row DELETEs, marketplace payout DELETE, networks delete (TenancyFix).
+
+== Race run, root target packages (FABRIC_PG*, STRIPE_MOCK_URL, NOVACRON_TEST_DATABASE_URL set) ==
+$ heavy go test -race -p 4 -count=1 ./backend/cmd/... ./backend/api/... ./backend/pkg/...
+ok loadtest, graphql, security, websocket, config, services; api-server FAIL only in APIHardening's main_test.go (TestRegisterPublicRoutesRateLimitsLoginByIP, TestRegisterPublicRoutesLoginUnlimitedWhenLimitZero: 503 instead of 401), reported to APIHardening-3. My failing tests from that run fixed and re-run: go test -race -run 'TestCanonicalVM|TestRouteInventory|TestDrainSkips|TestSession|TestFabricState' -> ok.
+
+STATUS: done except NOT RUN items (whole-module ./... race census incl. backend/tests + plugins: plugins/* do not compile; -count=5 flake runs) | NEXT: parent re-runs the full module once other workers land
+
+== Follow-ups (Main, round 2) ==
+1. Migrate to an unknown or self target_node: 400 "target_node \"x\" is not a registered fabric node" / "is this node" (was 500). TestMigrateRoutesRefuseUnknownTargetNode PASS.
+2. M6 network tenancy race: sqlInsertVMRow inserts only WHERE the network is the VM org's or shared, share-locking the network row (FOR SHARE); 0 rows -> errUnknownNetwork -> 400. TestVMInsertRechecksNetworkTenancyAgainstPostgres PASS (postgres:15).
+3. Marketplace paging: operators/offers/orders take ?limit= (default 50, max 500, else 400) and ?offset=, answer adds limit/offset/has_more. TestMarketplaceDBListPaging PASS (real PG). Matrix + openapi updated.
+4. Real-PG coverage: fabric job/work-unit/dispatched-job/drain/source-row statements named as constants; TestFabricWriteSQLAgainstPostgres PASS.
+5. plugins/ gone (Cleanup): root `go mod tidy -go=1.25.0` clean (go 1.25.0, klauspost/compress v1.20.2, x/crypto v0.55.0); `go build ./...` and `go vet ./...` clean; govulncheck cmd/api/pkg: 0 vulnerabilities.
+openapi info.license -> MIT (owner request via Cleanup).
+
+$ heavy go test -race -p 4 -count=1 ./backend/cmd/... ./backend/api/... ./backend/pkg/... ./backend/tests/...  (FABRIC_PG* @15442, NOVACRON_TEST_DATABASE_URL, STRIPE_MOCK_URL)
+packages: 8 ok, 1 no tests, 1 FAIL; tests: 708 pass, 1 fail, 4 skip
+  fail: TestStripeAgainstStripeMock -- my stripe-mock had exited (connection refused); restarted on 12112, rerun with -race: PASS
+  skip: TestRBACMigrationSeedsDefaultRoles (reads DB_TEST_URL, not FABRIC_PG*) -> rerun with DB_TEST_URL at 15442: PASS
+  skip x3: backend/tests/comprehensive/vm_lifecycle (process VM cannot fork/exec here: operation not permitted) -- GoSatellites' package
+STATUS: all assigned items done | NEXT: none (open: allNodeCapacities heartbeat cache; double 2FA lookup at login, auth_session.go issueAuthResponse)

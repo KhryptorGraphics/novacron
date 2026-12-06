@@ -1,0 +1,384 @@
+PerfDrills evidence — NovaCron api-server load / query / soak / resilience drills (2026-12-05)
+Scope: new scripts/perf/** only; read-only elsewhere. Containers: nc-pr-perf-pg (127.0.0.1:15446, postgres:17-alpine, pg_stat_statements).
+API port 18196 (metrics listener 127.0.0.1:18197, see note). Temp dir /tmp/nc-pr-perf. Load tool: vegeta v12 (/tmp/nc-pr-perf/bin/vegeta).
+Plan:
+ 1. build api-server from current tree, migrate scratch PG, seed at realistic volume (scripts/perf/seed.sql)
+ 2. load steps 50/200/500 rps x 60s on login, /health, /api/vms, /api/cluster/nodes, /api/billing/usage, /api/billing/invoices,
+    /api/marketplace/offers, /api/monitoring/alerts, POST /api/marketplace/offers; p50/p95/p99, errors, CPU, RSS, DB conns
+ 3. pg_stat_statements top statements, EXPLAIN (ANALYZE, BUFFERS) top 10, seq scans, N+1, unpaginated lists
+ 4. 15 min soak (RSS, goroutines, DB conns flat); 500 WebSocket connect/close
+ 5. resilience under load: PG restart, SIGTERM drain
+ 6. second load run after tree settles
+
+== Setup ==
+$ docker run -d --name nc-pr-perf-pg ... postgres:17-alpine -c shared_preload_libraries=pg_stat_statements -c max_connections=200  -> started
+$ GOBIN=/tmp/nc-pr-perf/bin go install github.com/tsenart/vegeta/v12@latest -> ok
+$ cd database && DB_URL=...15446... bash ./scripts/migrate.sh up -> migrations 1..23 applied ("Migrations completed successfully")
+STATUS: setup done | NEXT: build api-server, seed, load steps
+
+== Build / seed / smoke (20:06) ==
+$ scripts/perf/server.sh build   (heavy go build -p 4 ./backend/cmd/api-server at HEAD 6196a576 + uncommitted tree) -> /tmp/nc-pr-perf/api-server built
+$ DB_URL=... scripts/perf/seed.sh   (re-runnable; second run deletes then re-inserts the same counts)
+  organizations 26 | users 309 | vms 4000 | usage_events 50000 | marketplace_offers 300 | marketplace_orders 400 | reviews 110 | invoices 240 | invoice_lines 960
+$ scripts/perf/server.sh start -> /livez ok; GET /health {"status":"healthy"}; metrics listener 127.0.0.1:18197 (go_goroutines 35 idle, RSS 34 MB)
+$ python3 scripts/perf/perfdrill.py tokens -> 200 operator + 20 admin tokens (220 logins, ~20 s sequential = ~90 ms per bcrypt login)
+Response sizes, one request each: /api/vms operator(org-scoped) 59,746 B (200 rows); /api/vms admin 1,190,245 B (all 4000 rows, no pagination);
+  /api/billing/usage 204,388 B (default 30-day window, limit 1000); /api/marketplace/offers 127,982 B (all 225 listed offers, no pagination)
+Smoke (20 rps x 3 s, no gate): health p50 1.9 ms; login p50 125 ms at 1.3 cores (~65 ms CPU/login); create_offer p50 17 ms 201; vms p50 10 ms
+NOTE: host load average 17-34 during setup (other workers: go builds, ai_engine bootstrap, vLLM). Each load step goes through the heavy gate
+      (waits for a slot and load<16) and records the load average at start/end; latencies are from a shared 20-core host.
+STATUS: tooling verified (seed.sh, server.sh, perfdrill.py) | NEXT: load run1 (10 endpoints x 50/200/500 rps x 60 s), queries, soak, ws, resilience, run2
+
+== Query plans, perf seed (4000 vms / 50k usage_events / 300 offers) and scale seed (db perfscale: 100k vms / 2M usage_events / 5k offers / 20k orders / 5.7k reviews) ==
+$ createdb perfscale; migrate up (version 25); scripts/perf/seed.sh VMS=100000 EVENTS=2000000 OFFERS=5000 ORDERS=20000 -> 1m33s
+$ psql -f /tmp/nc-pr-perf/explain1.sql  (statements copied verbatim from the handlers; org = perf-org-01)
+ Q1 GET /api/vms org-scoped   main.go:1159  perf: Seq Scan on vms, Rows Removed by Filter 3800, 1.6 ms | scale: Seq Scan, Rows Removed 95000, 26.2 ms (5000 rows returned)
+ Q2 GET /api/vms admin        main.go:1157  perf: Seq Scan + sort 4000 rows 2.9 ms | scale: Seq Scan + Sort Method external merge Disk 10384kB, 83.2 ms (100k rows, unbounded response)
+ Q3 GET /api/billing/usage    billing_usage.go:228 perf: Bitmap Index Scan idx_usage_events_org_time 4.2 ms | scale: Index Scan Backward idx_usage_events_org_time, 12.0 ms (LIMIT 1000) -> OK
+ Q4 GET /api/billing/invoices billing_invoices.go:444 Seq Scan invoices (240 rows) 0.3 ms; unique (organization_id, period_start, period_end) not usable for ORDER BY issued_at; fine at this size, no LIMIT
+ Q5 GET /api/marketplace/offers marketplace.go:631/822 perf 0.9 ms | scale: Seq Scan offers (Rows Removed 1250) + full HashAggregate of marketplace_reviews every request, 13.5 ms, 3750 rows returned unpaginated
+ Candidate index on scale db (in a rolled-back transaction): CREATE INDEX idx_vms_org_created ON vms (organization_id, created_at DESC)
+   Q1 26.2 ms -> 8.9 ms (Bitmap Index Scan idx_vms_org_created); NULL-org legacy variant main.go:1161 -> Index Scan 0.15 ms
+Unpaginated list endpoints (ORDER BY without LIMIT, grep of non-test api-server files):
+ main.go:1157/1159/1161 GET /vms; main.go:1305-1309 (second vms list); billing_invoices.go:459 GET /billing/invoices; marketplace.go:197 GET /marketplace/operators;
+ marketplace.go:832 GET /marketplace/offers; marketplace_orders.go:329 GET /marketplace/orders; marketplace_payouts.go:59 GET /marketplace/payouts;
+ networks.go:141 GET /networks; vm_backups.go:263 GET backups. Only /billing/usage has a LIMIT (default 1000, max 10000).
+Per-request fan-out found by reading: GET /api/cluster/nodes and GET /api/marketplace/offers call nodeProfiles -> allNodeCapacities, which does one
+ synchronous HTTP GET /internal/cluster/capacity per migration peer per request (5 s timeout each, sequential, no cache) (cluster.go:160-174).
+STATUS: setup+plans done; run1 waiting on heavy gate (host load 30+) | NEXT: run1 results, pg_stat_statements, soak, ws, resilience, run2
+
+== WebSocket connect/close (20:31) ==
+$ python3 scripts/perf/perfdrill.py ws --count 500 --path /api/ws/alerts
+  opened 500/500 in 0.32 s, 0 failures; go_goroutines baseline 35 -> held 1035 -> after close 36, settle samples 35-36 for 15 s; RSS 44.2 -> 56.6 -> 57.9 MB
+  novacron_websocket_connections_active 500 -> 0
+$ python3 scripts/perf/perfdrill.py ws --count 500 --path /api/ws/metrics
+  opened 500/500 in 0.26 s, 0 failures; goroutines 36 -> 1035 -> 35 (15 s settle: 35-36); RSS 57.9 -> 62.7 -> 63.2 MB; messages_sent_total 1000
+  RESULT: goroutines return to baseline (2 goroutines per connection while open), no leak.
+  Defect (metric): novacron_websocket_connection_duration_seconds is observed when the handler returns right after the upgrade
+  (backend/api/websocket/handlers.go:533-534 and 470/371/669, `defer timer.ObserveDuration()`), so after 500 connections held 10 s its sum is 0.21 s:
+  it measures handshake time, not connection lifetime. -> reported to TenancyFix (owner of backend/api/websocket/**).
+STATUS: ws done | NEXT: run1 (queued on heavy gate since 20:22), pg_stat_statements, soak, resilience, dead peer, run2
+
+== Dead peer fan-out (20:38) ==
+$ NOVACRON_PEERS=deadpeer=192.0.2.1:18196 scripts/perf/server.sh start   (192.0.2.1 = TEST-NET, connect either hangs or fails fast from this host)
+$ perfdrill.py load --tag deadpeer --endpoints cluster_nodes marketplace_offers vms --rates 20 --duration 20 (no gate, 20 rps)
+  GET /api/cluster/nodes       p50 156 ms  p95 5013 ms  p99 5024 ms  (all 200)   [run1-style baseline without peers: see load table]
+  GET /api/marketplace/offers  p50 114 ms  p95 1153 ms  p99 3161 ms  (all 200)
+  GET /api/vms (control)       p50 3.5 ms  p95 5.3 ms   p99 8.7 ms
+  Cause: cluster.go:160-174 allNodeCapacities -> fetchPeerCapacityFor per peer per request, sequential, 5 s timeout, no cache;
+  reached from cluster_join.go:433 (GET /cluster/nodes) and marketplace.go:49/850 (GET /marketplace/offers, also offer detail and order create).
+  One unreachable peer adds up to 5 s to every request; N dead peers add N x 5 s. -> reported to GoRoot-3.
+
+== Resilience under load (100 rps mixed: health 10, vms 20, cluster 10, usage 10, invoices 10, offers 20, alerts 15, login 2, create_offer 3 per 100) ==
+$ perfdrill.py pg-restart --rate 100          (docker restart of nc-pr-perf-pg at t=20 s of 60 s)
+  marks restart_begin 20.0 s, restart_returned 20.73 s, pg_ready 20.86 s; errors only in second 20: 76 x 503, 0 transport errors; ok again from second 21;
+  request after the drill (no server restart) -> 200
+$ perfdrill.py pg-restart --rate 100 --down 10 (docker stop at t=20, start 10 s later)
+  marks stopped 20.46 s, started 30.70 s, pg_ready 30.81 s; error window seconds 20..30 only: 1051 x 503 (fast, max 1.8-14.7 ms per second bucket),
+  21 x 401 on /api/auth/login body {"error":"invalid credentials"}, 1 transport error: GET /api/billing/usage held until the client's 20 s timeout;
+  second 30: 27 ok; afterwards all ok; post-drill request 200. Server log: "requireAuth: authentication lookup failed: pq: the database system is starting up"
+  and one later "read tcp ...->127.0.0.1:15446: read: connection reset by peer" (a pooled connection broken by the restart surfaced as one 503).
+  Defects -> APIHardening-3: (a) login answers 401 "invalid credentials" while the DB is down (main.go:711-714: resolveLoginUsername's DB error is not
+  distinguished from sql.ErrNoRows); (b) a request whose DB call stalls has no server-side deadline: it held its handler and pool connection until the
+  client gave up after 20 s (WRITE_TIMEOUT does not cancel the handler context; DB_URL has no connect_timeout, no statement_timeout).
+$ perfdrill.py sigterm --rate 100 (no peers; SIGTERM at t=8 s): exited 51 ms after the signal; 0 requests in flight (all ms-fast); 6 sent during drain -> conn refused
+$ NOVACRON_PEERS=deadpeer=... ; perfdrill.py sigterm --rate 100 (slow requests in flight via the dead peer):
+  SIGTERM at 8.005 s, process exit 9.617 s; in flight at the signal: 12, all 12 completed with HTTP responses (200/201), 0 transport errors;
+  161 requests sent during the 1.6 s drain -> connection refused; 1038 after exit -> refused. 3 more refused connections timed ~25 ms before the mark: the mark is taken on the drill's clock, vegeta's
+  first request starts slightly later, so these are refusals right after the signal (connect: connection refused), not earlier failures.
+  Observation -> APIHardening-3: the listener closes at the signal (srv.Shutdown), so /readyz never answers 503 while still accepting;
+  behind a load balancer every request routed during the drain is refused. Suggest an optional pre-shutdown delay (readyz 503, keep serving N s).
+STATUS: ws, dead-peer, resilience done | NEXT: run1 load matrix queued under one heavy slot (20:46), then pg_stat_statements + soak, run2 at the end
+
+== Messages sent to owners (20:48) ==
+-> TenancyFix (20:32): websocket connection_duration histogram observed at handler return (handlers.go:533/470/371/669). Reply: fixed; removeClient now observes time.Since(ConnectedAt) per client.
+-> APIHardening-3: (1) login 401 "invalid credentials" while DB down (main.go:711-714 / resolveLoginUsername main.go:3246) -> should be 503 unless sql.ErrNoRows;
+   (2) no server-side deadline on stalled DB calls (one request held 20 s until the client gave up; WRITE_TIMEOUT does not cancel r.Context(); no connect_timeout/statement_timeout);
+   (3) shutdown closes the listener at SIGTERM, readyz never 503 while still accepting; suggest optional pre-shutdown delay.
+-> GoRoot-3: (1) synchronous per-request peer capacity fan-out (cluster.go:160-174) from /cluster/nodes and /marketplace/offers; dead peer -> p95 5.0 s;
+   (2) unpaginated lists (main.go:1157-1161, 1305-1309, marketplace.go:197/832, marketplace_orders.go:329, vm_backups.go:263); (3) main.go:1157-1161 db.Query without context.
+-> DBSchema-3: CREATE INDEX idx_vms_org_created ON vms (organization_id, created_at DESC) with statement + plans (26.2 ms -> 8.9 ms at 100k rows).
+STATUS: ws, dead-peer, resilience, index/defect reports done | NEXT: run1 load matrix (queued under heavy 20:46), pg_stat_statements top-10 EXPLAIN, soak, run2
+
+== Owner replies (20:50-21:00) ==
+DBSchema-3: index added as database/migrations/000026_vms_org_created_index (number pending Main's confirmation).
+GoRoot-3: allNodeCapacities now probes peers concurrently (cost = slowest peer, max 5 s); heartbeat-fed cache NOT done -> open. Marketplace list pagination NOT done -> open.
+APIHardening-3: login lookup DB error -> 503; requestDeadlineMiddleware cancels r.Context() at WRITE_TIMEOUT; DB_URL gets connect_timeout=5 unless set;
+  SHUTDOWN_DRAIN_DELAY (default 0) added; GET /api/vms uses QueryContext; /vms pagination NOT done -> open.
+MoneyAuthFix: Authenticate wraps lookup failures in auth.ErrAuthUnavailable; asked APIHardening-3 to map it to 503. invoices/payouts pagination -> open (in its report).
+BackupSandbox-3: GET /backups and /vms/{id}/backups take ?limit= (default 1000, max 10000) and return truncated flag.
+TenancyFix: websocket duration histogram now observed at client removal.
+These fixes are to be re-measured in run2 (fresh build).
+STATUS: waiting for heavy slot for run1 (queued 20:46) | NEXT: run1, pg_stat_statements top-10, soak, run2 on fresh build (+ re-run ws, pg-restart --down, sigterm, deadpeer)
+
+== Load run1, part 1 (20:58-21:09, heavy slot; per-user tokens over 200 operators; login with distinct X-Forwarded-For per request) ==
+health   50: p50 1.36 p95 2.36 p99 5.13 ms, 0% err, CPU 4.5% avg, RSS 45 MB, pool in-use max 1
+health  200: p50 1.40 p95 4.35 p99 8.06 ms, 0% err, CPU 15.7%, RSS 48 MB
+health  500: p50 0.47 p95 2.61 p99 6.55 ms, 0% err, CPU 13.5%, RSS 50 MB, pool in-use max 3
+login    50: p50 53.5 p95 63.7 p99 81.2 ms, 0% err, CPU 216% avg (2.2 cores), pool in-use max 3, 0 waits
+login   200: p50 62.0 p95 264.5 p99 355.7 ms, 0% err, CPU 1029% avg / 1226% max, pool in-use 25/25 (=DB_MAX_CONNECTIONS) max, 4141 pool waits
+login   500: p50 11444.7 p95 23295.6 p99 29231.3 ms, 29.16% err (5566 client timeouts at 30 s), achieved 206 ok/s, CPU 1572% avg / 1734% max,
+         RSS 249 avg / 296 MB max, pool in-use 25/25 the whole step, 92388 pool waits  <-- BLOW-UP POINT
+vms      50: p50 3.94 p95 7.38 p99 12.69 ms, 0% err, CPU 12%   (org-scoped, 200 rows, 60 KB per response)
+vms     200: p50 4.10 p95 11.15 p99 26.42 ms, 0% err, CPU 50%, pool max 6
+vms     500: p50 4.51 p95 10.64 p99 18.46 ms, 0% err, CPU 125% avg, pool max 9, 0 waits
+Login blow-up analysis: bcrypt cost 10 (~65 ms CPU per login, 20-core host shared with other workers) caps the server near ~200-250 logins/s;
+ beyond that requests queue unboundedly: goroutines wait for CPU while holding pool connections (in-use pinned at 25, 92k waits), p50 rises
+ to 11 s and RSS to 296 MB. Per login 5 statements (pg_stat_statements after the step: user_two_factor lookup 68139 calls = 2 per login,
+ users email->username 34090, users by username 34090, sessions INSERT 34049, plus the auth lookup on authenticated routes).
+TOOLING INCIDENT (21:09-21:12): vegeta's result file stores every response body; the vms_admin 200 rps step wrote 9.2 GB into /tmp (tmpfs = RAM;
+ host free memory reached 0, /tmp 22 GB used). I killed the run at 21:12, deleted the result files (/tmp back to 5.9 GB used), and changed
+ perfdrill.py to pipe `vegeta attack -max-body=200 | vegeta encode --to csv` into a compact per-request file (start, code, latency, path,
+ error, 200-byte non-2xx body) and compute percentiles itself (nearest rank). Re-verified with a 3 s smoke (smoke2: files 2.7-3.2 KB).
+ Server RSS after the vms_admin steps: 714 MB idle at 21:12, back to ~121 MB at 21:14 (Go scavenger returned the heap; not a leak).
+ vms_admin 50 (old tool, discarded record): p50 24.4 p95 54.2 p99 76.4 ms, CPU 149% (1.19 MB JSON per response).
+STATUS: run1 part 1 done (health, login, vms) | NEXT: run1 part 2 queued 21:14 (vms_admin, cluster_nodes, billing_usage, billing_invoices, marketplace_offers, monitoring_alerts, create_offer)
+
+== Load run1, complete table (part 1 20:58-21:09, part 2 21:15-21:39; tool: perfdrill.py load --tag run1; 60 s per step; DB_MAX_CONNECTIONS=25 default) ==
+$ python3 scripts/perf/perfdrill.py report --tag run1
+| endpoint | rate | achieved/s | p50 ms | p95 ms | p99 ms | non-2xx % | codes | CPU % avg/max | RSS MB max | DB in-use avg/max | pool waits | goroutines max | load avg |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| health | 50 | 50.0 | 1.36 | 2.36 | 5.13 | 0.0 | {"200":3000} | 4.5/6.6 | 45.3 | 0.1/1.0 | 0 | 38.0 | 15.7->12.1 |
+| health | 200 | 200.0 | 1.4 | 4.35 | 8.06 | 0.0 | {"200":12000} | 15.7/25.7 | 48.3 | 0.2/1.0 | 0 | 45.0 | 13.3->21.2 |
+| health | 500 | 500.0 | 0.47 | 2.61 | 6.55 | 0.0 | {"200":30000} | 13.5/17.6 | 49.8 | 0.3/3.0 | 0 | 52.0 | 20.9->21.3 |
+| login | 50 | 50.0 | 53.48 | 63.73 | 81.2 | 0.0 | {"200":3000} | 216.1/262.8 | 51.9 | 0.8/3.0 | 0 | 47.0 | 19.9->12.4 |
+| login | 200 | 199.5 | 62.03 | 264.53 | 355.71 | 0.0 | {"200":12000} | 1028.9/1226.0 | 61.5 | 4.8/25.0 | 4141 | 182.0 | 12.0->21.5 |
+| login | 500 | 206.4 | 11444.69 | 23295.62 | 29231.25 | 29.16 | {"0":5566,"200":13524} | 1571.6/1734.3 | 296.2 | 25.0/25.0 | 92388 | 8065.0 | 20.1->25.4 |
+| vms | 50 | 50.0 | 3.94 | 7.38 | 12.69 | 0.0 | {"200":3000} | 12.3/18.1 | 296.2 | 0.1/1.0 | 0 | 39.0 | 23.4->12.6 |
+| vms | 200 | 200.0 | 4.1 | 11.15 | 26.42 | 0.0 | {"200":12000} | 50.5/64.1 | 87.5 | 0.7/6.0 | 0 | 62.0 | 12.6->17.4 |
+| vms | 500 | 499.9 | 4.51 | 10.64 | 18.46 | 0.0 | {"200":30000} | 125.3/175.3 | 87.9 | 2.2/9.0 | 0 | 72.0 | 16.2->17.2 |
+| vms_admin | 50 | 49.7 | 30.92 | 273.52 | 1028.19 | 0.0 | {"200":3000} | 190.8/256.8 | 532.6 | 1.7/25.0 | 101 | 137.0 | 15.4->16.1 |
+| vms_admin | 200 | 85.6 | 12453.17 | 30002.82 | 30008.49 | 38.29 | {"200":7396,"0":4590} | 753.8/1004.9 | 852.5 | 25.0/25.0 | 26095 | 8347.0 | 18.5->35.1 |
+| vms_admin | 500 | 80.9 | 19023.08 | 30003.45 | 30008.37 | 51.45 | {"200":6947,"0":7363} | 850.2/1061.4 | 876.1 | 25.0/25.0 | 30645 | 8677.0 | 32.6->34.9 |
+| cluster_nodes | 50 | 50.0 | 2.97 | 4.67 | 6.97 | 0.0 | {"200":3000} | 7.3/19.2 | 633.4 | 0.1/1.0 | 0 | 40.0 | 32.3->14.7 |
+| cluster_nodes | 200 | 200.0 | 2.05 | 3.23 | 4.1 | 0.0 | {"200":12000} | 19.4/27.9 | 104.4 | 0.2/1.0 | 0 | 43.0 | 15.0->8.8 |
+| cluster_nodes | 500 | 500.0 | 1.79 | 4.04 | 6.99 | 0.0 | {"200":30000} | 41.3/64.0 | 103.3 | 0.9/3.0 | 0 | 56.0 | 8.3->7.8 |
+| billing_usage | 50 | 50.0 | 7.29 | 12.43 | 18.5 | 0.0 | {"200":3000} | 25.3/40.9 | 103.1 | 0.2/1.0 | 0 | 40.0 | 7.5->7.6 |
+| billing_usage | 200 | 196.4 | 300.14 | 2860.45 | 4305.49 | 0.0 | {"200":12000} | 310.8/417.2 | 196.0 | 19.6/25.0 | 24619 | 1167.0 | 7.4->32.5 |
+| billing_usage | 500 | 468.8 | 1190.33 | 9367.04 | 13166.37 | 0.14 | {"200":29957,"0":43} | 333.6/553.1 | 444.7 | 19.2/25.0 | 63163 | 8070.0 | 31.1->45.3 |
+| billing_invoices | 50 | 50.0 | 3.45 | 6.41 | 8.46 | 0.0 | {"200":3000} | 7.7/13.4 | 304.4 | 0.2/1.0 | 0 | 40.0 | 42.3->19.0 |
+| billing_invoices | 200 | 200.0 | 3.08 | 4.95 | 7.41 | 0.0 | {"200":12000} | 26.8/42.2 | 101.1 | 0.4/1.0 | 0 | 44.0 | 17.6->12.3 |
+| billing_invoices | 500 | 500.0 | 2.54 | 12.46 | 39.19 | 0.0 | {"200":30000} | 49.8/72.9 | 102.6 | 1.7/16.0 | 605 | 116.0 | 12.0->14.7 |
+| marketplace_offers | 50 | 50.0 | 5.0 | 12.82 | 20.61 | 0.0 | {"200":3000} | 16.6/23.9 | 100.3 | 0.3/1.0 | 0 | 40.0 | 19.1->11.4 |
+| marketplace_offers | 200 | 200.0 | 3.81 | 8.45 | 15.45 | 0.0 | {"200":12000} | 51.4/76.8 | 100.5 | 0.8/4.0 | 0 | 50.0 | 10.5->9.4 |
+| marketplace_offers | 500 | 500.0 | 8.43 | 232.75 | 572.76 | 0.0 | {"200":30000} | 152.4/212.2 | 174.3 | 7.4/25.0 | 13996 | 547.0 | 8.8->26.2 |
+| monitoring_alerts | 50 | 50.0 | 2.47 | 40.23 | 110.35 | 0.0 | {"200":3000} | 11.1/42.2 | 109.4 | 0.2/2.0 | 0 | 51.0 | 26.1->20.0 |
+| monitoring_alerts | 200 | 200.0 | 22.63 | 780.27 | 1341.56 | 0.0 | {"200":12000} | 69.3/182.5 | 109.8 | 8.6/25.0 | 3032 | 478.0 | 22.6->41.6 |
+| monitoring_alerts | 500 | 499.9 | 170.09 | 1769.6 | 3733.11 | 0.0 | {"200":30000} | 127.9/209.5 | 167.4 | 15.8/25.0 | 20134 | 2807.0 | 39.6->51.6 |
+| create_offer | 50 | 50.0 | 7.58 | 33.14 | 1260.4 | 0.0 | {"201":3000} | 11.5/58.2 | 155.8 | 0.9/25.0 | 698 | 185.0 | 51.2->21.5 |
+| create_offer | 200 | 200.0 | 6.07 | 12.91 | 22.03 | 0.0 | {"201":12000} | 32.4/46.0 | 102.2 | 1.2/4.0 | 0 | 52.0 | 19.9->10.4 |
+| create_offer | 500 | 499.9 | 6.64 | 607.7 | 1093.28 | 0.0 | {"201":30000} | 75.0/113.8 | 130.4 | 5.8/25.0 | 28569 | 894.0 | 9.9->18.9 |
+Notes on run1:
+ * vms_admin row is from part 2 (new streaming tool); the part-1 vms_admin-50 record was discarded (tooling incident above).
+ * Blow-up points: login 500 rps (CPU, bcrypt; pool pinned 25/25, p50 11.4 s, 29% timeouts); vms_admin 200 rps (85.6 ok/s max, 38% timeouts,
+   pool 25/25, RSS 853 MB: 4000-row unpaginated JSON); billing_usage 200 rps (p95 2.86 s, pool 19.6/25 avg, 24.6k waits; at 500 rps p95 9.4 s):
+   832 rows x metadata json.Unmarshal per request while the rows (and the pool connection) are held, default LIMIT 1000 = 200 KB per response.
+ * monitoring_alerts 200/500 and create_offer/marketplace_offers 500 show pool waits with low server CPU while the host load average rose to 26-52
+   (other workers' builds/tests). A 15 s probe of monitoring_alerts at 500 rps at load 19 (21:39) gave p50 1.96 p95 5.03 p99 9.18 ms, pool max 2,
+   0 waits: these rows are host-contention noise, to be re-checked in run2. health/vms/cluster_nodes/invoices are flat up to 500 rps.
+ * Statement count per request (pg_stat_statements calls / requests): every authenticated request 1 auth lookup (368,393 calls); billing/usage,
+   billing/invoices, create_offer +1 caller-organization lookup (135,040 = 45,040 + 45,000 + 45,000); create_offer = auth + org + node owner +
+   INSERT + re-read by id; login = email->username, user by username, user_two_factor x2, sessions INSERT. No per-row (N+1) queries found.
+
+== pg_stat_statements top 12 by total time (reset 20:47, covers run1) ==
+columns: queryid | calls | total_ms | mean_ms | max_ms | rows/call | blocks/call | statement
+5505046665609188193 | 45844 | 344219 | 7.508 | 96.0 | 4000 | 171 | SELECT id, name, state, node_id, organization_id, cpu_cores, memory_mb, disk_gb, created_at, updated_at FROM vms ORDER BY created_at DESC
+-490823553617447148 | 45040 | 309456 | 6.871 | 187.6 | 832 | 740 | SELECT organization_id, COALESCE(user_id::text,$4), event_type, COALESCE(vm_id::text,$5), COALESCE(job_id::text,$6), COALESCE(source_node_id,$7), COALESCE(target_node_id,$8), quantity, unit, metadata, occurred_at FROM usage_events WHERE occurred_at >= $1 AND occurred_at < $2 AND organization_id = $3 ORDER BY occurred_at DESC LIMIT 
+-5163349889595013411 | 368393 | 51588 | 0.140 | 536.7 | 1 | 6 | SELECT u.updated_at, u.status, s.id FROM users u LEFT JOIN sessions s ON s.user_id = u.id AND s.id = NULLIF($2, $3)::uuid AND s.revoked_at IS NULL AND s.expires_at > NOW() WHERE u.id = $1
+443919295611199415 | 45000 | 41023 | 0.912 | 24.0 | 226 | 33 | SELECT f.id::text, f.operator_organization_id::text, op.display_name, op.status, f.node_id, f.title, f.description, f.tags, f.usd_per_vcpu_hour, f.usd_per_gb_egress, f.usd_per_migration, f.max_vcpus, f.max_memory_mb, f.max_disk_gb, f.status, f.created_at, f.updated_at, COALESCE(rv.avg_rating, $1), COALESCE(rv.cnt, $2) FROM marketplace_
+-5713131813750165406 | 45000 | 28238 | 0.628 | 14.2 | 200 | 171 | SELECT id, name, state, node_id, organization_id, cpu_cores, memory_mb, disk_gb, created_at, updated_at FROM vms WHERE organization_id = $1 ORDER BY created_at DESC
+7850996261566494859 | 45000 | 20195 | 0.449 | 1327.0 | 1 | 10 | INSERT INTO marketplace_offers (operator_organization_id, node_id, title, description, tags, usd_per_vcpu_hour, usd_per_gb_egress, usd_per_migration, max_vcpus, max_memory_mb, max_disk_gb) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id::text
+-7053147059766195164 | 34109 | 9635 | 0.282 | 25.4 | 1 | 24 | INSERT INTO sessions (user_id, refresh_token_hash, ip_address, user_agent, expires_at, created_at, last_accessed_at) VALUES ($1, $2, NULLIF($3, $6)::inet, NULLIF($4, $7), $5, NOW(), NOW()) RETURNING id, created_at, expires_at, last_accessed_at
+-8145413765646766626 | 45000 | 7850 | 0.174 | 1282.3 | 1 | 8 | SELECT f.id::text, f.operator_organization_id::text, op.display_name, op.status, f.node_id, f.title, f.description, f.tags, f.usd_per_vcpu_hour, f.usd_per_gb_egress, f.usd_per_migration, f.max_vcpus, f.max_memory_mb, f.max_disk_gb, f.status, f.created_at, f.updated_at, COALESCE(rv.avg_rating, $2), COALESCE(rv.cnt, $3) FROM marketplace_
+1994337828207694194 | 135040 | 7081 | 0.052 | 29.0 | 1 | 3 | SELECT organization_id FROM users WHERE id = $1
+8061829596908542257 | 45000 | 3254 | 0.072 | 6.4 | 12 | 16 | SELECT id, number, organization_id, period_start, period_end, currency, total_cents, status, COALESCE(payment_provider,$2), COALESCE(payment_reference,$3), COALESCE(payment_url,$4), issued_at, paid_at FROM invoices WHERE $5=$6 AND organization_id = $1 ORDER BY issued_at DESC
+-7331020758567612998 | 34150 | 1881 | 0.055 | 6.8 | 1 | 3 | SELECT id, username, email, password_hash, role, status, created_at, updated_at, organization_id FROM users WHERE username = $1
+5307709498626150552 | 34150 | 1735 | 0.051 | 10.6 | 1 | 3 | SELECT username FROM users WHERE email = $1
+
+== EXPLAIN (ANALYZE, BUFFERS) of the top 10 (statements with real ids; inserts rolled back) ==
+ #1 vms admin list (main.go:1157)            Seq Scan + Sort 4000 rows, 2.9 ms (100k rows: external merge sort on disk, 83 ms)  -> pagination (ApiFinish, open)
+ #2 usage_events list (billing_usage.go:228)  Bitmap Index Scan idx_usage_events_org_time + Bitmap Heap Scan 726 heap blocks, 4.2 ms (2M rows: Index Scan Backward, 12 ms)
+                                               index is right; cost is heap blocks (one org's events scattered) and the 1000-row default page
+ #3 auth lookup (auth_session.go:36)          Nested Loop: users_pkey + sessions_pkey index scans, 0.21 ms, 6 buffers -> fine
+ #4 offers list (marketplace.go:822)          after the write steps: Seq Scan marketplace_offers Rows Removed by Filter 45630, 1422 buffers, 11.3 ms;
+                                               with partial index (created_at DESC) WHERE status='active' (rolled back): Index Scan, 0.67 ms -> requested from Main
+ #5 vms org list (main.go:1159)                Seq Scan Rows Removed 3800, 1.6 ms (100k: 26.2 ms) -> idx_vms_org_created = migration 000026 (DBSchema-3)
+ #6 INSERT marketplace_offers                  0.29 ms insert + FK triggers 0.46/0.77 ms -> fine
+ #7 INSERT sessions                            5.0 ms cold (FK trigger 0.5 ms; mean under load 0.28 ms) -> fine, but sessions grow unbounded (below)
+ #8 offer by id (marketplace.go loadOffer)     Index Scan marketplace_offers_pkey + Seq Scan marketplace_reviews (110 rows) 0.11 ms -> fine now;
+                                               reviews has no index on offer_id: becomes a seq scan per offer read as reviews grow (noted, low)
+ #9 caller organization (billing_usage.go:175) Index Scan users_pkey 0.03 ms -> fine
+ #10 invoices list (billing_invoices.go:444)   Seq Scan invoices 240 rows 0.29 ms -> fine at this size, unpaginated (open, MoneyAuthFix/ApiFinish)
+ #11/#12 users by username / email             Index Scans 0.12 / 0.03 ms -> fine
+DEFECT found from the data: sessions are never capped. After run1: 34,915 live sessions (revoked_at IS NULL) for 300 users, max 436 per user,
+ although AUTH_MAX_SESSIONS_PER_USER=5 (config.go:226 is only used by core/auth's in-memory manager, auth.go:242). -> ApiFinish (message sent).
+Index request sent to Main (DBSchema-3 finished): idx_marketplace_offers_active_created ON marketplace_offers (created_at DESC) WHERE status='active'.
+STATUS: run1 + top-10 plans done | NEXT: soak 15 min, re-seed, run2 after tree settles (+ re-run ws, pg-restart --down, sigterm, deadpeer on the new build)
+
+== Soak (21:43-21:58, run1 build, same server process since 20:46) ==
+$ scripts/perf/seed.sh (re-seed; drops the 45k load offers) ; perfdrill.py tokens ; heavy perfdrill.py soak --minutes 15 --rate 100
+  mix per 100 requests: health 10, vms 20, cluster_nodes 10, billing_usage 10, billing_invoices 10, marketplace_offers 20, monitoring_alerts 15, login 2, create_offer 3
+  90,000 requests: 87,300 x 200 + 2,700 x 201, 0 errors; p50 9.62 p95 37.57 p99 110.17 max 582.7 ms; every minute 5999-6001 ok, 0 err (host load 14.4 -> 42.5)
+  idle before:     goroutines 35, RSS 99.1 MB, pool open 2 / in use 0, pg client backends 2
+  first minute:    goroutines avg 44.8 max 51, RSS avg 101.9 max 107.5 MB, pool in use avg 0.8 max 2, open avg 5.8 max 8, CPU avg 47%
+  last minute:     goroutines avg 43.2 max 47, RSS avg 101.6 max 103.9 MB, pool in use avg 0.8 max 3, open avg 5.5 max 6, CPU avg 54%
+  idle after 20 s: goroutines 35, RSS 101.6 MB, pool in use 0 (6 idle open, closed by DB_CONN_MAX_IDLE_TIME 1m), pg backends 6, pool waits +0
+  RESULT: flat -- no goroutine, memory or connection growth over 15 min.
+STATUS: run1, plans, soak, ws, resilience done; fixes landed by ApiFinish/APIHardening/GoRoot/TenancyFix/MoneyAuthFix/BackupSandbox; migrations 000026, 000027 added
+ | NEXT: wait for the tree to settle (tree fingerprint logged each minute in /tmp/nc-pr-perf/treewatch.log), rebuild, migrate, re-seed, run2 + re-runs
+
+== run2 (queued 22:08) ==
+Owner reports before run2: ApiFinish -- GET /api/vms and /monitoring/vms paged (default 100, max 1000, body {"vms":[...],limit,offset,has_more});
+ invoices/payouts paged (50/500); marketplace lists paged (GoRoot-3); allNodeCapacities reads a heartbeat-fed cache (capacity_cache.go);
+ one 2FA lookup per login; ErrAuthUnavailable -> 503; sessions capped at AUTH_MAX_SESSIONS_PER_USER in sqlCreateSession.
+ Main: migration 000027_marketplace_offers_active_index added. APIHardening-3: bounded bcrypt concurrency (503 + Retry-After when full).
+$ heavy scripts/perf/run-all.sh run2   (new script: stop server, fresh build of the current tree, migrate, seed, load matrix, ws, pg-restart x2, deadpeer, sigterm)
+ 22:18 still waiting for a heavy slot (host load average 83); the omp session crashed at ~22:13 (harness RPC timeout), processes survived.
+STATUS: run1/plans/soak/ws/resilience done | NEXT: run2 (fresh build, starts when the gate admits it), comparison table, cleanup
+
+
+== run2 (heavy scripts/perf/run-all.sh run2; fresh build 22:29 of HEAD 6196a576 + working tree after ApiFinish reported done at 22:10; migration version 27) ==
+== 22:29:28 build at 6196a576 + working tree
+== 22:29:34 migrate
+== 22:29:35 seed
+== 22:29:53 load steps
+22:30:53 run2-login-50: p50=50.58 p95=60.81 p99=71.01 ms err=0.0% thr=50.0 cpu={'avg': 220.8, 'max': 243.3} rss={'avg': 47.5, 'max': 49.3} inuse={'avg': 0.5, 'max': 2.0} waits=0 codes={'200': 3000}
+22:31:58 run2-login-200: p50=103.57 p95=861.98 p99=933.43 ms err=0.0% thr=199.9 cpu={'avg': 1061.0, 'max': 1243.5} rss={'avg': 59.5, 'max': 67.3} inuse={'avg': 5.6, 'max': 25.0} waits=53 codes={'200': 12000}
+22:33:06 run2-login-500: p50=2037.2 p95=2182.17 p99=2232.27 ms err=54.31% thr=220.3 cpu={'avg': 1185.2, 'max': 1355.8} rss={'avg': 117.7, 'max': 122.1} inuse={'avg': 12.4, 'max': 25.0} waits=1840 codes={'200': 13706, '503': 16294}
+22:34:11 run2-health-50: p50=1.31 p95=2.02 p99=3.83 ms err=0.0% thr=50.0 cpu={'avg': 4.3, 'max': 6.6} rss={'avg': 90.5, 'max': 122.1} inuse={'avg': 0.0, 'max': 1.0} waits=0 codes={'200': 3000}
+22:35:16 run2-health-200: p50=1.31 p95=6.82 p99=11.05 ms err=0.0% thr=200.0 cpu={'avg': 14.5, 'max': 18.9} rss={'avg': 69.5, 'max': 84.3} inuse={'avg': 0.4, 'max': 3.0} waits=0 codes={'200': 12000}
+22:36:21 run2-health-500: p50=0.83 p95=6.29 p99=11.02 ms err=0.0% thr=500.0 cpu={'avg': 23.2, 'max': 29.6} rss={'avg': 67.3, 'max': 69.2} inuse={'avg': 0.6, 'max': 4.0} waits=0 codes={'200': 30000}
+22:37:26 run2-vms-50: p50=4.93 p95=7.0 p99=9.45 ms err=0.0% thr=50.0 cpu={'avg': 11.7, 'max': 17.0} rss={'avg': 66.3, 'max': 66.8} inuse={'avg': 0.1, 'max': 1.0} waits=0 codes={'200': 3000}
+22:38:31 run2-vms-200: p50=3.37 p95=6.86 p99=12.99 ms err=0.0% thr=200.0 cpu={'avg': 30.6, 'max': 41.6} rss={'avg': 65.9, 'max': 66.0} inuse={'avg': 0.5, 'max': 2.0} waits=0 codes={'200': 12000}
+22:39:37 run2-vms-500: p50=4.97 p95=18.0 p99=34.33 ms err=0.0% thr=500.0 cpu={'avg': 61.4, 'max': 72.3} rss={'avg': 65.3, 'max': 68.7} inuse={'avg': 2.9, 'max': 11.0} waits=0 codes={'200': 30000}
+22:40:42 run2-vms_admin-50: p50=9.01 p95=20.96 p99=29.13 ms err=0.0% thr=50.0 cpu={'avg': 14.6, 'max': 20.7} rss={'avg': 63.9, 'max': 64.5} inuse={'avg': 0.4, 'max': 1.0} waits=0 codes={'200': 3000}
+22:41:47 run2-vms_admin-200: p50=6.39 p95=15.4 p99=20.68 ms err=0.0% thr=200.0 cpu={'avg': 34.8, 'max': 39.0} rss={'avg': 64.0, 'max': 64.6} inuse={'avg': 1.4, 'max': 3.0} waits=0 codes={'200': 12000}
+22:42:52 run2-vms_admin-500: p50=3.46 p95=16.2 p99=28.09 ms err=0.0% thr=500.0 cpu={'avg': 55.7, 'max': 72.7} rss={'avg': 64.6, 'max': 66.6} inuse={'avg': 2.4, 'max': 9.0} waits=53 codes={'200': 30000}
+22:43:57 run2-cluster_nodes-50: p50=3.14 p95=5.83 p99=9.19 ms err=0.0% thr=50.0 cpu={'avg': 7.4, 'max': 10.5} rss={'avg': 64.7, 'max': 64.7} inuse={'avg': 0.1, 'max': 1.0} waits=0 codes={'200': 3000}
+22:45:02 run2-cluster_nodes-200: p50=3.09 p95=8.78 p99=16.92 ms err=0.0% thr=200.0 cpu={'avg': 26.3, 'max': 38.0} rss={'avg': 65.3, 'max': 65.6} inuse={'avg': 0.6, 'max': 3.0} waits=0 codes={'200': 12000}
+22:46:08 run2-cluster_nodes-500: p50=2.34 p95=7.17 p99=13.57 ms err=0.0% thr=500.0 cpu={'avg': 46.4, 'max': 62.2} rss={'avg': 66.2, 'max': 67.4} inuse={'avg': 1.0, 'max': 6.0} waits=58 codes={'200': 30000}
+22:47:13 run2-billing_usage-50: p50=7.47 p95=14.89 p99=23.03 ms err=0.0% thr=50.0 cpu={'avg': 23.3, 'max': 33.4} rss={'avg': 67.8, 'max': 68.5} inuse={'avg': 0.2, 'max': 1.0} waits=0 codes={'200': 3000}
+22:48:18 run2-billing_usage-200: p50=6.93 p95=16.31 p99=32.82 ms err=0.0% thr=200.0 cpu={'avg': 85.4, 'max': 105.9} rss={'avg': 68.6, 'max': 72.8} inuse={'avg': 1.4, 'max': 6.0} waits=0 codes={'200': 12000}
+22:49:25 run2-billing_usage-500: p50=26.8 p95=3158.25 p99=5034.32 ms err=0.0% thr=488.0 cpu={'avg': 235.5, 'max': 455.0} rss={'avg': 113.0, 'max': 241.0} inuse={'avg': 14.0, 'max': 25.0} waits=35209 codes={'200': 30000}
+22:50:30 run2-billing_invoices-50: p50=7.11 p95=17.82 p99=24.19 ms err=0.0% thr=50.0 cpu={'avg': 12.8, 'max': 18.6} rss={'avg': 97.9, 'max': 167.3} inuse={'avg': 0.5, 'max': 1.0} waits=0 codes={'200': 3000}
+22:51:35 run2-billing_invoices-200: p50=6.25 p95=18.57 p99=38.3 ms err=0.0% thr=200.0 cpu={'avg': 45.2, 'max': 78.4} rss={'avg': 70.9, 'max': 73.3} inuse={'avg': 1.2, 'max': 6.0} waits=0 codes={'200': 12000}
+22:52:40 run2-billing_invoices-500: p50=8.74 p95=62.47 p99=138.4 ms err=0.0% thr=499.9 cpu={'avg': 101.8, 'max': 131.7} rss={'avg': 72.4, 'max': 75.2} inuse={'avg': 5.8, 'max': 25.0} waits=5532 codes={'200': 30000}
+22:53:46 run2-marketplace_offers-50: p50=8.14 p95=13.23 p99=19.02 ms err=0.0% thr=50.0 cpu={'avg': 24.5, 'max': 32.9} rss={'avg': 70.0, 'max': 71.5} inuse={'avg': 0.2, 'max': 2.0} waits=0 codes={'200': 3000}
+22:54:51 run2-marketplace_offers-200: p50=7.42 p95=22.81 p99=36.93 ms err=0.0% thr=200.0 cpu={'avg': 75.7, 'max': 95.2} rss={'avg': 69.7, 'max': 70.9} inuse={'avg': 1.9, 'max': 10.0} waits=0 codes={'200': 12000}
+22:55:56 run2-marketplace_offers-500: p50=4.74 p95=12.66 p99=26.75 ms err=0.0% thr=500.0 cpu={'avg': 135.8, 'max': 166.0} rss={'avg': 70.4, 'max': 77.6} inuse={'avg': 2.4, 'max': 6.0} waits=0 codes={'200': 30000}
+22:57:01 run2-monitoring_alerts-50: p50=3.52 p95=11.16 p99=16.77 ms err=0.0% thr=50.0 cpu={'avg': 7.4, 'max': 11.5} rss={'avg': 69.1, 'max': 69.1} inuse={'avg': 0.2, 'max': 1.0} waits=0 codes={'200': 3000}
+22:58:06 run2-monitoring_alerts-200: p50=2.56 p95=8.34 p99=13.07 ms err=0.0% thr=200.0 cpu={'avg': 16.8, 'max': 24.9} rss={'avg': 69.8, 'max': 70.2} inuse={'avg': 0.6, 'max': 2.0} waits=0 codes={'200': 12000}
+22:59:12 run2-monitoring_alerts-500: p50=1.85 p95=8.18 p99=13.71 ms err=0.0% thr=500.0 cpu={'avg': 28.5, 'max': 37.2} rss={'avg': 70.1, 'max': 70.7} inuse={'avg': 1.2, 'max': 7.0} waits=0 codes={'200': 30000}
+23:00:17 run2-create_offer-50: p50=13.75 p95=28.17 p99=37.83 ms err=0.0% thr=50.0 cpu={'avg': 13.0, 'max': 16.7} rss={'avg': 69.5, 'max': 70.5} inuse={'avg': 0.6, 'max': 2.0} waits=0 codes={'201': 3000}
+23:01:23 run2-create_offer-200: p50=13.12 p95=31.44 p99=46.06 ms err=0.0% thr=200.0 cpu={'avg': 38.3, 'max': 46.8} rss={'avg': 70.6, 'max': 71.4} inuse={'avg': 2.6, 'max': 7.0} waits=0 codes={'201': 12000}
+23:02:29 run2-create_offer-500: p50=8.77 p95=68.57 p99=120.14 ms err=0.0% thr=499.4 cpu={'avg': 90.8, 'max': 120.4} rss={'avg': 73.2, 'max': 76.0} inuse={'avg': 7.1, 'max': 25.0} waits=15906 codes={'201': 29999}
+== 23:02:34 re-seed (drops the offers created by the write step), fresh tokens
+== 23:03:00 websocket
+23:03:28 {"path": "/api/ws/alerts", "opened": 500, "failure_count": 0, "open_seconds": 0.29}
+23:03:28   baseline: goroutines=35.0 rss_mb=71.01171875 ws={}
+23:03:28   held: goroutines=1035.0 rss_mb=73.05859375 ws={'novacron_websocket_connections_active': 500.0}
+23:03:28   after: goroutines=35.0 rss_mb=73.796875 ws={'novacron_websocket_connection_duration_seconds_bucket': 3500.0, 'novacron_websocket_connection_duration_seconds_sum': 5068.053511106996, 'novacron_websocket_connection_duration_seconds_count': 500.0, 'novacron_websocket_connections_active': 0.0}
+23:03:56 {"path": "/api/ws/metrics", "opened": 500, "failure_count": 0, "open_seconds": 0.3}
+23:03:56   baseline: goroutines=35.0 rss_mb=74.05859375 ws={'novacron_websocket_connection_duration_seconds_bucket': 3500.0, 'novacron_websocket_connection_duration_seconds_sum': 5068.053511106996, 'novacron_websocket_connection_duration_seconds_count': 500.0, 'novacron_websocket_connections_active': 0.0}
+23:03:56   held: goroutines=1036.0 rss_mb=77.90234375 ws={'novacron_websocket_connection_duration_seconds_bucket': 3500.0, 'novacron_websocket_connection_duration_seconds_sum': 5068.053511106996, 'novacron_websocket_connection_duration_seconds_count': 500.0, 'novacron_websocket_connections_active': 500.0, 'novacron_websocket_messages_sent_total': 1000.0}
+23:03:56   after: goroutines=35.0 rss_mb=78.0390625 ws={'novacron_websocket_connection_duration_seconds_bucket': 7000.0, 'novacron_websocket_connection_duration_seconds_sum': 10150.898021725996, 'novacron_websocket_connection_duration_seconds_count': 1000.0, 'novacron_websocket_connections_active': 0.0, 'novacron_websocket_messages_sent_total': 1000.0}
+== 23:03:56 postgres restart and 10 s outage under load
+23:04:56 marks={'restart_begin': 20.0, 'restart_returned': 21.55, 'pg_ready': 22.22} error_window=[20, 21] kinds={'503 /api/vms {"error":"authentication temporarily unavailable"}': 38, '503 /api/marketplace/offers {"error":"authentication temporarily unavailable"}': 30, '503 /api/monitoring/alerts {"error":"authentication temporarily unavailable"}': 22, '503 /api/billing/invoices {"error":"authent
+23:04:56   t=20s ok=11 http_err=89 net_err=0 max=1020.6ms
+23:04:56   t=21s ok=28 http_err=72 net_err=0 max=141.6ms
+23:05:56 marks={'restart_begin': 20.0, 'stopped': 20.58, 'restart_returned': 31.07, 'pg_ready': 31.29} error_window=[20, 31] kinds={'503 /api/marketplace/offers {"error":"authentication temporarily unavailable"}': 264, '503 /api/vms {"error":"authentication temporarily unavailable"}': 183, '503 /api/monitoring/alerts {"error":"authentication temporarily unavailable"}': 178, '503 /health {"checks":
+23:05:56   t=20s ok=6 http_err=95 net_err=0 max=5001.6ms
+23:05:56   t=21s ok=0 http_err=100 net_err=0 max=15.0ms
+23:05:56   t=22s ok=0 http_err=99 net_err=0 max=5.8ms
+23:05:56   t=23s ok=0 http_err=100 net_err=0 max=9.9ms
+23:05:56   t=24s ok=0 http_err=101 net_err=0 max=8.0ms
+23:05:56   t=25s ok=0 http_err=99 net_err=0 max=10.6ms
+23:05:56   t=26s ok=0 http_err=100 net_err=0 max=12.2ms
+23:05:56   t=27s ok=0 http_err=100 net_err=0 max=8.2ms
+23:05:56   t=28s ok=0 http_err=101 net_err=0 max=12.8ms
+23:05:56   t=29s ok=0 http_err=99 net_err=0 max=7.4ms
+23:05:56   t=30s ok=0 http_err=100 net_err=0 max=12.3ms
+23:05:56   t=31s ok=87 http_err=14 net_err=0 max=95.2ms
+== 23:05:56 dead peer
+23:06:18 run2-deadpeer-cluster_nodes-20: p50=6.49 p95=4040.59 p99=4840.22 ms err=0.0% thr=20.0 cpu={'avg': 5.3, 'max': 12.3} rss={'avg': 45.0, 'max': 49.7} inuse={'avg': 0.1, 'max': 1.0} waits=53 codes={'200': 400}
+23:06:40 run2-deadpeer-marketplace_offers-20: p50=8.51 p95=19.6 p99=26.23 ms err=0.0% thr=20.0 cpu={'avg': 8.8, 'max': 10.3} rss={'avg': 50.3, 'max': 50.9} inuse={'avg': 0.1, 'max': 1.0} waits=0 codes={'200': 400}
+23:07:02 run2-deadpeer-vms-20: p50=6.98 p95=18.12 p99=24.79 ms err=0.0% thr=20.0 cpu={'avg': 6.0, 'max': 7.3} rss={'avg': 49.9, 'max': 50.4} inuse={'avg': 0.4, 'max': 1.0} waits=0 codes={'200': 400}
+== 23:07:04 SIGTERM with slow requests in flight
+23:07:24 {"marks": {"sigterm": 8.001, "exited": 8.052}, "inflight_at_sigterm": 1, "inflight_completed_with_http_response": 0, "inflight_codes": [0], "inflight_errors": [":18196/health\": dial tcp 0.0.0.0:0->127.0.0.1:18196: connect: connection refused"], "sent_during_drain": 5, "drain_outcomes": {"conn refused": 5}, "sent_after_exit": 1194, "failures_before_sigterm": 5}
+== 23:07:25 done
+
+== run1 vs run2 per endpoint (60 s per step; ok/s = 2xx per second achieved; host shared, load average 8-52 during both runs) ==
+| endpoint | rate | run1 ok/s | run1 p50/p95/p99 ms | run1 err % | run2 ok/s | run2 p50/p95/p99 ms | run2 err % | run2 codes |
+|---|---|---|---|---|---|---|---|---|
+| login | 50 | 50.0 | 53.48/63.73/81.2 | 0.0 | 50.0 | 50.58/60.81/71.01 | 0.0 | {"200":3000} |
+| login | 200 | 199.5 | 62.03/264.53/355.71 | 0.0 | 199.9 | 103.57/861.98/933.43 | 0.0 | {"200":12000} |
+| login | 500 | 206.4 | 11444.69/23295.62/29231.25 | 29.16 | 220.3 | 2037.2/2182.17/2232.27 | 54.31 | {"200":13706,"503":16294} |
+| health | 50 | 50.0 | 1.36/2.36/5.13 | 0.0 | 50.0 | 1.31/2.02/3.83 | 0.0 | {"200":3000} |
+| health | 200 | 200.0 | 1.4/4.35/8.06 | 0.0 | 200.0 | 1.31/6.82/11.05 | 0.0 | {"200":12000} |
+| health | 500 | 500.0 | 0.47/2.61/6.55 | 0.0 | 500.0 | 0.83/6.29/11.02 | 0.0 | {"200":30000} |
+| vms | 50 | 50.0 | 3.94/7.38/12.69 | 0.0 | 50.0 | 4.93/7.0/9.45 | 0.0 | {"200":3000} |
+| vms | 200 | 200.0 | 4.1/11.15/26.42 | 0.0 | 200.0 | 3.37/6.86/12.99 | 0.0 | {"200":12000} |
+| vms | 500 | 499.9 | 4.51/10.64/18.46 | 0.0 | 500.0 | 4.97/18.0/34.33 | 0.0 | {"200":30000} |
+| vms_admin | 50 | 49.7 | 30.92/273.52/1028.19 | 0.0 | 50.0 | 9.01/20.96/29.13 | 0.0 | {"200":3000} |
+| vms_admin | 200 | 85.6 | 12453.17/30002.82/30008.49 | 38.29 | 200.0 | 6.39/15.4/20.68 | 0.0 | {"200":12000} |
+| vms_admin | 500 | 80.9 | 19023.08/30003.45/30008.37 | 51.45 | 500.0 | 3.46/16.2/28.09 | 0.0 | {"200":30000} |
+| cluster_nodes | 50 | 50.0 | 2.97/4.67/6.97 | 0.0 | 50.0 | 3.14/5.83/9.19 | 0.0 | {"200":3000} |
+| cluster_nodes | 200 | 200.0 | 2.05/3.23/4.1 | 0.0 | 200.0 | 3.09/8.78/16.92 | 0.0 | {"200":12000} |
+| cluster_nodes | 500 | 500.0 | 1.79/4.04/6.99 | 0.0 | 500.0 | 2.34/7.17/13.57 | 0.0 | {"200":30000} |
+| billing_usage | 50 | 50.0 | 7.29/12.43/18.5 | 0.0 | 50.0 | 7.47/14.89/23.03 | 0.0 | {"200":3000} |
+| billing_usage | 200 | 196.4 | 300.14/2860.45/4305.49 | 0.0 | 200.0 | 6.93/16.31/32.82 | 0.0 | {"200":12000} |
+| billing_usage | 500 | 468.8 | 1190.33/9367.04/13166.37 | 0.14 | 488.0 | 26.8/3158.25/5034.32 | 0.0 | {"200":30000} |
+| billing_invoices | 50 | 50.0 | 3.45/6.41/8.46 | 0.0 | 50.0 | 7.11/17.82/24.19 | 0.0 | {"200":3000} |
+| billing_invoices | 200 | 200.0 | 3.08/4.95/7.41 | 0.0 | 200.0 | 6.25/18.57/38.3 | 0.0 | {"200":12000} |
+| billing_invoices | 500 | 500.0 | 2.54/12.46/39.19 | 0.0 | 499.9 | 8.74/62.47/138.4 | 0.0 | {"200":30000} |
+| marketplace_offers | 50 | 50.0 | 5.0/12.82/20.61 | 0.0 | 50.0 | 8.14/13.23/19.02 | 0.0 | {"200":3000} |
+| marketplace_offers | 200 | 200.0 | 3.81/8.45/15.45 | 0.0 | 200.0 | 7.42/22.81/36.93 | 0.0 | {"200":12000} |
+| marketplace_offers | 500 | 500.0 | 8.43/232.75/572.76 | 0.0 | 500.0 | 4.74/12.66/26.75 | 0.0 | {"200":30000} |
+| monitoring_alerts | 50 | 50.0 | 2.47/40.23/110.35 | 0.0 | 50.0 | 3.52/11.16/16.77 | 0.0 | {"200":3000} |
+| monitoring_alerts | 200 | 200.0 | 22.63/780.27/1341.56 | 0.0 | 200.0 | 2.56/8.34/13.07 | 0.0 | {"200":12000} |
+| monitoring_alerts | 500 | 499.9 | 170.09/1769.6/3733.11 | 0.0 | 500.0 | 1.85/8.18/13.71 | 0.0 | {"200":30000} |
+| create_offer | 50 | 50.0 | 7.58/33.14/1260.4 | 0.0 | 50.0 | 13.75/28.17/37.83 | 0.0 | {"201":3000} |
+| create_offer | 200 | 200.0 | 6.07/12.91/22.03 | 0.0 | 200.0 | 13.12/31.44/46.06 | 0.0 | {"201":12000} |
+| create_offer | 500 | 499.9 | 6.64/607.7/1093.28 | 0.0 | 499.4 | 8.77/68.57/120.14 | 0.0 | {"201":29999} |
+
+run2 findings:
+ * vms_admin: paged (default 100 rows): 200 rps p95 30003 -> 15.4 ms, 38.3% -> 0% errors, 85.6 -> 200 ok/s; RSS max 853 -> 67 MB.
+ * login 500 rps: bounded bcrypt slots now shed load: 54.3% fast 503 (Retry-After) instead of 29% 30 s client timeouts; p99 29231 -> 2232 ms;
+   RSS max 296 -> 122 MB; served 206 -> 220 ok/s (CPU-bound on bcrypt either way). login 200 rps p95 265 -> 862 ms (more CPU contention on the host;
+   CPU 10.6 cores in both runs; 53 pool waits vs 4141).
+ * billing_usage 200 rps fixed as a side effect of the deadline/pool changes (p95 2860 -> 16 ms), but 500 rps still saturates the pool:
+   p95 3158 ms, p99 5034 ms, 35k waits, 0 errors (default page 1000 rows) -> residual sent to ApiFinish.
+ * monitoring_alerts / marketplace_offers / create_offer 500 rps: run1 tails (p95 1770 / 233 / 608 ms) gone (p95 8 / 13 / 69 ms); run1 tails coincided
+   with host load 26-52 and pool waits; run2 also has the offers partial index (000027) and the capacity cache.
+ * billing_invoices p95 at 500 rps 12 -> 62 ms (host load 35-44 in that step; paged 50 now); others within noise.
+ * Sessions: max 5 live sessions per user after run2 (run1: 436) -> cap enforced; sessions INSERT is now a CTE that evicts (mean 0.81 ms).
+ * Offers browse plan: Index Scan using idx_marketplace_offers_active_created, 0.19 ms (run1: Seq Scan, Rows Removed 45630, 11.3 ms).
+ * WebSocket: 500 x /api/ws/alerts and 500 x /api/ws/metrics: 0 failures, goroutines 35 -> 1035/1036 -> 35; duration histogram now records lifetime
+   (sum 5068 s / 500 connections = 10.1 s, matching the 10 s hold; run1 recorded 0.21 s).
+ * Postgres restart (1.6 s): 161 x 503 in seconds 20-21, 0 transport errors, request after the drill 200, no server restart.
+   10 s outage: 1108 x 503 in seconds 20-31 only, all "authentication temporarily unavailable" incl. 21 logins (run1: 21 x 401 "invalid credentials"),
+   /health 503 "database unreachable"; max latency 5001.6 ms (connect_timeout=5 now bounds the stalled call; run1: one request hung 20 s); 0 transport errors.
+ * Dead peer: marketplace_offers p95 1153 -> 19.6 ms (capacity cache); cluster_nodes p95 5013 -> 4041 ms: requests during the first shared probe after
+   start still wait for the 5 s peer timeout (p50 6.5 ms) -> residual sent to ApiFinish.
+ * SIGTERM: process exit 51 ms after the signal, no slow request in flight (all ms-fast); 5 requests during drain refused (SHUTDOWN_DRAIN_DELAY default 0).
+   The in-flight drain itself was proven in run1 (12/12 slow requests completed).
+ * pg_stat_statements run2 top by total time: usage_events list (46,156 calls, mean 3.17 ms), vms admin paged (1.32 ms, was 7.5 ms), offers list (0.90 ms),
+   auth lookup (372,353 calls, 0.07 ms), sessions CTE (0.81 ms), vms org list (0.43 ms, was 0.63 ms; uses 000026).
+Residual open items (sent): ApiFinish -- billing/usage default page 1000 saturates pool at 500 rps; cold capacity cache blocks on a dead peer.
+
+== Cleanup ==
+scripts/perf/server.sh stop; kill treewatch; docker rm -f nc-pr-perf-pg; rm -rf /tmp/nc-pr-perf (see final lines below)
+23:08 cleanup: server stopped (SIGTERM), treewatch killed, nc-pr-perf-pg removed, /tmp/nc-pr-perf removed; ports 18196/18197/15446 free.
+
+== run3: re-measure of the two residuals after ApiFinish's fixes (2026-12-06 00:18 fresh build, includes the 23:40 capacity-cache regression fix) ==
+$ docker run nc-pr-perf-pg ...; migrate up (version 27); scripts/perf/seed.sh; scripts/perf/server.sh build/start; perfdrill.py tokens
+$ perfdrill.py load --tag run3 --endpoints billing_usage --rates 200 500
+  billing_usage 200: p50 2.95 p95 4.71 p99 6.69 ms, 0 err, 200 ok/s, pool in-use max 1, 0 waits   (run2: p95 16.3 ms)
+  billing_usage 500: p50 2.68 p95 4.63 p99 7.34 ms, 0 err, 500 ok/s, pool in-use max 3, 0 waits   (run2: p95 3158 ms, 35k waits; run1: p95 9367 ms)
+$ NOVACRON_PEERS=deadpeer=192.0.2.1:18196 server.sh start; perfdrill.py load --tag run3-deadpeer --endpoints cluster_nodes marketplace_offers --rates 20 --duration 20
+  cluster_nodes (cold cache, dead peer): p50 3.3 p95 5.04 p99 7.03 ms, 0 err   (run2: p95 4041 ms; run1: p95 5013 ms)
+  marketplace_offers:                    p50 6.83 p95 22.4 p99 35.1 ms, 0 err   (run1: p95 1153 ms)
+  RESULT: both residuals closed. (The cold-cache change first broke 2 cross-arch tests reported by SecFinish; ApiFinish restored blocking probes
+  for placement/migration/transfer/order decisions; this build includes that fix.)
+$ server.sh stop; docker rm -f nc-pr-perf-pg; rm -rf /tmp/nc-pr-perf -> cleaned 00:21; nothing of mine left running.
+STATUS: DONE -- run1, run2, run3 (residuals), plans, soak, ws, resilience, dead peer; all defects sent and fixed or recorded | NEXT: none

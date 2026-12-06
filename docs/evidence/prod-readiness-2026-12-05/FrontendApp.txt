@@ -1,0 +1,144 @@
+# FrontendApp evidence (worker FrontendApp-3, resume of earlier partial work) - 2026-12-06T01:56:46Z
+Plan: theme tokens (bare HSL channels, one convention), Radix React-19 ref warning, npm audit, all 37 Jest files,
+tsc/lint/build, per-route browser check (light/dark, 1440/390), sdk/typescript ci/test/tsc/audit/pack.
+
+## Milestone 1: tokens + dead code
+- design-tokens.css: every --color-* is bare HSL channels; dark theme selector .dark (next-themes attribute=class).
+- globals.css bridge: :root + .dark (was [data-theme=dark], never set); contrast-checked pairs.
+- tailwind.config.js: colours 'hsl(var(--x) / <alpha-value>)'.
+- theme-provider.tsx: next-themes 0.4 exports ThemeProviderProps from root (dist/types path gone).
+- npx tsc --noEmit -> rc=0 (before deletions)
+- npm run lint -> 1 error (duplicate next-themes import, fixed), 313 warnings, 20 react-hooks/exhaustive-deps
+- Reachability scan (/tmp script: import graph from src/app page/layout/error entries + all test files):
+  67 files reachable from neither app routes nor tests; git grep outside frontend/src: no references. Deleted (24,494 lines):
+    src/app/core/vms/fetchAction.ts
+    src/app/dashboard/unified-dashboard.tsx
+    src/components/admin/AdminMetrics.tsx
+    src/components/admin/AuditLogs.tsx
+    src/components/admin/DatabaseEditor.tsx
+    src/components/admin/RealTimeDashboard.tsx
+    src/components/admin/SecurityDashboard.tsx
+    src/components/admin/SystemConfiguration.tsx
+    src/components/admin/UserManagement.tsx
+    src/components/auth/LoginForm.tsx
+    src/components/auth/PermissionGate.tsx
+    src/components/auth/ProtectedRoute.tsx
+    src/components/auth/RBACProvider.tsx
+    src/components/auth/RegisterForm.tsx
+    src/components/auth/RoleSelector.tsx
+    src/components/auth/UserProfile.tsx
+    src/components/dashboard/charts.tsx
+    src/components/dashboard/execution-statistics.tsx
+    src/components/dashboard/execution-timeline.tsx
+    src/components/dashboard/metrics-card.tsx
+    src/components/dashboard/node-list.tsx
+    src/components/dashboard/os-selector.tsx
+    src/components/dashboard/system-status.tsx
+    src/components/dashboard/vm-list.tsx
+    src/components/flows/BackupRecoveryFlow.tsx
+    src/components/flows/MigrationWorkflow.tsx
+    src/components/flows/MobileAppControls.tsx
+    src/components/flows/PerformanceOptimizationFlow.tsx
+    src/components/flows/UserSelfServicePortal.tsx
+    src/components/flows/VMLifecycleFlow.tsx
+    src/components/flows/index.ts
+    src/components/migration/migration-card.tsx
+    src/components/mobile/MobileAdmin.tsx
+    src/components/mobile/MobileResponsiveAdmin.tsx
+    src/components/monitoring/BandwidthMonitoringDashboard.tsx
+    src/components/monitoring/MetricsCard.tsx
+    src/components/monitoring/OptimizedComponents.tsx
+    src/components/monitoring/PerformancePredictionDashboard.tsx
+    src/components/monitoring/RealTimeMonitoringDashboard.tsx
+    src/components/monitoring/VMStatusGrid.tsx
+    src/components/network/NetworkConfigurationPanel.tsx
+    src/components/protected-route.tsx
+    src/components/ui/accessibility.tsx
+    src/components/ui/advanced-form.tsx
+    src/components/ui/avatar.tsx
+    src/components/ui/breadcrumb.tsx
+    src/components/ui/keyboard-shortcuts.tsx
+    src/components/ui/layout.tsx
+    src/components/ui/responsive-table.tsx
+    src/components/ui/separator.tsx
+    src/components/ui/sheet.tsx
+    src/components/ui/slider.tsx
+    src/components/ui/step-indicator.tsx
+    src/components/ui/typography.tsx
+    src/components/ui/wizard.tsx
+    src/components/vm/VMCreateDialog.tsx
+    src/components/vm/VMDetailsCard.tsx
+    src/components/vm/VMMigrationDialog.tsx
+    src/components/vm/VMOperationsDashboard.tsx
+    src/hooks/useAPI.ts
+    src/hooks/usePermissions.ts
+    src/lib/api/api-client.ts
+    src/lib/api/hooks/useApi.ts
+    src/lib/api/users.ts
+    src/lib/auth-context.tsx
+    src/lib/ws/client.ts
+    src/lib/ws/useAdminWebSocket.ts
+
+## Milestone 2: hook-deps, security fixes F1/F6/F7, contract follow-ups (code + unit tests)
+- react-hooks/exhaustive-deps real bugs fixed: network page reload keyed on VM ids (was vms.length);
+  users page loadUsers useCallback; RegistrationWizard debounce memoised (was re-created per render,
+  so every keystroke fired a request) and fake "contains 'taken'" fallback removed; TwoFactorSettings;
+  useWebSocket honours `queue` changes; usePerformance.useRenderPerformance deleted (setState in an
+  effect without deps = render loop; unused). AlertCorrelation/ResourceTreemap pure helpers hoisted.
+- F1: lib/auth.ts safeRedirectPath + resolvePostLoginPath only accept same-origin paths; OAuth state
+  (32 random bytes, sessionStorage, single use) carried inside redirect_to and checked by the callback;
+  callback clears the fragment, refuses without state, storeOAuthCallbackSession replaces (drops old
+  refresh token). Tests: __tests__/lib/auth-redirect.test.ts, __tests__/app/auth/github-callback-page.test.tsx,
+  login-page test (state passed). jest run: 5 suites / 41 tests passed.
+- F6: src/middleware.ts per-request nonce CSP (script-src 'self' 'nonce-…' 'strict-dynamic', connect-src
+  self + NEXT_PUBLIC_API_URL/WS origins, frame-ancestors 'none', object-src 'none'); layout passes nonce to
+  next-themes; next.config headers(): X-Frame-Options DENY, nosniff, Referrer-Policy, Permissions-Policy, COOP.
+  Test __tests__/lib/middleware-csp.test.ts (node env): 5 passed.
+- F7: images.remotePatterns [] (was hostname '**').
+- next.config.js: removed invalid Next 15 keys (swcMinify, experimental.isrMemoryCacheSize, runtimeEnv),
+  Date.now build id, ignoreBuildErrors/ignoreDuringBuilds now false.
+- 2FA setup page: server returns qr_code_url/manual_entry_key (not qr_code); page now fetches the PNG from
+  GET /api/auth/2fa/qr and shows an error state; removed demo fallback that sent a fixed secret to api.qrserver.com.
+- Contract follow-ups: DeployDialog image Select (GET /api/images?node_id=) with loading/empty/error states,
+  test __tests__/components/marketplace/DeployDialog.test.tsx (4 passed); lib/roles.ts role helpers;
+  VM list/detail actions shown only for operator+ (detail page used a dead localStorage 'coreRole' toggle so
+  actions were always disabled); fabric job submit admin-only, cancel operator+; apiPost surfaces {"error"}
+  messages (403 text); register 403 "registration is disabled" explained; desktop "Sign out" (DesktopSidebar
+  + dashboard header); theme toggle buttons got accessible names. lib/api/admin.ts database section removed.
+
+## Milestone 3: sdk/typescript
+- dropped uuid (moderate advisory) for node:crypto randomUUID; ws ^8.23.1 (high advisory fixed);
+  package.json "files": ["dist"] + prepack build (pack previously shipped src/tests and no dist).
+- npm ci rc=0; jest 3 suites / 36 tests passed; npx tsc --noEmit rc=0; npm audit --omit=dev: found 0 vulnerabilities;
+  npm pack --dry-run: 16 files, dist/*.js/.d.ts/.map + package.json.
+- frontend: lib/api.ts deleted (only verifyEmail/resend used, moved to authService); lib/api/client.ts trimmed to
+  ApiClient + apiGet/apiPost (44 unused legacy exports hitting non-served routes removed), token read per request,
+  X-Role header removed (not in server CORS allow-list -> cross-origin preflight failed on /vms, per E2EBrowser-3);
+  lib/api/hooks/useAdmin.ts deleted; /admin/vms and /admin/security now redirect to /admin (mock data, non-served
+  routes); lib/api/admin.ts users only, User type matches server (uuid id, status enum; page showed every user inactive).
+- npx tsc --noEmit rc=0 after these edits.
+
+## Milestone 4: final gates (after last edit)
+- npm audit fix (overrides next>postcss ^8.5.34): npm audit --omit=dev -> found 0 vulnerabilities (sharp 0.35.6, postcss 8.5.34, nanoid 3.3.20, source-map-js 1.3.0)
+- removed e2e scripts + jest-puppeteer, puppeteer, jest-html-reporter (E2EBrowser-3 request)
+- npm run build rc=0 (35 routes + middleware); npx tsc --noEmit rc=0; npm run lint rc=0, 0 errors, 129 warnings (no-explicit-any 74, testing-library 42, non-null 10, console 2; no hook-deps left)
+- jest --coverage=false: Test Suites 42 passed/42, Tests 183 passed/183
+- next start :18392: headers X-Frame-Options DENY, nosniff, Referrer-Policy, Permissions-Policy, COOP, nonce CSP present; 25 inline scripts carry the nonce
+- /_next/image?url=https://example.com/x.png -> 400 "url" parameter is not allowed (F7)
+- browser (headless WebKit): /auth/github/callback#...redirect_to=javascript:... and redirect_to=//evil.example -> ends at http://127.0.0.1:18392/auth/login, window.__pwned null, title unchanged, novacron_token null (F1)
+- browser: /auth/login, /auth/forgot-password primary button light rgb(36,99,235)/white 5.17:1, dark rgb(97,166,250)/rgb(18,21,28) 7.26:1; focus ring = primary colour with 2px background offset; scrollWidth<=innerWidth at 1440 and 390 after fixing w-screen overflow (was 422>390) on 5 auth pages
+- NOT RUN: authenticated route pass with live api-server (go build of api-server failed in this env: 'could not import crypto/hmac (open : no such file or directory)' under heavy-slot contention)
+
+## Milestone 5: Main follow-ups
+- 2FA step-up: lib/auth.ts disable2FA/generateBackupCodes send {password, code, is_backup_code}; getBackupCodesRemaining (GET);
+  status reads backup_codes_remaining; setup2FA accepts step-up. TwoFactorSettings: password+code dialog (backup-code toggle),
+  server message shown in the dialog. Tests: components/auth/TwoFactorSettings.test.tsx (3 passed), auth-phase3 (5 passed).
+- fabric: addr/vm_count optional; test with stripped payload passes (fabric-page 7/7).
+- output 'standalone' + outputFileTracingRoot; docker/frontend.Dockerfile copies .next/standalone, .next/static, public, CMD node server.js.
+  heavy docker build rc=0; image 332MB (was 1.25 GB per ComposeStack); run: /auth/login 200, CSP nonce header present, uid 1000, health=healthy.
+- live: postgres migrated to 26, seeds 01+02; api-server built (go build rc=0) on :18198 (assigned :18197 is held by PerfDrills' api-server);
+  standalone frontend :18392 built with NEXT_PUBLIC_API_URL. Headless WebKit, admin and viewer1: all 34 routes rendered, no error boundary;
+  admin-only/redirect routes behave (viewer /admin* renders the guard state, auth pages redirect as designed).
+  Console/failed-request capture via tab.console()/tab.requests() returned no entries: zero-error claim NOT verified.
+- NOT RUN: light/dark x 1440/390 matrix on authenticated acceptance routes; next dev React-19 element.ref check (budget exhausted).
+STATUS: follow-ups 1-3 done and tested; 4 partially (render pass only) | NEXT: matrix + next dev ref-warning check

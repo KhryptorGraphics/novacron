@@ -13,10 +13,10 @@ the canonical binary never imports; see [Limitations](#limitations).
 
 ## Quickstart — one node
 
-Prerequisites: Go (root `go.mod` requires `go 1.25.0`), a reachable PostgreSQL,
-and the arch-matched `qemu-system-*` binary on `PATH` for real VMs
-(`defaultQEMUBinary()` in `backend/core/vm/`: `qemu-system-x86_64` on amd64,
-`qemu-system-aarch64` on arm64).
+Prerequisites: Go 1.26 or newer (every `go.mod` declares `go 1.26.0`; CI builds
+with 1.27.4), a reachable PostgreSQL, and the arch-matched `qemu-system-*`
+binary on `PATH` for real VMs (`defaultQEMUBinary()` in `backend/core/vm/`:
+`qemu-system-x86_64` on amd64, `qemu-system-aarch64` on arm64).
 
 ```bash
 # 1. Build the canonical server (entrypoint: backend/cmd/api-server)
@@ -32,7 +32,7 @@ export AUTH_SECRET="$(openssl rand -hex 32)"   # required; the default and secre
 export STORAGE_PATH=/srv/novacron/vms          # VM runtime/disk root
 export NOVACRON_MIGRATION_SECRET="$(openssl rand -hex 32)"   # node-to-node RPC + cluster join; unset = fail closed
 export NOVACRON_NODE_ID=node-a
-./bin/novacron-api   # HTTP on API_PORT (8090), WebSocket on WS_PORT (8091)
+./bin/novacron-api   # REST and WebSocket on API_PORT (8090)
 ```
 
 `DB_URL`, `AUTH_SECRET` and `STORAGE_PATH` are read by `backend/pkg/config`
@@ -66,30 +66,44 @@ turns SKIP into failure — that is how CI runs it (`.github/workflows/ci.yml`).
   migration destinations.
 - **Auth and access control** — `backend/core/auth/` (JWT, bcrypt, TOTP 2FA)
   and `backend/api/security/` (Postgres-backed RBAC).
-- **Schema** — `database/migrations/` (through `000022_vm_backups`), applied
-  with `database/scripts/migrate.sh`.
-- **User surfaces** — `cli/` (`novacron fabric nodes|jobs|transfers|usage`),
-  `sdk/typescript/` (`FabricClient`), `frontend/` (the `/fabric` page).
+- **Schema** — `database/migrations/` (through `000027`), applied with
+  `database/scripts/migrate.sh`. The server refuses to start on an older
+  schema.
+- **User surfaces** — `frontend/` (Next.js; dashboard, VMs, fabric, billing,
+  marketplace, admin), `cli/` (`novacron vm|fabric|marketplace|backup ...`),
+  and SDKs in `sdk/go`, `sdk/python` and `sdk/typescript`.
+
+## Production
+
+- **Single host, containers:** `docker-compose.yml` runs Postgres, a one-shot
+  migration, the api-server, the frontend, nginx (TLS on 443) and loopback-only
+  Prometheus/Grafana; `--profile ai` adds the AI engine and Redis. Copy
+  `.env.production.example` to `.env.production`, fill every secret
+  (`openssl rand -hex 32`), then `make prod-config` and `make prod-up`.
+- **Fabric nodes on hosts:** `deploy/README.md` covers `install-node.sh`
+  (systemd units, TLS between nodes by default), joining, draining, upgrade,
+  rollback and backup/restore.
+- Container images are published by `.github/workflows/release.yml` on a tag
+  (`novacron-api`, `novacron-frontend`, `novacron-migrate`).
 
 ## Development
 
-Canonical gates (run from the repo root unless noted):
+CI (`.github/workflows/ci.yml`) is the gate: the root module under `-race`
+against Postgres and stripe-mock, the full `backend/core` short census (with
+ONNX Runtime) on x86 and arm64, the frontend (type-check, the full Jest suite,
+lint, build), the CLI and SDKs, the AI engine's pytest, the three images, the
+compose files, an x86 cirros boot and the two-node fabric acceptance harness.
+Locally:
 
 ```bash
-cd backend/core && go build ./... && go vet ./...
-cd backend/core && go test -short -race ./vm/    # KVM driver + migration logic
-go test -short ./backend/cmd/api-server/ ./backend/api/graphql/ ./backend/api/security/ \
-  ./backend/api/websocket/ ./backend/pkg/config/   # canonical root test set
-bash scripts/fabric/two-node-fabric-test.sh        # live two-node acceptance
+go build ./... && go vet ./... && go test -race ./...        # root module (set FABRIC_PG*, STRIPE_MOCK_URL for the DB/Stripe tests)
+cd backend/core && go vet ./... && go test -short ./...      # core library census
+cd frontend && npx tsc --noEmit && npm test && npm run lint && npm run build
+sudo bash scripts/fabric/two-node-fabric-test.sh             # live two-node acceptance
 ```
 
 The two-node harness needs root for namespace/veth work and real qemu; run it
-when nothing else on the host is using it. `cd backend/core && go build ./...`
-plus the root set is what `STATUS.md` calls the G0 gate. Last recorded runs
-(STATUS.md, 2026-09-20/21): the harness passed 12/12 with 0 SKIP, including
-usage metering from real cross-node transfers; on a `tc tbf 50mbit` link,
-compression took one RAM-dominant migration from 57.9 s / 345 MiB to 26.7 s /
-156 MiB — STATUS.md does not generalize that to small or incompressible guests.
+when nothing else on the host is using it. `STATUS.md` records the latest runs.
 
 ## Limitations
 
@@ -139,7 +153,7 @@ state record and supersedes `docs/archive/**` (fabricated figures; do not cite).
   /api/vms/{id}/backups` copies a KVM guest's disk with `qemu-img convert`
   while the guest is paused, into `NOVACRON_BACKUP_PATH` (default
   `<STORAGE_PATH>/backups`); a restore creates a new VM only on the node that
-  holds the file. `backend/core/backup` is not on the server path.
+  holds the file.
 - **Federation and multi-cloud are not built.** `backend/core/federation` and
   `backend/core/multicloud` compile but no import path reaches them from
   `api-server`, because their cloud provider calls cannot be verified without

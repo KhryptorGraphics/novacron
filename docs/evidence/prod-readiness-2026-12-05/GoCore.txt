@@ -1,0 +1,81 @@
+GoCore evidence transcript — backend/core/** (excl. network/, vm/driver_process*.go, VMConfig sandbox fields)
+Worker: GoCore-3, 2026-12-05. Go: go1.27.4 (/snap/go/current/bin). Containers: nc-pr-core-pg 127.0.0.1:15449, nc-pr-core-redis 127.0.0.1:16379, nc-pr-core-nats 127.0.0.1:14222. Temp /tmp/nc-pr-core.
+
+PLAN
+1. driver_kvm_migrate.go partial edit (deferred-incoming QMP dial error now carries qemu stderr tail) — verify build + migrate tests.
+2. Core module: go build/vet -p 4 ./...; go test -short -race over non-network pkgs; non-short run -timeout 90m.
+3. Nested modules: backup, backup/providers, initialization, neuromorphic, orchestration, quotas — same census.
+4. TestKVMDriverEnhancedMinimal -> t.TempDir() (novacron-c7ox).
+5. Gated tests (t.Skip) inventory; run satisfiable ones with KVM/qemu-img/bwrap/Redis/Postgres/NATS.
+6. govulncheck per module.
+7. Race without -short for vm, auth, consensus, migration, scheduler, monitoring, storage, federation.
+8. scheduler HTTPAIProvider contract repair requested by PythonCensus-3 (paths -> ai-engine /api/v1 routes, X-API-Key).
+
+LOG
+- driver_kvm_migrate.go diff (1 line): completeDeferredIncoming QMP dial error appends tailQEMUStderr(d.runtimeDir(dest)); runtimeDir == launchVM cmd.Dir where qemu-stderr.log is written -> correct, kept.
+- vm/vm_lifecycle_minimal_test.go: TestKVMDriverEnhancedMinimal now uses newKVMDriverEnhanced("", t.TempDir(), 3s), LookPath probes for qemu-img and qemu-system-<arch>.
+
+STATUS: plan written, edits to vm_lifecycle_minimal_test.go done | NEXT: build/vet census, tests, scheduler AI contract, govulncheck
+
+[core] go build -p 4 ./... (backend/core) -> rc=0
+[core] go vet -p 4 ./... (backend/core, before later edits) -> rc=0
+[scheduler] HTTPAIProvider contract repair (PythonCensus-3 request): new scheduler/ai_http_provider.go; DetectAnomalies -> POST /api/v1/anomaly/detect, GetScalingRecommendations -> POST /api/v1/resource/optimize-single?objective=balanced, 5 others ErrAICapabilityUnsupported w/o HTTP; 4xx/503 not retried; AISchedulerConfig.APIKey -> X-API-Key.
+  go test -race -count=1 -run 'HTTPAIProvider|SafeAIProviderFallsBack' ./scheduler/ -> ok
+[migration] HTTPMigrationAIProvider: all 11 methods ErrMigrationAICapabilityUnsupported, no HTTP (removed panicking type assertions); default endpoint 8000 -> 8093.
+  go test -race -run 'HTTPMigrationAIProvider|SafeMigrationAIProviderFallsBackFromUnsupported' ./migration/ -> ok
+[vm CRITICAL migration URI] vm/migration_uri.go + enforcement in migrateVM, migrateWithStats, migrateBlockWithStats, StartIncomingWithDisk, StartIncomingBlock, completeDeferredIncoming.
+  go test -race -run 'TestValidateMigrationURITable|TestValidateNBDMirrorTargetTable|TestMigrateVMRejectsNonTCPURIBeforeDriver|TestKVMDriverMigrationEntryPointsRejectBadURIs|TestMigrateVM_ConcurrentSameVMRejected' ./vm/ -> 5 PASS
+[vm CRITICAL image source] vm/disk_image_source.go; createDiskImage inspects (qemu-img info -U) and converts with -f <fmt>; CloudInitISO + incoming DiskPath validated.
+  go test -race -run 'TestCreateDiskImageSourceContract|TestKVMCreateRejectsUnsafeCloudInitISO|TestKVMDriverEnhancedMinimal|TestKVMCreateRollback' ./vm/ -> 4 PASS (13 subtests)
+[vm] TestHGCIncomingNeverAutoAccepts + TestH71SmallRawImageRootBlockNode FAILED: dest qemu "-vnc :4: Failed to find an available port" — waitQMPUp accepted a bare connect/greeting before VNC bind, so dest probed the src's display. Fix: waitQMPUp requires qmp_capabilities reply.
+  go test -count=5 -race -run 'TestHGCIncomingNeverAutoAccepts|TestH71SmallRawImageRootBlockNode|TestSV9RoundTripBlockMigration' ./vm/ -> ok (23.1s)
+  KVM real-qemu set (migration, hotplug, numa, qemu-exit, minimal) -> ok; cirros-based tests SKIP (no image yet)
+
+STATUS: critical URI+image layers done; scheduler/migration AI contracts done; build+vet clean | NEXT: LD1 (NBD/incoming bind to fabric addr), M8 netutil PeerHTTPClient timeouts, go mod tidy core, cirros image for gated tests, full -short -race census, non-short census, nested modules, govulncheck
+
+[vm LD1] NBD export: nbd-server-start binds advertiseHost (not 0.0.0.0) with max-connections=1 (QEMU has no per-IP NBD filter; only TLS x509 authz, not provisioned). IncomingMigrationRequest.AdvertiseHost now sent in shared mode too; APIHardening-3 changed main.go incoming uri to tcp:<AdvertiseHost>:port + 400 on validation.
+  go test -race -run 'TestBlockMigrationNBDExportBoundToAdvertisedHostSingleClient|TestHGCIncoming|TestH71|TestSV9' ./vm/ -> 4 PASS; mutation (max-connections 0) -> test FAILS as expected, restored.
+[netutil M8] PeerHTTPClient: dial 10s, keepalive 30s, TLS handshake 10s, response header 10m, idle 90s, no Client.Timeout, in both CA/no-CA modes.
+  go test -race ./netutil/ -> ok (TestPeerHTTPClientTimeoutsInEveryMode, TestPeerHTTPClientStreamsLongBodies)
+[vm VNC] (DeployArtifacts-3 report) -vnc :N listened on 0.0.0.0 unauthenticated -> -vnc 127.0.0.1:N.
+  go test -race -run 'TestBuildQEMUArgsVNCLoopbackOnly|TestKVMVNCListensOnLoopbackOnlyRealQEMU' ./vm/ -> PASS
+[vm cirros] downloaded cirros-0.6.2-x86_64-disk.img to ~/novacron-run/images (md5 c8fc807773e5354afe61636071771906 matches upstream MD5SUMS)
+  cirros-gated KVM tests -> ok: TestLiveMigrationLocalhostCutover, TestLiveMigrationRollbackOnDestFailure, TestBlockMigrationLocalhostCutover, TestCPUHotplugRealQMP, TestMemHotplugRealQMP, TestNUMATwoNodeBoot, TestConfigureCPUPinningRealVCPU, TestIOThreadPinningRealQMP, TestManagerRestartReadoptsRunningVM, TestNUMAPersistRealBootAfterReload PASS; TestCreateRollsBackOnDiskExhaustion SKIP (needs passwordless sudo for tmpfs)
+[core go.mod] go mod tidy: drops neuromorphic + pkg/logger requires and ~170 unused requirements (go.mod 225 lines changed, go.sum -2400). Backups /tmp/nc-pr-core/go.mod.bak. Build check running.
+
+STATUS: criticals + LD1 + M8 + VNC done | NEXT: core/root build after tidy, full -short -race census, non-short census, nested modules, govulncheck
+
+[core go.mod tidy] core go build -> rc=0 after tidy. Root `go build ./...` rc=1: plugins/kubernetes/operator.go needs github.com/novacron/dwcp-sdk-go (pre-existing at HEAD, tracked file untouched, not GoCore area); root `go build ./backend/...` -> rc=0.
+[vm Snapshot] (BackupSandbox-3 report) KVM Snapshot of a running VM ran qemu-img on a write-locked disk -> now QMP blockdev-snapshot-internal-sync when running.
+  go test -race -run TestKVMIntegration ./vm/ -> PASS (KVMSnapshot/SnapshotCreation)
+[vm suite] TestHypervisorTestSuite had an unconditional t.Skip (fixed VM ID reuse) -> hypervisor_test_suite.go freshConfig() per case; capability skips now skip only that subtest. go test -race -run TestHypervisorTestSuite ./vm/ -> PASS (8 subtests)
+[storage race] (GoSatellites-3 report) tiering.go evaluateVolumeForTiering read live stats after RUnlock -> evaluates a copy taken under lock.
+  go test -race -count=5 ./backend/tests/comprehensive/storage/ (root) -> ok; go test -race -count=3 ./storage/ (core) -> ok
+[census -short -race non-network, core] 20 ok, 1 FAIL: cmd/novacron TestVMManagerCreateUbuntu2404VMUsesBaseImageAndCloudInitISO (fake qemu did not speak QMP; fake qemu-img bypassed by FixedPath). Test updated (fake qemu answers greeting+qmp_capabilities; disk checked with real qemu-img).
+  go test -race -count=3 ./cmd/novacron/ -> ok
+[auth gated] NOVACRON_TEST_DB_URL=<pg 15449, migrated to 25> go test -run Postgres ./auth/ -> 6 FAIL (users.is_active absent from schema) — auth owned by MoneyAuthFix, reported; not fixed.
+[nested] backup, backup/providers, initialization: build/vet/-short -race ok.
+[klauspost] go get github.com/klauspost/compress@v1.20.2 (GO-2026-6865, GoRoot-3 request) -> bumps core go directive 1.24.0 -> 1.25 (dependency requires it), toolchain line removed.
+
+STATUS: all fixes in; short-race census core green after test fix | NEXT: govulncheck core + build/vet after bump (running), nested modules remainder, non-short run
+
+[govulncheck core, before bumps] build OK, vet OK; "Your code is affected by 28 vulnerabilities from 11 modules": otel 1.38 (->1.47), otel/sdk, otel/trace, otlptrace(http) (->1.45+), x/net 0.46 (->0.60), x/crypto 0.43 (->0.56), x/text 0.30 (->0.39), grpc 1.75.1 (->1.83.1), go-jose/v4 4.1.1 (->4.1.4), aws s3 1.90.2 (->1.97.3) + eventstream 1.7.3 (->1.7.8). Full text /tmp/nc-pr-core/vuln-core.txt.
+[core deps] go get all fixed versions + go mod tidy (go directive stays 1.25). Rebuild/vet/govulncheck/-short -race census re-running (heavy slot queue).
+
+STATUS: all code fixes done; dependency bumps applied | NEXT: confirm build/vet/vuln/short-race after bumps; nested neuromorphic/orchestration/quotas census + govulncheck; non-short run not yet done
+
+[govulncheck core after bumps] s3 1.97.3, eventstream 1.7.8, go-jose 4.1.4, grpc 1.83.1, otel/sdk/otlptrace 1.46.0, x/net 0.58, x/crypto 0.55, x/text 0.40, klauspost 1.20.2; go directive kept 1.25.0. "Your code is affected by 9 vulnerabilities from 4 modules" (was 28 from 11): remaining otel/otel-sdk/otel-trace (fix 1.47.0), x/net (fix 0.60.0), x/crypto (fix 0.56.0) all require go 1.26.0 -> NOT taken (parent decision).
+  build OK, vet OK, -short -race non-network: 21 ok, 0 FAIL (short-race3.log)
+[orchestration module] restored go 1.25.0 after an intermediate tidy wrote 1.26.0 (GoRoot-3 report); tidy; build/vet/-short -race 6 ok.
+[owner deletions 2026-12-05] verified: go list -deps ./backend/cmd/api-server (root) + ./cmd/novacron (core) contain none of these; git grep of import paths (incl. alt module paths github.com/novacron/backend/core/quotas, novacron/backend/core/initialization) -> no importers. Deleted: neuromorphic (17 tracked files), quotas (12), initialization (12), agents (1), ai (12), cicd (2), cluster (1), global (2), health (1), incident (1), init (3), integration_tests (2), llm (6), nfv (1), schedulertest (1), snapshot (2), validation (1), storage/tiering/ (22), monitoring/widgets (3), orchestration/ml (4), scheduler/constraints (1), auth/postgres_user_store.go + _test.go, network/dwcp/v3/tests/{disaster_recovery,phase4_final_validation,phase5_production_validation,production_validation,regression}_test.go (0 product imports each), network/dwcp/monitoring/training/.venv (tracked venv, 1 file).
+  NOT deleted (still imported): backup/ + backup/providers (tests/integration/backup_operations_test.go, backup_rollback_test.go, tests/verification/backup_vmid_test.go; go.mod replaces in tests/integration, tests/verification); discovery/ (tests/integration/network_fabric_test.go, rtt_correlation_test.go).
+  Regression: postgres_user_store.go held nullableString (used by postgres_role_store/tenant_store) and its test held getTestDB (used by two_factor_service_test) -> moved to postgres_role_store.go and new auth/testdb_test.go. core go build ./auth/... ok; root go build ./backend/cmd/api-server ok; NOVACRON_TEST_DB_URL=<pg 15449> go test -race ./auth/... ok (TestTwoFactorDBReplayAcrossInstances PASS against real Postgres).
+[node id] vm_manager.go: driver factory node id now NOVACRON_NODE_ID (else "default-node"); TestFactoryNodeIDFollowsNodeIDEnv PASS.
+
+STATUS: deletions + fixes done | NEXT (not done): READMEs/claim removal in kept trees (federation, multicloud, consensus, migration, templates, shared, network/dwcp), aws_provider compliance claims, dwcp BENCHMARK_RESULTS.md, training scripts naming deleted data/ + backend/ml, non-short census
+
+[final census after deletions] core go build -p 4 ./... OK; go vet -p 4 ./... OK; go test -short -race -p 4 non-network: 17 ok, 0 FAIL (short-race5.log); federation re-run after aws_provider edit: 2 ok; root go build ./backend/cmd/api-server OK.
+[claims] aws_provider.go GetComplianceStatus: hard-coded SOC2/HIPAA/GDPR "compliant" scores + certification list (incl. FedRAMP) removed; returns no assessment. network/dwcp/v3/BENCHMARK_RESULTS.md deleted.
+[cleanup] containers nc-pr-core-{pg,redis,nats} removed.
+
+STATUS: done: critical URI + image layers, LD1, M8, VNC, snapshot, storage race, AI contracts, node id, deletions, dep bumps, short-race census green | NOT DONE: non-short (-timeout 90m) full census and race-without-short for the listed trees; READMEs + claim scrub in kept trees (docs listed in final report); go 1.26-only vuln fixes; training scripts naming deleted data/ and backend/ml

@@ -1,0 +1,63 @@
+ApiFinish evidence (2026-12-05)
+Scope: VM list paging, single 2FA lookup at login, node capacity cache, PerfDrills defects, gate.
+STATUS: started | NEXT: VM paging, 2FA, capacity cache, PerfDrills defects, gate
+
+[2FA single lookup] issueAuthResponse/buildMeResponsePayload take the known 2FA state (login: false after twoFactorRequired; verify-login: true).
+  go test -run TestLoginReadsTwoFactorStateOnce ./backend/cmd/api-server/ -> ok; with the old second lookup restored temporarily -> FAIL "login queried user_two_factor 2 times, want 1" (reverted).
+[schema drift] TestRequiredSchemaVersionIsLatestMigration added (auth_session_test.go); constant=25 temporarily -> FAIL "requiredSchemaVersion is 25 but the newest migration in database/migrations is 26" (restored to 26) -> ok.
+[VM paging] GET /vms and /monitoring/vms paged (limit default 100, max 1000, 400 out of range; offset); answer {vms, limit, offset, has_more}; order created_at DESC, id DESC. /monitoring/vms now one LATERAL join instead of 1+N queries.
+  targeted go test (login, schema, ListVMs, OrgScope, Auth, Canonical, Marketplace) -> ok
+STATUS: 2FA, schema-drift, VM paging server done | NEXT: EXPLAIN 100k, docs, frontend, capacity cache, invoices/payouts paging, gate
+
+[scratch PG] docker apifinish-pg (postgres:17.12-alpine, 127.0.0.1:15461), database/scripts/migrate.sh up -> version 26 (then 27 after Main's 000027); stripe-mock apifinish-stripe 127.0.0.1:15462.
+[EXPLAIN 100k vms] novacron_explain: 100,000 rows, 100 orgs, 2,000 NULL-org. Full output /tmp/nc-pr-apifinish/explain.txt.
+  tenant first page (org = $1 ... LIMIT 101): Index Scan using idx_vms_org_created + Incremental Sort, 0.71 ms
+  tenant offset 900: Bitmap Index Scan idx_vms_org_created, 4.9 ms; NULL org: Bitmap Index Scan idx_vms_org_created, 5.4 ms
+  admin (no predicate) LIMIT 101: Parallel Seq Scan + top-N heapsort, 20.7 ms (no created_at index; needs vms(created_at DESC, id DESC) -> request to parent)
+  /monitoring/vms tenant: Nested Loop Left Join, idx_vms_org_created + idx_vm_metrics_vm_timestamp per row, 0.79 ms (was 1+N queries)
+[invoices/payouts] GET /api/billing/invoices and /api/marketplace/payouts paged (default 50, max 500); invoice list DB error now 500 (was 200 with "invoices": null).
+[VM list filters] ?state= (vm_state enum, else 400) and ?q= (literal ILIKE, <=100 bytes) now applied in SQL (frontend sent them, server ignored them).
+[session cap] sqlCreateSession evicts the user's oldest live sessions beyond AUTH_MAX_SESSIONS_PER_USER in the same statement.
+  TestSessionCapRevokesOldestAgainstPostgres (cap 2, 3 sessions -> first refresh 401, other two 200) PASS; with eviction disabled temporarily -> FAIL "live sessions = 3, want 2" (reverted).
+[schema] requiredSchemaVersion 27 (Main added 000027); drift test passes.
+STATUS: server items done (paging, 2FA, session cap, drift test, cache code) | NEXT: frontend VM list, capacity latency measurement, gate
+
+[capacity cache latency] one unreachable peer registered (NOVACRON_PEERS=deadpeer=192.0.2.1:18196; connect times out), local api-server on 127.0.0.1:15463, admin token, curl time_total.
+  before (same tree, allNodeCapacities probing per request): GET /api/cluster/nodes 5.004-5.025 s every request (5 right after start, 10 after the first heartbeat); 20 concurrent GET /api/cluster 5.008-5.035 s each.
+  after (capacity_cache.go, heartbeat-fed, bound 60 s): right after start (no beat yet) 1st request 5.010 s, then 0.0036-0.0041 s; after heartbeat 0.0034-0.042 s; 20 concurrent GET /api/cluster 0.006-0.174 s.
+  after + beat at loop start: from t=6 s 0.0046-0.0148 s; after heartbeat 0.0034-0.0187 s; 20 concurrent 0.005-0.044 s.
+  Logs: /tmp/nc-pr-apifinish/latency-{before,after,after2}.txt
+[frontend] useVMs pages with useInfiniteQuery (limit, offset, q, state); CanonicalVMsPage "Load more VMs" control, filters sent to server, state options = vm_state enum; MonitoringDashboard reads {vms}.
+  jest CanonicalVMsPage.test.tsx (new, 3) + MonitoringDashboard + vms-page + analytics-page + network-page: 5 suites pass.
+STATUS: all code done | NEXT: gate (go test race backend/cmd,api,pkg with PG+stripe-mock), tsc
+
+[shutdown] after binary: exited 0.54 s after SIGTERM (earlier "hang" was the measure script's bare `wait` waiting on the server child; fixed in the script).
+[GATE] PG17 apifinish-pg migrated to 27 (novacron_test for DB_TEST_URL), stripe-mock 127.0.0.1:15462;
+  FABRIC_PGHOST=127.0.0.1 FABRIC_PGPORT=15461 FABRIC_PGUSER=postgres FABRIC_PGPASSWORD=postgres NOVACRON_TEST_DATABASE_URL=postgres://...:15461/postgres DB_TEST_URL=postgres://...:15461/novacron_test STRIPE_MOCK_URL=http://127.0.0.1:15462
+  heavy go test -race -p 4 -count=1 -json ./backend/cmd/... ./backend/api/... ./backend/pkg/... -> exit 0
+  tests pass=716 fail=0 skip=0 (api-server 597, api/graphql 11, api/security 25, api/websocket 29, pkg/config 46, pkg/services 8; api/orchestration has no test files)
+STATUS: gate green | NEXT: tsc
+[frontend] heavy npx tsc --noEmit -> exit 0 (after last edit).
+[cleanup] containers apifinish-pg, apifinish-stripe removed; measurement binaries and storage removed.
+STATUS: done | NEXT: parent: CLI/SDK VM list paging, ci.yml jest list, vms(created_at DESC, id DESC) index
+
+[PerfDrills run2 residuals]
+  (1) GET /api/billing/usage: was default 1000 rows (max 10000, silent clamp); now listPage default 100 / max 1000 (400 out of range), ?offset=, ORDER BY occurred_at DESC, id DESC, adds limit/offset/has_more; scan errors 500 instead of silently skipped. TestUsageListPaged.
+  (2) cold capacity cache: a never-observed peer now answers reachable=false at once while its first probe runs in the background; forget() expires instead of deleting so post-dispatch reads still wait for one fresh probe. TestPeerCapacityCacheColdPeerDoesNotBlock; go test -race -count=3 TestPeerCapacityCache*|TestUsageListPaged -> ok.
+  matrix + openapi updated for /billing/usage paging.
+[seen, not mine to fix unless assigned] SecVerify R1 (main.go registerMigratedDest inserts a foreign organization_id -> FK failure on destination).
+STATUS: residuals fixed | NEXT: gate rerun (gate2)
+
+[regression from the cold-cache change, reported by SecFinish/PerfDrills] TestMigrationCandidatesSkipCrossArch and TestTransferPostRefusesCrossArch failed: decisions read a never-seen peer as unreachable.
+  Fix: capacity(peers, id, wait). Decisions wait for one shared probe: allNodeCapacities/nodeProfiles (placement, migrationCandidatesFunc, transfer arch gate, fabric jobs, marketplace order create via marketplaceNodeProfiles(..., true)).
+  Non-blocking only for read-only views: inventoryNodeCapacities/inventoryNodeProfiles (/cluster, /cluster/nodes, /cluster/links, marketplace browse, nodes, assignment view).
+  SecFinish's cached() method kept. TestPeerCapacityCacheDecisionWaitsForColdPeer added.
+  go test -race -run 'TestPeerCapacityCache|TestMigrationCandidatesSkipCrossArch|TestTransferPostRefusesCrossArch|Marketplace|Cluster|Place' -> ok.
+STATUS: fixed | NEXT: final gate (gate4)
+
+[FINAL GATE, after last edit] PG17 apifinish-pg (migrated 27) + stripe-mock, same env as before;
+  heavy go test -race -p 4 -count=1 -json ./backend/cmd/... ./backend/api/... ./backend/pkg/... -> exit 0
+  pass=768 fail=0 skip=0 (api-server 636, graphql 11, security 25, websocket 29, pkg/config 59, pkg/services 8; api/orchestration has no tests). Includes other workers' concurrent edits in the tree at that time.
+  Containers removed.
+[PerfDrills re-measure, 00:18 build] GET /api/billing/usage 500 rps p95 4.63 ms, 0 pool waits (was 3158 ms); dead peer cold cache GET /api/cluster/nodes 20 rps p95 5.04 ms (was 4041 ms); offers browse p95 22 ms. Both residuals closed (reported by PerfDrills, not run by me).
+STATUS: done | NEXT: parent: CLI/SDK VM list paging, ci.yml jest entry, optional vms(created_at DESC, id DESC) index, SecVerify R1 (registerMigratedDest org FK) needs an owner

@@ -1,0 +1,108 @@
+MoneyAuthFix evidence transcript (2026-12-05)
+Findings: M1 M2 M3 LD2 M4 L2 L1(timing)
+
+Environment: go1.27.4; postgres 17 container nc-pr-maf-pg on 127.0.0.1:15452 (FABRIC_PGPORT=15452 for openTestDB,
+migrated by the tests' applyMigrations incl. 000025_payout_paying_totp_step from DBSchema-3); auth DB novacron_auth_test
+migrated with `cd database && DB_URL=postgres://postgres:postgres@127.0.0.1:15452/novacron_auth_test?sslmode=disable bash ./scripts/migrate.sh up` -> version 25;
+stripe-mock 0.206.0 on :12113.
+
+Old-code proof: `go test -overlay=<json>` swaps the HEAD versions of the fixed source files (and old-API variants of the
+new tests where the API changed) into the build without touching the tree. Overlays: /tmp/nc-pr-maf/old-api.json,
+old-core.json, old-sec.json, old-l1.json.
+
+== Old code (HEAD) against the new attack tests
+$ FABRIC_PGPORT=15452 go test -overlay=/tmp/nc-pr-maf/old-api.json -race -p 4 -count=1 -v -run '<6 DB tests>' ./backend/cmd/api-server/
+    billing_invoices_overlap_db_test.go:29: Feb 1-15 over an existing February invoice: err=<nil> invoices=2, want refused and 1 invoice (double billing)
+--- FAIL: TestBillingDBInvoiceOverlapRefused (2.17s)
+    billing_invoices_overlap_db_test.go:80: generate = 500 (decode err <nil>), want 200
+--- FAIL: TestBillingDBGenerateContinuesPastFailingOrg (2.03s)
+    billing_invoices_overlap_db_test.go:115: collect = {Imported:0 Error:import event 1: pq: invalid input syntax for type uuid: "not-a-uuid"}, want 1 imported, no error
+--- FAIL: TestBillingDBCollectRefusesInvalidUsage (2.06s)
+    billing_stripe_db_test.go:69: one cent: invoice became paid, want open
+--- FAIL: TestBillingDBStripeWebhookRequiresMatchingSession (2.56s)
+    billing_stripe_db_test.go:148: pay while session open = 200 "https://checkout.stripe.com/c/pay/cs_2" (sessions created 2), want the same session
+--- FAIL: TestBillingDBInvoicePaySessionLifecycle (2.60s)
+    marketplace_payouts_db_test.go:132: Stripe transfers created = 2, want 1 (double payout)
+    marketplace_payouts_db_test.go:163: payout after a lost reply = accrued, want paying
+--- FAIL: TestPayoutDBStripeTransferIsNeverRepeated (2.82s)
+    --- FAIL: TestPayoutDBStripeTransferIsNeverRepeated/client_disconnects_after_Stripe_accepted (0.14s)
+    --- FAIL: TestPayoutDBStripeTransferIsNeverRepeated/Stripe's_reply_is_lost (0.03s)
+    --- PASS: TestPayoutDBStripeTransferIsNeverRepeated/manual_settle_of_a_paying_payout_is_refused (0.02s)
+FAIL
+FAIL	github.com/khryptorgraphics/novacron/backend/cmd/api-server	14.487s
+FAIL
+
+$ (backend/core) go test -overlay=/tmp/nc-pr-maf/old-core.json -count=1 -v -run 'TestTOTPCodeCannotBeReplayed|TestTwoFactorSecretsEncryptedAtRest' ./auth/
+    two_factor_service_test.go:32: the enabling code was accepted again (replay)
+--- FAIL: TestTOTPCodeCannotBeReplayed (0.00s)
+    two_factor_service_test.go:49: TOTP secret stored in plaintext: "<52-char base32 test secret, redacted>"
+--- FAIL: TestTwoFactorSecretsEncryptedAtRest (0.00s)
+FAIL
+FAIL	github.com/khryptorgraphics/novacron/backend/core/auth	0.005s
+FAIL
+
+$ go test -overlay=/tmp/nc-pr-maf/old-sec.json -count=1 -v -run TestTwoFactorRoutesNeedStepUp ./backend/api/security/
+    two_factor_handlers_test.go:38: GET backup-codes with a token only returned the stored codes: map[backup_codes:[90SBSQ3V CBKNLCRD PMZ3DLBM DNFT49CU RDUWBVYP N3103II7 DAIFX90F QTIGG0EO TO308HHF VR9MGUZJ]]
+    two_factor_handlers_test.go:43: disable with a token only = 200, 2FA enabled=false: want refused
+--- FAIL: TestTwoFactorRoutesNeedStepUp (0.00s)
+FAIL
+FAIL	github.com/khryptorgraphics/novacron/backend/api/security	0.005s
+FAIL
+
+$ (backend/core) go test -overlay=/tmp/nc-pr-maf/old-l1.json -count=1 -run TestAuthenticateComparesPasswordForEveryUsername ./auth/
+# github.com/khryptorgraphics/novacron/backend/core/auth [github.com/khryptorgraphics/novacron/backend/core/auth.test]
+auth/simple_auth_manager_timing_test.go:18:10: undefined: compareHashAndPassword
+auth/simple_auth_manager_timing_test.go:19:2: undefined: compareHashAndPassword
+auth/simple_auth_manager_timing_test.go:23:21: undefined: compareHashAndPassword
+(old code has no single bcrypt path to observe: the unknown-username branch never called bcrypt)
+
+== New code, per finding (all PASS)
+M1  TestPayoutDBStripeTransferIsNeverRepeated (real PG: client disconnect after Stripe accepted; lost Stripe reply;
+    manual settle of paying refused), TestMarketplacePayoutPaysThroughStripe (sqlmock: paying committed before the
+    transfer, Idempotency-Key payout-<id>), TestMarketplacePayoutStripeFailureStaysPaying, TestMarketplacePayoutPayRules,
+    TestCreateTransferSendsPayoutIdempotencyKey, TestFindTransferByGroup, TestStripeAgainstStripeMock (stripe-mock).
+M2  TestBillingDBStripeWebhookRequiresMatchingSession (real PG: foreign session / one cent / other currency ignored,
+    matching event settles), TestStripeWebhookMarksPaid, TestStripeWebhookIgnoresUnusableEvents,
+    TestCreateCheckoutSessionRejectsNonHTTPSURL, TestBillingDBInvoicePaySessionLifecycle (real PG + fake Stripe:
+    open session reused, completed -> 409, expired -> new session, http url refused).
+M3  TestBillingDBInvoiceOverlapRefused (real PG, incl. route 409 naming the invoice and 400 for end<=start),
+    TestGenerateInvoiceRefusesOverlap, TestGenerateInvoiceRejectsEmptyPeriod, TestGenerateInvoiceIdempotent.
+LD2 TestBillingDBCollectRefusesInvalidUsage, TestBillingDBGenerateContinuesPastFailingOrg (real PG),
+    TestValidateCollectedEvent, TestCollectPeerUsageSkipsInvalidEvents.
+M4  TestTwoFactorRoutesNeedStepUp, TestDisable2FARevokesOtherSessionsOfCaller (security pkg),
+    TestTwoFactorStepUpGates, TestTwoFactorStepUpFailsClosedWithoutPasswordSource, TestDisableTwoFactorRevokesOtherSessions,
+    TestTwoFactorDBReplayAcrossInstances (real PG: other sessions revoked, own kept).
+L2  TestTwoFactorSecretsEncryptedAtRest, TestTwoFactorLegacyPlaintextRowConvertedOnRead, TestTOTPCodeCannotBeReplayed,
+    TestTwoFactorServiceRecoversEnrollmentAfterRestart, TestTwoFactorDBReplayAcrossInstances (real PG, two instances).
+L1  TestAuthenticateComparesPasswordForEveryUsername (unknown user, inactive user, wrong password: one bcrypt each).
+
+$ STRIPE_MOCK_URL=http://127.0.0.1:12113 go test -race -count=1 -v -run TestStripeAgainstStripeMock ./backend/cmd/api-server/
+--- PASS: TestStripeAgainstStripeMock (0.01s)
+$ (backend/core) NOVACRON_TEST_DB_URL=.../novacron_auth_test go test -race -p 4 -count=1 -v -run 'TwoFactor|TOTP|AuthenticateCompares|RejectsInactive' ./auth/
+--- PASS: TestSimpleAuthManagerAuthenticateRejectsInactiveUser (1.75s)
+--- PASS: TestAuthenticateComparesPasswordForEveryUsername (1.43s)
+--- PASS: TestTwoFactorSecretsEncryptedAtRest (0.01s)
+--- PASS: TestTwoFactorLegacyPlaintextRowConvertedOnRead (0.01s)
+--- PASS: TestTwoFactorServiceRecoversEnrollmentAfterRestart (0.03s)
+--- PASS: TestTOTPCodeCannotBeReplayed (0.01s)
+--- PASS: TestTwoFactorStepUpGates (0.00s)
+--- PASS: TestTwoFactorStepUpFailsClosedWithoutPasswordSource (0.00s)
+--- PASS: TestDisableTwoFactorRevokesOtherSessions (0.03s)
+--- PASS: TestTwoFactorDBReplayAcrossInstances (2.43s)
+ok  	github.com/khryptorgraphics/novacron/backend/core/auth	6.768s
+
+== Extra (PerfDrills via APIHardening-3): Authenticate wraps user-lookup failures in auth.ErrAuthUnavailable
+(main.go maps it to 503, done by APIHardening-3). Test: TestAuthenticateReportsLookupFailureAsUnavailable -> PASS.
+
+== Acceptance runs after the last edit (21:01-21:05)
+$ FABRIC_PGPORT=15452 STRIPE_MOCK_URL=http://127.0.0.1:12113 heavy go test -race -p 4 -count=1 ./backend/cmd/api-server/ ./backend/api/security/...
+ok  	github.com/khryptorgraphics/novacron/backend/cmd/api-server	93.806s
+ok  	github.com/khryptorgraphics/novacron/backend/api/security	1.216s
+$ cd backend/core && heavy go test -race -p 4 -count=1 ./auth/...
+ok  	github.com/khryptorgraphics/novacron/backend/core/auth	4.833s
+$ cd backend/core && NOVACRON_TEST_DB_URL=.../novacron_auth_test heavy go test -race -p 4 -count=1 -skip TestPostgresUserStore ./auth/...
+ok  	github.com/khryptorgraphics/novacron/backend/core/auth	7.898s
+(with NOVACRON_TEST_DB_URL set, the 6 pre-existing TestPostgresUserStore_* fail: PostgresUserStore uses users.is_active,
+mfa_enabled, tenant_id, locked_until, last_login_at, which the canonical schema lacks; reported by GoCore-3, not fixed.)
+
+STATUS: M1 M2 M3 LD2 M4 L2 L1 fixed, tested, acceptance runs green | NEXT: frontend 2FA client update (FrontendApp-3), PostgresUserStore schema mismatch (unassigned)

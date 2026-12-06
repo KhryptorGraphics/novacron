@@ -1,0 +1,65 @@
+SonarSupplyChain - SonarCloud supply-chain / path / log findings (commit d9d1ab97 lines)
+Date: 2026-12-06
+
+Findings and changes
+- .github/workflows/ci.yml:293 githubactions:S6505/S8543: `npx tsc --noEmit` -> `npx --no-install tsc --noEmit`
+  (typescript 5.1.6 pinned by frontend/package-lock.json). No other bare npx in ci.yml; e2e-tests.yml
+  already used `npx --no-install` everywhere.
+- .github/workflows/ci.yml:345 githubactions:S8541/S8544: Python SDK step now
+  `python -m pip install --require-hashes --only-binary :all: -r requirements-test.lock` then `python -m pytest`;
+  the SDK is imported from sdk/python (python -m puts cwd on sys.path), not built.
+  New sdk/python/requirements-test.lock: `uv pip compile pyproject.toml --extra test --universal
+  --python-version 3.13 --generate-hashes --no-build --no-header` (14 packages, httpx 0.29.0, pytest 9.2.0,
+  pytest-asyncio 1.5.0).
+- .github/workflows/e2e-tests.yml:130 githubactions:S8545 and database/Dockerfile.migrate:11 docker:S8545:
+  `go install ...migrate@v4.20.1` replaced by the v4.20.1 release tarball verified against the SHA-256 in the
+  release's sha256sum.txt (amd64 b1e13121d4178b7804a9fb29dca62d57b732390f7e5ae33f2cd65e9b192e1bd4,
+  arm64 03ea70d9ba535b68fe03602120d1856a567cd0fa2fbca3748ba8070e9d4b8f60; both matched the published file
+  and a local sha256sum of the downloads). Dockerfile base is now alpine:3.24.4 (Go toolchain no longer
+  needed), arch from TARGETARCH (fallback `apk --print-arch`), unknown arch fails the build.
+- ai-engine/ai_engine/bootstrap.py:183 pythonsecurity:S8707: new resolve_model_dir(); --model-dir is resolved
+  and must be ML_MODEL_STORAGE_PATH or inside it (.. and symlink escapes refused, existing non-directory
+  refused). Behaviour change: `--model-dir /tmp/models` outside the root is now an argparse error; the engine
+  only ever loads models from ML_MODEL_STORAGE_PATH, so set that variable instead. Docstring and
+  ai-engine/README.md example updated accordingly.
+- ai-engine/ai_engine/core/workload_optimizer.py:603 pythonsecurity:S5145: node_id and the exception text are
+  logged through _one_line() (CR/LF -> space) with %-style arguments.
+- deploy/p2pnet/lab/lab_inventory.py:111 S8707: --keys-dir and --output resolved and confined to the lab dir
+  (P2PNET_LAB_DIR or ~/.cache/p2pnet-lab, the same rule lab.sh uses); keys-dir must be a dir, output not a dir.
+- deploy/p2pnet/libexec/swarm_make.py:50 S8707: torrent path must resolve to TORRENTS_ROOT/<name>.torrent
+  (/var/lib/p2pnet/public/torrents, the only place swarm.sh writes); image must resolve to a regular file whose
+  base name is the published name (libtorrent hashes <dir>/<name>; the no-op rename_file was removed).
+- deploy/p2pnet/libexec/inventory.py:27,537,539 S8707: --inventory resolved and must be a regular file;
+  render-all --out resolved and must be absent or a directory. No root imposed (residual, see below).
+
+Checks run
+$ ~/go/bin/actionlint .github/workflows/ci.yml .github/workflows/e2e-tests.yml          -> clean (exit 0)
+$ gh release download v4.20.1 -R golang-migrate/migrate (sha256sum.txt + linux amd64/arm64 tarballs);
+  sha256sum matches published sums; ./migrate -help lists postgres, pgx, postgresql; -version 4.20.1
+$ e2e "Migrate and seed" download/verify/extract lines run locally with RUNNER_TEMP=/tmp/sscm/rt -> OK, 4.20.1
+$ DOCKER_BUILDKIT=1 docker build -f database/Dockerfile.migrate -t nc-sonar-migrate database  -> success
+  (alpine:3.24.4 pulled from public.ecr.aws/docker/library and tagged locally; context `database` as in
+  ci.yml container-images and release.yml)
+$ docker run --rm --entrypoint migrate nc-sonar-migrate -help | grep -i postgres -> "Database drivers: ... postgres ..."
+$ image as uid 10001, migrate owned root:root 0755, no go binary in image
+$ image default CMD against scratch postgres:15-alpine (docker network) -> applied 1..27, "Current migration version: 27"
+$ docker rmi nc-sonar-migrate; scratch postgres/network removed
+$ fresh venv (/home/kp/anaconda3/bin/python 3.13.5 -m venv /tmp/sscm/sdkvenv), in sdk/python:
+  python -m pip install --require-hashes --only-binary :all: -r requirements-test.lock ; python -m pytest
+  -> 13 passed, 1 skipped (test_live.py: NOVACRON_SDK_LIVE_URL not set); novacron-sdk not installed
+$ cd ai-engine && /tmp/nc-pr-py/engine-venv/bin/python -m pytest tests/test_bootstrap.py -v --no-cov
+  -> 9 passed (6 existing + 3 new: model-dir confinement, CLI refusal, one-line placement failure log)
+$ /usr/bin/python3 -B -m unittest discover -s deploy/p2pnet/tests/python (as ci.yml p2pnet job)
+  -> Ran 25 tests, OK (new: CommandLinePathTests x2, CheckedPathTests x4, new test_lab_inventory.py x3)
+$ python3 -m py_compile deploy/p2pnet/lab/lab_inventory.py deploy/p2pnet/libexec/{inventory,swarm_make}.py -> ok
+
+Residual (left for review in SonarCloud)
+- deploy/p2pnet/libexec/inventory.py load() (--inventory) and render-all --out: operator CLI run by root on
+  the node; `p2pnet inventory --inventory <draft> validate` and `render-all --out /tmp/p2pnet-rendered`
+  (README) legitimately take any path, so no root can be imposed. Paths are resolved and their kind checked;
+  node subdirectories come from names validated by NODE_NAME. Sonar may still report S8707 here.
+- deploy/p2pnet/libexec/swarm_make.py image argument: read-only, from P2P_IMAGES_DIR which is per-node
+  configurable in the inventory (images_dir), so not confined to a fixed root; checked to be a regular file
+  named as published. The write (the flagged line) is confined.
+- database/scripts/migrate.sh:24-26 still falls back to `go install` when migrate is absent (not owned here;
+  the image and the e2e job now always provide migrate, so the fallback does not run there).

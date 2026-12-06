@@ -1,0 +1,35 @@
+GoToolchain worker — Go 1.26.0 directive bump, go1.27.4 toolchain, govulncheck per module (2026-12-05)
+Modules on disk: go.mod, backend/core, backend/core/orchestration, backend/core/backup, backend/core/backup/providers, backend/examples, backend/pkg/logger, cli, database, sdk/go, tests/integration, tests/verification
+
+STATUS: started | NEXT: bump directives, vuln fixes, builds/tests, images
+
+[toolchain] PATH=/snap/go/current/bin first -> go1.27.4 (~/go/bin/go is go1.26.11; not used).
+[modules after Cleanup deletions] go.mod, backend/core, backend/core/orchestration, backend/examples, backend/pkg/logger, cli, database, sdk/go (backend/core/backup*, tests/integration, tests/verification deleted by Cleanup mid-run).
+[directives] go mod edit -go=1.26.0 -toolchain=none in all 8 -> every module "go 1.26.0", no toolchain line; go mod tidy each.
+[core deps] go get otel/sdk/trace/metric/sdk-metric/otlptrace/otlptracehttp/stdouttrace v1.48.0, otel prometheus exporter v0.70.0, x/net v0.63.0, x/crypto v0.60.0, x/text v0.44.0, x/sys v0.50.0 (pulled: grpc 1.85.0, client_golang 1.25.0, otlptranslator 1.0.0).
+  Code forced by bumps: monitoring/prometheus/integration.go (v1 API Query/QueryRange/LabelNames/LabelValues now return Infos; LabelNames returns model.LabelNames), monitoring/unified.go (WithoutCounterSuffixes removed -> WithTranslationStrategy(UnderscoreEscapingWithoutSuffixes)).
+  core go build ./... OK; go vet OK except network/dwcp/prediction (another worker mid-edit: undefined localListener/failing in new test files) -> vet of all other packages exit 0.
+[cli deps] x/text 0.14.0->0.44.0, x/sys 0.39.0->0.50.0 (GO-2026-5970, GO-2026-6629, GO-2026-5024).
+[govulncheck v1.10.0 (Makefile pin), per module] all 8: "No vulnerabilities found" (symbol level). Residue (module level only, not called): root github.com/aws/aws-sdk-go v1.55.8 GO-2022-0646, GO-2022-0635 (s3crypto; Fixed in N/A; only adapters/pkg/aws imports aws-sdk-go/aws, s3crypto not imported). cli residue cleared by bump (re-run: No vulnerabilities found).
+[pins] Makefile GO_IMAGE golang:1.27-bookworm; docker/api.Dockerfile, database/Dockerfile.migrate, backend/core/network/dwcp/v3/Dockerfile.test golang:1.27-alpine; docker/test-runner.Dockerfile golang:1.27-bookworm; workflows dwcp-race/integration-tests/release GO_VERSION 1.27.4, e2e-tests go-version 1.27.4. actionlint on the 4 workflows: clean. public.ecr.aws golang tags 1.27-alpine, 1.27-bookworm exist.
+[root] go build ./... OK, go vet ./... OK; go test -short -race -count=1 ./... (FABRIC_PG*=pg :15471, NOVACRON_TEST_DATABASE_URL, DB_TEST_URL, STRIPE_MOCK_URL=stripe-mock :15472) -> 9 ok, 0 FAIL, 5 no test files.
+
+STATUS: bumps + pins + vuln clean + root green | NEXT: skip audit root, core race + non-race census, small modules, api/test-runner images
+[root skip audit] go test -short -count=1 -v ./backend/cmd/api-server/ ./backend/api/security/ ./backend/pkg/services/ (same env): 625 PASS, 0 SKIP, 1 FAIL = TestInvoiceListPaged (billing_invoices_test.go:500 limit=501 want 400 got 500) -- billing_invoices{,_test}.go were being edited by another worker at 21:40-21:42 (passed in the race run at 21:38); not dependency related. TestStripeAgainstStripeMock PASS (not skipped).
+[small modules] build+vet+go test -short -race -count=1 ./...: orchestration 6 ok; examples 0 test pkgs (6 no test files); logger 1 no test files; cli 3 ok; database 1 ok; sdk/go 1 ok. 0 FAIL.
+[core race census] NOVACRON_TEST_DB_URL=<pg :15471 migrated to 000026> go test -short -race -count=1 -p 4 -timeout 40m ./... -> 51 ok, 2 FAIL pkgs: migration TestLiveMigrationOrchestrator/MigrateVM ("migration not found": async migration dropped from monitor before status read; -count=5 in isolation passes; reported to CoreFinish), vm TestManagerRestartReadoptsRunningVM (test PASS line, then TempDir cleanup "directory not empty" -- qemu still writing after kill). Neither touches a bumped dependency. Rerunning.
+[image] docker build needs DOCKER_CONFIG with empty config (~/.docker/config.json credsStore desktop.exe fails under WSL); base images pulled from public.ecr.aws.
+
+STATUS: bumps, pins, vuln clean, root/small modules green, core census 2 flakes | NEXT: rerun vm/migration, core non-race census, api + test-runner images + /health
+[core reruns] go test -short -race -count=1 ./vm/ ./migration/ -> both ok (earlier fails were flakes: timing/tempdir under load ~35).
+[core non-race census] NOVACRON_TEST_DB_URL set; go test -short -count=1 -p 4 -timeout 40m ./... -> 53 ok, 0 FAIL, 31 no test files.
+[api image] docker build -f <copy of docker/api.Dockerfile with FROM public.ecr.aws/docker/library/...> -t novacron-api:gotc . -> OK (golang:1.27-alpine builder, alpine:3.24.4 runtime).
+  DB migrated with `cd database && go run . -direction up` (schema_migrations version 27, dirty=f); docker run --network host API_PORT=15473 DB_URL=... AUTH_SECRET/NOVACRON_MIGRATION_SECRET random -> GET /health {"checks":{"database":"ok","storage":"ok"},"status":"healthy"}; /livez 200; /readyz 200; Docker HEALTHCHECK healthy; user novacron; 0 fatal log lines. (Host-side curl cannot reach Docker Desktop's host network; probed with wget inside the container.)
+[test-runner image] docker build -f <copy of docker/test-runner.Dockerfile, ECR FROM> -t novacron-test-runner:gotc . -> OK; `go version` in image: go1.27.4 linux/amd64; backend bind-mounted, `go list -m` in /app/core -> backend/core module.
+[tidy] go mod tidy -diff clean in all 8 modules.
+[root rerun after last edits] go build ./... && go vet ./... && go test -short -race -count=1 -p 4 ./... (Postgres + stripe-mock env) -> 9 ok, 0 FAIL (TestInvoiceListPaged green after the other worker finished its edit).
+[migrate image] docker build -f <copy of database/Dockerfile.migrate, ECR FROM> database -> OK; ./scripts/migrate.sh version against the migrated DB -> 27.
+[dwcp test image] docker build -f <copy of backend/core/network/dwcp/v3/Dockerfile.test, ECR FROM> . -> OK; in image: go1.27.4, go build ./network/dwcp/v3/... OK.
+[cleanup] containers gotc-pg, gotc-stripe, gotc-api and the 4 :gotc images removed.
+
+STATUS: done: all 8 modules go 1.26.0 (no toolchain lines), govulncheck 0 called vulns per module, build/vet/short-race green (root 9 ok, core 51+2 rerun ok, core non-race 53 ok, small modules 11 ok), api/test-runner/migrate/dwcp images built on golang:1.27, api /health healthy | NEXT: none (residue: aws-sdk-go v1 GO-2022-0646/0635, no fix exists, not called)

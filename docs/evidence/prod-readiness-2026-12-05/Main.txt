@@ -1,0 +1,86 @@
+Main (parent) evidence - 2026-12-05/06
+
+== Privileged and service-gated backend/core tests (23:40, go1.27.4, tree as of CoreFinish's last edit)
+$ go test -c -o /tmp/nc-main/prov.test ./network/provision && unshare -rn /tmp/nc-main/prov.test -test.count=1 -test.v
+  PASS: TestLinuxEnsureConvergesAndRemoves, TestLinuxVLANNetwork, TestLinuxNeverTouchesForeignLinks,
+        TestLinuxRemoveRefusesBridgeWithPorts, TestLinuxRefusesGatewayOverlappingHostAddress (+4 unprivileged) -> PASS, 0 skip
+$ go test -c -o /tmp/nc-main/vm.test ./vm
+$ systemd-run --user --scope -p Delegate=yes /tmp/nc-main/vm.test -test.run 'TestProcessCgroup|TestProcess.*Limit|Cgroup'
+  PASS: TestProcessCgroupKillsMemoryHog (0.12s) (+5 config tests) -> PASS
+$ (sudo credentials cached in the same pty) /tmp/nc-main/vm.test -test.run DiskExhaustion
+  PASS: TestCreateRollsBackOnDiskExhaustion (0.13s; 4 MiB tmpfs mounted via sudo -n)
+$ sudo -n /tmp/nc-main/vm.test -test.run 'TestVMLifecycleMinimal|...|TestKVMDriverEnhancedMinimal|TestVMMigrationExecutionFixed|TestVMMigrationWithContext'
+  PASS: TestVMLifecycleMinimal (10.01s), TestKVMDriverEnhancedMinimal, TestVMMigrationExecutionFixed (12.02s), TestVMMigrationWithContext, TestProcessDriverLifecycle
+  no root-owned Test* dirs left in /tmp
+$ Vault dev server (public.ecr.aws/hashicorp/vault:1.21), pki enabled, root CA, role dwcp-role (allowed_domains=example.com)
+  NOVACRON_TEST_VAULT_ADDR=http://127.0.0.1:18299 NOVACRON_TEST_VAULT_TOKEN=<dev root> go test -run Vault ./network/dwcp/security/
+  PASS: TestVaultIntegration (0.07s); container removed
+Still not runnable here: containerd driver tests (containerd not installed), OVS tests (no Open vSwitch),
+RDMA transport (8 tests, needs RDMA hardware), ACME (needs a public domain answering the challenge).
+STATUS: privileged census done | NEXT: final gates, harness under sudo, browser pass, commits
+
+== Authenticated browser pass (production build, NEXT_PUBLIC_API_URL=http://localhost:18990; api-server from this tree, Postgres 17 at 27 + dev seeds; headless WebKit)
+Capture: tab.console() and tab.requests() entries after each navigation (seq-filtered); a route counts as clean with no error/warning console entry and no HTTP >= 400 / failed request.
+admin@novacron.io, all 34 routes under frontend/src/app: every route rendered, no error boundary.
+  redirects as designed: /admin/{analytics,config,security,users,vms} -> /admin; /cluster/access, /clusters/select -> /dashboard; /auth/github/callback (no fragment) -> /auth/login
+  /marketplace/offers/<unknown id>: "Offer could not be loaded: offer not found" (2x GET 404, expected)
+  /marketplace/orders, /marketplace/sell: GET /api/marketplace/operators/me 404 for an admin with no operator profile (expected state)
+  /network: two "WebSocket ... closed due to suspension" on navigating away (WebKit back/forward suspension)
+  DEFECT /monitoring: GET /api/v1/monitoring/metrics and /monitoring/vms 401: MonitoringDashboard fetched them without the bearer token.
+    Fixed (MonitoringDashboard.tsx), test "sends the bearer token on the metrics, VM and alert reads" passes, and fails with the vms header removed (1 failed, 2 passed).
+viewer1@techstart.io (viewer), 17 routes: all render; /admin, /admin/marketplace, /security show the access-denied state.
+  DEFECTS (routed to FrontendRoles): /dashboard, /analytics, /security fire admin-only /api/security/* requests (403); the dashboard shows
+  "Security: HTTP error! status: 403" and a stuck "Loading security posture"; Users tile stuck; /marketplace/orders asks operators/me twice (403).
+Theme x width, admin, 12 routes (/dashboard /vms /fabric /billing /marketplace /marketplace/orders /marketplace/sell /admin /admin/marketplace /monitoring /network /settings):
+  48 cells; html class matches the theme in all 48 (light bg rgb(249,250,251), dark rgb(18,21,28)).
+  DEFECT (routed to FrontendRoles): horizontal overflow at 390 px on /billing (31 elements past the edge), /admin (9), /monitoring (7), both themes; the other 9 routes fit at 390 and all 12 at 1440.
+next dev (:18993), /marketplace, /marketplace/sell, /admin/marketplace: 0 "element.ref" warnings; the Radix slider renders on /marketplace (1 [role=slider]). Bead novacron-5927 is resolved.
+STATUS: browser pass done; 3 frontend defects routed | NEXT: re-walk after FrontendRoles, harness under sudo, commits
+
+== Two-node fabric harness under sudo (2026-12-06 ~00:20, tree after SecFinish/FinalFixes/CoreFinish; FABRIC_REQUIRE_ALL=1 FABRIC_DRILL=1, Postgres 17.12 :15499)
+$ sudo env FABRIC_REQUIRE_ALL=1 FABRIC_DRILL=1 FABRIC_PG*=... bash scripts/fabric/two-node-fabric-test.sh
+rc=0, 254 s, summary: pass=28 fail=0 skip=0
+  PASS  VM aef5b44e-c278-4aee-86eb-160865146fe3 is running on the target node (GET /api/vms/aef5b44e-c278-4aee-86eb-160865146fe3 on node B)
+  PASS  backup 511d133b-2118-4b3a-bbe3-892016e37359 of 84fb740e-786e-43e2-9cc6-8e1a9b5dcd11 completed on node A (23330816 bytes, sidecar written, guest resumed)
+  PASS  backup from node A restored as 8abbf99e-04f3-494c-aa5c-f5d21f06b177 on node B and boots there (qemu running; fetched copy removed)
+  PASS  billing summary reports estimated_cost_usd=0.510149998755 with rate usd_per_gb_egress=0.04
+  PASS  crash reconcile: job mig-f2d97d8129f5ff22a8b0dfbaa6f189f7 reads 'interrupted' (never running), no transfer survives as running, VM aef5b44e-c278-4aee-86eb-160865146fe3 state=running matches it
+  PASS  inter-node path traverses the veth (ip route get 10.96.0.2 -> dev veth-fh-513341)
+  PASS  invoice 52cb76fc-346f-4263-be05-ba44c0578f0f carries a marketplace line of 2000 cents at the offer's rate
+  PASS  job 2327b991-66d8-473a-a656-98babaa38385 placed on the peer (node_id=fab-b)
+  PASS  job completed on the peer and its stdout was fetched back through node A
+  PASS  link profile carries a fresh outbound throughput (23.8 Mbps)
+  PASS  marketplace order 67197921-9fcb-4002-93aa-99f8c1778ba1 runs guest e25bf062-26f4-4c5b-a940-35ae89ca455e on fab-a (qemu running)
+  PASS  node A healthy on 10.96.0.1:18190
+  PASS  node B healthy on 10.96.0.2:18191 (inside fabtest-b-513341)
+  PASS  node B joined and is reachable from A (GET /api/cluster/nodes)
+  PASS  node-loss drill: guest aac3a955-916d-4b18-8e5f-a34a616391d9 is running on node B
+  PASS  node-loss drill: no automatic failover; the dead node's guest stayed put; reconcile-on-restart only
+  PASS  operator account usable on both nodes
+  PASS  payout accrued for the operator: gross=2000 fee=240 net=1760
+  PASS  round-trip migration: VM aef5b44e-c278-4aee-86eb-160865146fe3 runs on node A again (transfer 30d4364b-942c-4b0d-894f-c0726a4d65e2, qemu running)
+  PASS  source node A no longer lists the migrated VM (reports 'vm not found')
+  PASS  transfer admission: T1 running, T2 queued with eta_seconds=22.591048896
+  PASS  usage metering recorded 1 completed migration(s)
+  PASS  usage metering recorded egress_bytes=256.0 MiB from real transfers
+  PASS  work unit failed on attempt 1 and left its checkpoint available
+  PASS  work unit resumed on attempt 2 and completed (resumed after checkpoint)
+  PASS  work-unit artifact: 1572864-byte body survived upload with sha256=1663839aacce7b08182c82bbc9211f1a3591769b5b83bd1a18b68decaafc44ea
+  PASS  work-unit memory limit: the unit on node B was killed at 64 MiB and ended failed (memory limit exceeded: resident memory 88 MiB passed the 64 MiB limit; killed by the novacron watchdog)
+  PASS  work-unit sandbox: a unit on node B could not reach 10.96.0.1:18190 (no network inside bubblewrap)
+STATUS: harness green | NEXT: FrontendRoles re-walk, commits
+
+== Final Go gates (2026-12-06 ~00:45, go1.27.4, Postgres 17.12 :15499, stripe-mock 0.206.0, ORT 1.22.1)
+root: go build ./... && go vet ./... OK; go test -race -p 4 -count=1 ./... -> 775 pass, 0 fail, 3 skip (backend/tests/comprehensive/vm_lifecycle subtests need CAP_SYS_ADMIN)
+  those 3 as root: sudo vmlc.test -> Error_Recovery_Tests, Performance_Tests (cold/warm/live), Edge_Cases PASS; Migration_Tests skips (needs a second host)
+backend/core: go vet ./... OK; go test -short -p 4 ./... -> 1531 pass, 0 fail, 28 skip (hardware/privilege-gated; the privileged ones pass above)
+  first run showed TestVaultIntegration failing: a stale NOVACRON_TEST_VAULT_ADDR in my shell pointed at the removed Vault container; unset -> package ok
+orchestration: go vet OK; go test -short -race: 6 packages ok
+cli, sdk/go, database: go vet + go test -race ok; backend/examples, backend/pkg/logger: no tests; sdk/python 13 pass 1 skip (live); sdk/typescript 39 pass, build ok
+frontend (before FrontendRoles): tsc 0, jest 44 suites/195 tests pass, lint 0 errors (130 warnings), build ok
+STATUS: gates green | NEXT: FrontendRoles final, commits
+
+== Final browser walk (2026-12-06 ~01:10, production build after FrontendRoles M6 useRole fix, served from a copy on :18992, api-server :18990, seeds)
+admin 34 routes, viewer 20, operator 20 (all non-admin, non-auth routes). Per route: console errors/warnings, 4xx/5xx requests, error boundary text, hydration text.
+Only findings, all expected states: GET /api/marketplace/offers/<dead id> 404 (not-found page), GET /api/marketplace/operators/me 404 for admin/operator with no operator profile (page offers to create one), viewer GET /api/v1/vms/<other org's vm> 404, and WebKit "WebSocket is closed due to suspension" on /network when navigating away. No boundary, no hydration error, no 401/403.
+CI E2E smoke (canonical-release-smoke.spec.ts) reproduced the #418 on /security before the fix and passes after it (FrontendRoles M6).

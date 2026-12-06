@@ -1,0 +1,94 @@
+PythonCensus evidence transcript (ai-engine, sdk/python, backend/ml, tests/ml, backend/services)
+Worker: PythonCensus-3 (resume of a worker killed by harness restart). Host Python 3.13.5, uv.
+PLAN: verify partial edits (config.py api_key/max_request_items, bootstrap.py, test_novacron_client.py);
+ 1 ai-engine venv from hashed lock + full pytest; 2 /health liveness 200 + /ready + 503 on prediction routes;
+ 3 bootstrap end to end on 18493; 4 Go scheduler HTTPAIProvider contract capture; 5 exposure/API-key gate + request limits;
+ 6 pip-audit of lock; 7 sdk/python tests/build/wheel/live smoke vs api-server 18201; 8 backend/ml, tests/ml, backend/services census.
+
+== M0 venv from lock (Dockerfile method) ==
+$ uv venv --python 3.13 /tmp/nc-pr-py/engine-venv; uv pip install --only-binary :all: --require-hashes -r ai-engine/requirements.lock
+ -> installed OK (xgboost 2.1.4, websockets 17.4, ... last lines)
+
+== M4 Go scheduler contract capture (driver /tmp/nc-pr-py/gocap -> scheduler.NewHTTPAIProvider vs recording server) ==
+CAPTURE POST /predict/resources body={"metrics":{"cpu_usage":0.5},"prediction_horizon":60,"resource_id":"node-1"} -> 404
+CAPTURE POST /optimize/performance body={"cluster_id":"default","optimization_goals":["latency"],"performance_data":[{"cpu":0.5}]} -> 404
+CAPTURE POST /analyze/workload body={"vm_id":"vm-1","workload_data":[{"cpu_utilization":0.4}]} -> 404
+CAPTURE POST /detect/anomaly body={"metrics":{...},"resource_id":"node_metrics"} -> 404
+CAPTURE POST /optimize/scaling body={"current_resources":{...},"historical_data":[...],"vm_id":"vm-1"} -> 404
+CAPTURE POST /predict/migration body={...} -> 404 ; POST /optimize/bandwidth body={...} -> 404
+No header X-API-Key sent. None of the 7 paths exists in ai_engine/api/main.py. Reported to GoCore-3 with the mapping to /api/v1/anomaly/detect and /api/v1/resource/optimize-single.
+
+STATUS: venv built, Go contract captured+reported | NEXT: main.py health/ready/503/auth gate, pytest, bootstrap live, pip-audit, sdk/python, census
+
+== F4 docker-compose.ai.yml ==
+$ grep -rn "docker-compose.ai" Makefile scripts .github docker deploy -> none; only ai-engine/README.md and closed beads.
+$ ls ai-engine/configs ai-engine/notebooks -> both missing (file mounted ./configs/ai-grafana and ./notebooks: could not even start the dashboard/notebook as written).
+DELETED ai-engine/docker-compose.ai.yml (Jupyter token default "novacron" with rw model volume, Redis 6379 published without password, Grafana admin/admin). The engine runs from root docker-compose.yml (ComposeStack).
+
+== M5/M2 ai-engine code changes (ai_engine/api/main.py, config.py, models/persistence.py, Dockerfile) ==
+- /health = liveness (200, status healthy|degraded, per-service status no_model/not_initialized/healthy, message with bootstrap hint); new /ready (200 when all models, else 503 with predictions_available map).
+- prediction routes depend on ready_* -> 503 "no trained <service> model is loaded; ... python -m ai_engine.bootstrap ..." (was 500 with str(e)).
+- /api/* gate middleware: SECURITY_API_KEY via X-API-Key (hmac.compare_digest, 401) ; without key loopback-only (403). /, /health, /ready, /metrics, /docs open.
+- ML_MAX_REQUEST_ITEMS (default 1000) enforced -> 413 (placement batch counts workloads x nodes); trends hours bounded 1..8784 (422).
+- fixed 500 messages, exception details logged only; 404 "model not found for <svc> service".
+- bind: AI_ENGINE_HOST default 127.0.0.1 (no generic HOST/PORT), Dockerfile CMD python -m ai_engine.api.main, HEALTHCHECK curl 127.0.0.1:${AI_ENGINE_PORT}/health start-period 60s. uvicorn reload removed from __main__.
+- model files: optional HMAC-SHA256 signing (ML_MODEL_SIGNING_KEY); unsigned/mismatching files refused BEFORE joblib.load; production requires key. NOVACRON_JWT_SECRET removed (unused field, was required in production).
+== M3 bootstrap defects fixed (training paths had never run) ==
+ 1 failure_predictor.train: labels not aligned to per-series tsfresh rows -> "inconsistent numbers of samples [26, 300]" -> _labels_per_series.
+ 2 feature_engineering._extract_custom_features: one cross-series row index 0 concatenated onto per-series frame (extra NaN row) -> per-series rows.
+ 3 failure_predictor: tsfresh select_features got frame without index -> "Index of X and y must be identical"; empty selection fallback.
+ 4 failure_predictor._calculate_metrics / anomaly_detector validation re-extracted already-extracted features (feature-name mismatch / anomaly accuracy 0.05) -> score scaled rows directly.
+ 5 predict paths: align request columns to training columns (failure, anomaly, placement).
+ 6 bootstrap failure_dataset: ~0.6% positives (stratify failed) -> top-15% risk labelled; one snapshot per series.
+$ ML_MODEL_SIGNING_KEY=<throwaway> python -m ai_engine.bootstrap --model-dir /tmp/nc-pr-py/models-try --samples 300
+failure: ... (accuracy=0.883, auc_score=0.843, f1_score=0.533, precision=0.667, recall=0.444)
+placement: ... (overall_r2=0.537, performance_r2_avg=0.788, power_efficiency_r2=0.014, resource_efficiency_r2=0.809)
+anomaly: ... (accuracy=1.000, f1_score=1.000, precision=1.000, recall=1.000)
+resource: ... (cost_r2=0.988, efficiency_r2=0.974, overall_r2=0.964, ...)   real 1m26s
+headers: NOVACRON <type> hmac-sha256=<64hex> on all four files.
+== M6 pip-audit (pip-audit --disable-pip --no-deps -r requirements.lock) ==
+before: 24 known vulnerabilities in 5 packages: black 23.12.1 (5), cryptography 41.0.7 (14 rows), ecdsa 0.19.2 (no fix), pytest 7.4.4, python-jose 3.5.0 (no fix)
+fix: requirements-dev.txt pytest>=9.0.3, pytest-asyncio>=1.2, pytest-cov>=6, black>=26.10.1; removed cryptography+python-jose (no import in ai_engine/tests).
+lock regenerated with the documented command (uv pip compile requirements.txt --universal --python-version 3.13 --generate-hashes --no-build --no-header, previous lock as preference): only black/pytest*/pytokens changed, cffi/cryptography/ecdsa/pyasn1/pycparser/python-jose/rsa removed.
+after: "No known vulnerabilities found"
+STATUS: engine fixes + bootstrap + lock done | NEXT: full pytest on new lock, live uvicorn 18493 proof, Go driver re-run, sdk/python, backend/ml census
+
+== full ai-engine suite on the new lock ==
+$ pytest (engine venv synced from the regenerated hashed lock: pytest 9.2.0, pytest-asyncio 1.5.0)
+90 passed, 5 warnings in 213.38s   (then: 413 status constant renamed, conftest event_loop removed, pyproject addopts no longer writes htmlcov/coverage.xml; targeted re-run of api/config/persistence/client tests: all passed)
+== M4 Go scheduler re-run after GoCore-3 rewrite (backend/core/scheduler/ai_http_provider.go) ==
+recording server: DetectAnomalies -> POST /api/v1/anomaly/detect {"features":{...},"request_id":"sched-..."}; GetScalingRecommendations -> POST /api/v1/resource/optimize-single {"cpu_cores":8,"memory_gb":32,"workload_id":"vm-1","workload_type":"general"}; other 5 -> "not supported by ai-engine" with no HTTP call.
+== M7 sdk/python rewrite (mirrors sdk/go/novacron: auth, VMs, images, backups; httpx only) ==
+$ pytest (editable, sdk-dev venv): 11 passed, 1 skipped (live test without NOVACRON_SDK_LIVE_URL)
+$ python -m build --outdir /tmp/nc-pr-py/sdk-dist -> novacron_sdk-2.0.0.tar.gz, novacron_sdk-2.0.0-py3-none-any.whl
+$ clean venv: uv pip install novacron_sdk-2.0.0-py3-none-any.whl; novacron.__file__ = site-packages/novacron, 2.0.0
+$ live: api-server (go build ./backend/cmd/api-server) on 127.0.0.1:18201, postgres nc-pr-py-pg :15451 migrated to 25 + seeds 01/02
+  NOVACRON_SDK_LIVE_URL=http://127.0.0.1:18201 user operator1@novacron.io: test_live.py::test_login_list_create_delete PASSED (health, login, me, list, create VM, get, list, delete, 404 after delete, logout)
+DELETED sdk/python: novacron/enhanced_client.py (imported redis+backoff absent from requirements -> package import failed; called /api/ai/*, federation routes that do not exist), dwcp/ + examples/basic.py (binary DWCP protocol client for a :9000 server that does not exist in backend: grep for its message types finds nothing), setup.py/requirements*.txt (replaced by pyproject.toml).
+== M8 census ==
+backend/services/api: 8 passed (uv run --with fastapi python-jose ...). Used by: nothing (no compose/Makefile/CI reference); legacy Python API superseded by backend/cmd/api-server.
+tests/ml/test_tcsfeel.py + test_compression_selector.py: 1 FAILED test_target_accuracy_achievement (0.868 < 0.9), rest passed. backend/ml + tests/ml used by: nothing in CI/Makefile/Go imports.
+
+== Live engine proof, uvicorn on 127.0.0.1:18493 (python -m ai_engine.api.main, SECURITY_API_KEY + ML_MODEL_SIGNING_KEY throwaway, empty model dir) ==
+$ GET /health (fresh) -> HTTP 200 {"status":"degraded", all services "no_model", "message":"no trained model for: ...; ... python -m ai_engine.bootstrap ..."}
+$ GET /ready -> HTTP 503 {"ready":false, all predictions_available false}
+$ POST /api/v1/failure/predict without key -> HTTP 401 {"detail":"missing or invalid X-API-Key header"}
+$ POST /api/v1/failure/predict with key -> HTTP 503 {"detail":"no trained failure_prediction model is loaded; train one, or run `python -m ai_engine.bootstrap` ..."}
+$ python -m ai_engine.bootstrap (defaults, 2000 samples) -> 4 signed models; real 12m0s
+  failure acc 0.910 auc 0.936 | placement overall_r2 0.611 | anomaly acc 0.963 recall 0.250 | resource overall_r2 0.981
+$ restart; GET /health -> HTTP 200 status healthy, every service healthy with active_model; GET /ready -> 200 ready true
+$ failure/predict hot node -> 200 prediction 1, failure prob 0.985
+$ placement/optimize idle vs busy -> 200 idle 0.889 > busy 0.463
+$ resource/optimize-single -> HTTP 500 plain "Internal Server Error": numpy scalars in ResourceRecommendation.to_dict (JSON encoding after the handler) -> FIXED (_native conversion; bootstrap test now json round-trips)
+$ anomaly/detect intrusion -> prediction 0 (score 0.459 < fixed 0.5) -> FIXED: decision threshold fitted on training labels (best F1), stored in the model file
+$ bootstrap --services anomaly -> acc 0.990 f1 0.905 precision 0.864 recall 0.950
+$ restart; anomaly intrusion -> 200 prediction 1 (types ["network"]), normal -> prediction 0 score 0.0076; resource/optimize-single -> 200 action "consolidate" target cpu 26.1/mem 104.4; resource/optimize 1001 rows -> 413
+$ Go scheduler.HTTPAIProvider (GoCore-3 rewrite) vs live engine with X-API-Key: DetectAnomalies -> true 0.571 [performance resource] err=nil; GetScalingRecommendations -> [] err=nil (engine: no optimization needed)
+
+== Final (after last ai-engine edit) ==
+$ pytest (ai-engine, engine venv from hashed lock) -> 90 passed, 5 warnings in 93.85s
+$ sdk/python pytest -> 11 passed, 1 skipped (live, env-gated); live run against api-server 18201 from clean wheel venv -> 1 passed
+$ pip-audit requirements.lock -> No known vulnerabilities found
+Cleanup: services nc-pr-py-engine, nc-pr-py-api stopped; container nc-pr-py-pg removed; ports 18493/18201/15451 free.
+Open: tests/ml/test_tcsfeel.py::test_target_accuracy_achievement and tests/ml/test_tcsfeel_calibration.py (3 failures per GoSatellites-3) pin the fabricated 96.3%/0.9 TCS-FEEL accuracy target; not fixed. tests/ml/test_consensus_latency.py, test_reliability_predictor.py NOT RUN (tensorflow models, budget).
+STATUS: ai-engine, lock, sdk/python, Go contract done | NEXT: decide fate of backend/ml (unused by anything) and its fabricated-target tests

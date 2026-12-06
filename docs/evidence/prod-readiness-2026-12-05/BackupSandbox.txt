@@ -1,0 +1,139 @@
+BackupSandbox evidence transcript, 2026-12-05 (worker BackupSandbox-3, resumed from a crashed worker's partial edits)
+
+Plan:
+ 1. Process driver limits (driver_process_limits.go, driver_process_watchdog.go, driver_process.go, vm.go): compile, unit tests, cgroup v2 path under systemd-run --user --scope -p Delegate=yes.
+ 2. A: cross-node backup restore (internal fetch route, streamed, .partial + size/SHA-256 check, create, cleanup).
+ 3. B: sidecar <backup-id>.json + POST /api/backups/import (admin, idempotent).
+ 4. C: per-unit limits on the work-unit spec, failure reason surfaced.
+ 5. D: VMBackupsCard restore target node + Jest test (axe).
+ 6. E: harness assertions (bash -n).
+ 7. Live proof: two api-servers 18194 (pr-a) / 18195 (pr-b), container nc-pr-bk-pg, temp /tmp/nc-pr-bk.
+
+== 1. Process driver limits ==
+$ cd backend/core && go test -p 4 -count=1 -run 'Process|Limit|Watchdog|Cgroup|Sandbox' ./vm/
+  FAIL TestProcessWatchdogKillsSandboxedMemoryHog: python3 on PATH is /home/kp/anaconda3/bin/python3, invisible inside the sandbox (only /usr is bound).
+  fix: test uses /usr/bin/python3 (skips when absent).
+  FAIL (flaky, 1 of 4 runs) TestProcessSandboxStopKillsTree: "process group survived Stop".
+  cause: Stop waited only for the group leader (bwrap). A SIGTERM that lands before bwrap's namespace pid 1 forks the command is ignored by that pid 1 (signals from outside its pid namespace), the leader dies, Stop returns without SIGKILL, pid 1 + command live on.
+  fix: driver_process.go Stop waits for the whole process group (awaitProcessGroupGone) before deciding to SIGKILL.
+$ go test -p 4 -count=2 -run 'Process|Limit|Watchdog|Cgroup|Sandbox' ./vm/   -> ok
+$ go test -c -o /tmp/nc-pr-bk/vm.test ./vm/ && systemd-run --user --scope -p Delegate=yes ./vm.test -test.run 'TestProcessCgroupKillsMemoryHog|TestSetupCgroupSupervisor' -test.v
+  --- PASS: TestSetupCgroupSupervisor (0.02s)
+  --- PASS: TestProcessCgroupKillsMemoryHog (0.21s)   (cgroup v2 path really exercised: delegated scope under user@1000.service)
+
+STATUS: 1 done | NEXT: A, B, C, D, E, live proof
+
+== 1b. startup report ==
+added core_vm.ReportProcessIsolation() (driver_process_limits.go); APIHardening-3 wires it in newVMManager. The live servers below already print it at driver init:
+  pr-a (under systemd-run --user --scope -p Delegate=yes): "process driver: resource limits enforced by cgroup v2 under /sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/nc-pr-bk-a-3664742.scope (cpu controller: true)"
+  pr-b (plain process, cgroup /non-systemd shared): "process driver: cgroup v2 limits unavailable (cgroup /sys/fs/cgroup/non-systemd is shared with other processes, so it is not delegated to this server); resource limits fall back to the watchdog: memory and process count are polled and killed, CPU is not limited"
+
+== 2. code for A/B/C ==
+new backend/cmd/api-server/backup_transfer.go (cross-node restore: POST /internal/backups/restore, GET /internal/backups/{id}/file)
+new backend/cmd/api-server/backup_sidecar.go (sidecar <id>.json, POST /api/backups/import, boot backfill)
+vm_backups.go: restore accepts node_id; sidecar written on completion (UPDATE ... RETURNING); delete removes sidecar; restores use clusterCreateSpec.TrustedImagePath (image contract C1)
+cluster.go: clusterCreateSpec.ProcessLimits copied into VMConfig; fabric_work_units.go: workUnitSpec.Limits -> ProcessLimits
+main.go: registerBackupInternalRoutes(router, db, vmManager, vmBasePath(cfg)) after registerClusterRoutes
+
+== 3. unit tests (api-server) ==
+other workers' in-progress test files break the package test build; run with -overlay replacing only those files (migrate_security_test.go, marketplace_orders_test.go, marketplace_db_test.go) by an ignored stub:
+$ go test -p 4 -race -count=1 -overlay overlay.json -run 'Backup|CrossNode|FetchBackup|ImportBackups|RunBackupWrites|RemoveStaleIncoming|VMBackups|CopyDisk' ./backend/cmd/api-server/   -> ok
+  PASS TestFetchBackupFile (verified copy, hash mismatch, short stream, oversized stream, holder refuses, stream cut mid-transfer, no credential) - each failure: 502/503 and no file left
+  PASS TestCrossNodeRestore (peer restore + fetched copy removed; hash mismatch 502 nothing left; failed peer create 502 copy removed; unknown node 400; own node id restores locally)
+  PASS TestBackupInternalRoutesRequireNodeCredential, TestBackupFileRouteServesOnlyCompletedLocalBackups, TestBackupTransferTimeoutEnv, TestRemoveStaleIncoming
+  PASS TestBackupSidecarBackfill, TestRunBackupWritesSidecar, TestImportBackups (imported/skipped/5 rejections with reasons), TestBackupImportRoute (viewer/operator 403)
+  PASS existing TestVMBackups* and TestCopyDisk*
+$ FABRIC_PGPORT=15444 go test -race -overlay ... -run 'TestVMBackupsDB' ./backend/cmd/api-server/   (real postgres 17, nc-pr-bk-pg)
+  --- PASS: TestVMBackupsDBImportAfterDatabaseLoss (2.70s)
+  --- PASS: TestVMBackupsDBLifecycle (1.71s)
+  --- PASS: TestVMBackupsDBInterruptedByRestart (1.75s)
+  --- PASS: TestVMBackupsDBRestoreRoundTrip (1.68s)
+
+== 4. live proof (no root) ==
+postgres: docker nc-pr-bk-pg (postgres:17-alpine) 127.0.0.1:15444, databases nc_a and nc_b, migrate.sh up -> version 23 each
+api-server built to /tmp/nc-pr-bk/api-server; pr-a :18194 (STORAGE_PATH /tmp/nc-pr-bk/a, under systemd-run --user --scope -p Delegate=yes), pr-b :18195 (STORAGE_PATH /tmp/nc-pr-bk/b, NOVACRON_JOIN_PEERS=127.0.0.1:18194); both NOVACRON_PROCESS_SANDBOX=bwrap, throwaway secrets from openssl rand -hex 32
+  "joined fabric via 127.0.0.1:18194"; GET /api/cluster/nodes on pr-a -> [('pr-a', True), ('pr-b', True)]
+account: register on each node, psql UPDATE users SET role='admin', login
+KVM guest from cirros-0.6.2-x86_64-disk.img on pr-a: id edf47d56-...; start -> QMP query-status "running"
+POST /api/vms/<id>/backups -> {"backup_id":"51ac763b-...","status":"running"}; GET -> status completed size_bytes 50855936 sha256 cf9695b3...e27f
+  sidecar a/backups/51ac763b-....json written (format_version 1, vm_name, organization_id, vcpus 1, memory_mb 256, disk_size_gb 1, node_id pr-a, size, sha256, created_at, completed_at)
+  sha256sum of the file matches; qemu-img check OK; source guest QMP "running" after the backup (resumed)
+POST /api/backups/51ac763b-.../restore {"name":"bk-restored-b","node_id":"pr-b"} on pr-a -> 201 {"id":"53f129b7-...","node_id":"pr-b","restored_from":"51ac763b-...","transferred_bytes":50855936} in 0.86s
+  pr-a log: GET /internal/backups/{id}/file status 200 bytes 50855936; pr-b log: POST /internal/backups/restore status 201
+  pr-b: POST /api/vms/53f129b7-.../start -> running; pr-b QMP query-status "running"; b/backups/incoming empty; pr-b nc_b vms row node_id pr-b
+DB loss on the holder: psql nc_a DELETE FROM vm_backups (1 row); GET backup -> 404
+  POST /api/backups/import -> {"imported":[{"backup_id":"51ac763b-..."}],"skipped":[],"rejected":[]}
+  again -> {"imported":[],"skipped":[{..."reason":"already registered"}],"rejected":[]}
+  re-registered row: status completed, node_id pr-a, same sha256/size/vm_name/organization_id
+  restore again to pr-b -> 201 e535ad69-...; start -> pr-b QMP "running"
+pr-b's own catalog: copied backup file + sidecar into b/backups (nc_b vm_backups count 0); pr-b import -> imported 1; again -> skipped "already registered"; row node_id pr-b
+  local restore on pr-b -> ea97ef84-...; start -> QMP "running"
+  rejection: nc_b DELETE FROM vm_backups, one byte of b/backups/<id>.qcow2 changed -> import rejected "sha256 mismatch: file f1b6b374..., sidecar cf9695b3..."
+transfer hash mismatch: one byte of pr-a's backup file changed after the backup -> restore to pr-b: HTTP 502 {"error":"restore on node pr-b failed (502 Bad Gateway): backup transfer failed verification: sha256 f1b6b374..., expected cf9695b3..."}; b/backups/incoming empty (no partial); original file restored afterwards
+memory limit, real process VMs (work units, limits {"memory_mb":64}, bash holding ~300 MB):
+  pinned pr-a (cgroup v2, delegated scope): status failed | exit_reason: memory limit exceeded: killed by the kernel OOM killer at the 64 MiB limit (cgroup v2); stderr tail "novacron: memory limit exceeded: ..."
+  pinned pr-b (watchdog fallback): status failed | exit_reason: memory limit exceeded: resident memory 102 MiB passed the 64 MiB limit; killed by the novacron watchdog
+  both units ran under bubblewrap (NOVACRON_PROCESS_SANDBOX=bwrap)
+NOTE: this binary predated GoRoot's image-name contract, so the source VM was created with the host image path; to be re-run with the name form (cirros.img in <storage>/images).
+
+STATUS: driver limits, A, B, C, D (Jest 10/10), E (bash -n) done; live proof done once | NEXT: rebuild with image contract + rerun live proof with "image":"cirros.img", full -race run of ./backend/core/vm and api-server backup tests, cleanup containers/servers
+
+== 5. backend/core/vm full package, race ==
+$ ~/.cache/novacron-pr/heavy go test -race -p 4 -count=1 ./vm/   (in backend/core)
+  FAIL TestKVMIntegration/KVMSnapshot/SnapshotCreation kvm_integration_test.go:552 "qemu-img: ... Failed to get \"write\" lock" - deterministic, also without -race; KVM snapshot path in driver_kvm_enhanced.go (modified in the tree by another worker), not a process-driver file. Reported to GoCore-3. Every other test in the package passed (process driver, sandbox, limits, watchdog included).
+STATUS: as above | NEXT: rebuild once the tree compiles (other workers mid-edit: networks.go, api/security) and rerun live proof with image names
+
+== 6. live proof rerun on the image-contract build (both DBs dropped, re-migrated to 25; storage wiped; cirros.img placed in <storage>/images) ==
+$ /tmp/nc-pr-bk/proof.sh   (register/promote/login, then the steps below; output verbatim)
+  register a: HTTP 201
+  register b: HTTP 201
+  cluster: [('pr-a', True), ('pr-b', True)]
+  --- host path image refused: {"error":"image must be the name of a file in the node's image directory"}
+  source VM on pr-a (image cirros.img): 37b8ae26-115a-43e5-9927-745d4bb402d2
+  pr-a QMP 37b8ae26-115a-43e5-9927-745d4bb402d2: running
+  backup f70cab39-8b00-4d9f-be33-70bc0b3165d5: ('completed', 23330816, '7071e9cb13b04c4daa7d42cecc85dc901e8a01f62095f45c0b5e5d79f018af54')
+  sha256sum: 7071e9cb13b04c4daa7d42cecc85dc901e8a01f62095f45c0b5e5d79f018af54
+  sidecar: {'format_version': 1, 'vm_name': 'bk-src', 'node_id': 'pr-a', 'size_bytes': 23330816, 'memory_mb': 256, 'vcpus': 1, 'disk_size_gb': 1}
+  source after backup, QMP: running
+  {"disk_gb":1,"id":"6ab9a76c-4bd4-42d8-9997-fb58696c47db","memory_mb":256,"name":"bk-restored-b","node_id":"pr-b","restored_from":"f70cab39-8b00-4d9f-be33-70bc0b3165d5","state":"stopped","status":"stopped","transferred_bytes":23330816,"vcpus":1}
+  
+  pr-b QMP restored 6ab9a76c-4bd4-42d8-9997-fb58696c47db: running; incoming left: []
+  --- holder DB loss
+  DELETE 1
+  import: {"imported":[{"backup_id":"f70cab39-8b00-4d9f-be33-70bc0b3165d5","vm_name":"bk-src"}],"skipped":[],"rejected":[]}
+  import again: {"imported":[],"skipped":[{"backup_id":"f70cab39-8b00-4d9f-be33-70bc0b3165d5","vm_name":"bk-src","reason":"already registered"}],"rejected":[]}
+  pr-b QMP restored-after-import 652a5472-0965-46d3-b047-784596dcce17: running
+  --- pr-b's own catalog: copied file+sidecar, no rows (0)
+  pr-b import: {"imported":[{"backup_id":"f70cab39-8b00-4d9f-be33-70bc0b3165d5","vm_name":"bk-src"}],"skipped":[],"rejected":[]}
+  pr-b import again: {"imported":[],"skipped":[{"backup_id":"f70cab39-8b00-4d9f-be33-70bc0b3165d5","vm_name":"bk-src","reason":"already registered"}],"rejected":[]}
+  pr-b vm_backups rows deleted
+  pr-b import after delete: {"imported":[{"backup_id":"f70cab39-8b00-4d9f-be33-70bc0b3165d5","vm_name":"bk-src"}],"skipped":[],"rejected":[]}
+  pr-b QMP local restore be54f38a-ca35-4c99-9347-a713253ea566: running
+failure paths (same build):
+  corrupted holder file -> restore to pr-b: HTTP 502 {"error":"restore on node pr-b failed (502 Bad Gateway): backup transfer failed verification: sha256 ff01008e..., expected 7071e9cb..."}; pr-b incoming after failure: [] (no partial)
+  unknown node -> HTTP 400 {"error":"node pr-zz is not a registered peer"}
+resource limits on real process VMs (work units under bwrap, limits {"memory_mb":64,"pids":32,"cpus":0.5}, bash holding ~300 MB):
+  work unit on pr-a: status=failed exit_reason='memory limit exceeded: killed by the kernel OOM killer at the 64 MiB limit (cgroup v2)' stderr tail '\nnovacron: memory limit exceeded: ... (cgroup v2)'
+  work unit on pr-b: status=failed exit_reason='memory limit exceeded: resident memory 68 MiB passed the 64 MiB limit; killed by the novacron watchdog'
+  same limits, 8 MB: status=completed exit_reason=None stdout='8000000'
+  pr-a delegated scope after the runs: contains novacron-server/ only (per-VM groups removed after each run)
+  CPU: busy-loop unit with {"cpus":0.5,"pids":8} on pr-a -> its group novacron-vm-<id>: cpu.max=50000 100000 pids.max=8; cpu.stat usage 2000 ms over 4007 ms wall; nr_throttled 62
+Mechanisms exercised: pr-a = cgroup v2 (server run under `systemd-run --user --scope -p Delegate=yes`); pr-b = watchdog fallback (cgroup shared). Watchdog does not limit CPU (stated in its startup line).
+
+== 7. final runs after the last code edit ==
+$ cd backend/core && go test -race -p 4 -count=1 -run 'Process|Limit|Watchdog|Cgroup|Sandbox|TestKVMIntegration' ./vm/   -> ok (GoCore-3 fixed the KVM snapshot lock defect reported in section 5)
+$ go test -c -race ./vm/ && systemd-run --user --scope -p Delegate=yes ./vm.test -test.run 'TestProcessCgroupKillsMemoryHog|TestSetupCgroupSupervisor'  -> PASS both (cgroup v2 path exercised)
+$ FABRIC_PGPORT=15444 ~/.cache/novacron-pr/heavy go test -race -p 4 -count=1 ./backend/cmd/api-server/   (real postgres for the DB tests)
+  FAIL TestCanonicalVMRoutesDriveManagerState, TestCanonicalVMCreatePersistsVCPUs, TestCanonicalVMCreateRejectsVCPUsOver256 (canonical_routes_test.go), TestDrainSkipsCrossArchPeers (migration_arch_gate_test.go): all 403 "insufficient permissions" from the new operator-or-above rule on VM mutation routes (APIHardening's change); none in backup/process files. Every backup/transfer/sidecar/import test passed in this run.
+$ cd frontend && npx jest src/__tests__/components/vm/VMBackupsCard.test.tsx   -> Tests: 10 passed, 10 total (incl. node choice, transfer error, node-list failure, axe x3)
+$ bash -n scripts/fabric/two-node-fabric-test.sh   -> ok
+cleanup: services nc-pr-bk-a/b stopped, no qemu left (pgrep), container nc-pr-bk-pg removed, /tmp/nc-pr-bk removed.
+NOT RUN: scripts/fabric/two-node-fabric-test.sh (needs root; parent runs it). `npx tsc --noEmit` for frontend (not allowed for this worker).
+
+STATUS: all done | NEXT: parent runs the harness under sudo; DeployArtifacts-3 applies Delegate=yes / ProtectControlGroups=no to the units; GoRoot-3 adds matrix/openapi rows
+
+== 8. PerfDrills finding: unbounded backup list ==
+vm_backups.go: GET /backups and GET /vms/{id}/backups take ?limit= (default 1000, max 10000, invalid -> default, as /billing/usage), ORDER BY created_at DESC, id DESC LIMIT limit+1, answer {"backups","limit","truncated"}.
+$ FABRIC_PGPORT=15444 go test -race -p 4 -count=1 -run 'Backup|CrossNode|FetchBackup|ImportBackups|RunBackupWrites|RemoveStaleIncoming|VMBackups|CopyDisk' ./backend/cmd/api-server/   (fresh postgres 17 container, removed after)
+  ok 21.3s; all backup tests PASS incl. TestVMBackupsReadScope (new limit/truncation subtest, sqlmock) and TestVMBackupsDBLifecycle (?limit=1 on real postgres -> 1 row, truncated:true)
+STATUS: all done | NEXT: parent: harness under sudo; DeployArtifacts-3 unit Delegate=yes; GoRoot-3 matrix/openapi (also: list routes gained ?limit= and limit/truncated in the answer)
