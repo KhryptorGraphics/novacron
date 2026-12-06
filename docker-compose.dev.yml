@@ -1,155 +1,113 @@
-version: '3.8'
-
-# Developer stack: api-server + migrations + postgres + redis + frontend dev
-# server with monitoring. Env names follow backend/pkg/config/config.go
-# (API_PORT, DB_URL, AUTH_SECRET, LOG_LEVEL, ...). The api-server serves REST
-# and WebSocket on the single API_PORT listener.
+# Developer stack: postgres + migrations + api-server + `next dev` with hot
+# reload from the bind-mounted ./frontend. Everything is published on
+# 127.0.0.1 only. For the production stack (nginx, TLS, monitoring) use
+# docker-compose.yml.
 #
-#   AUTH_SECRET=$(openssl rand -hex 32) docker compose -f docker-compose.dev.yml up
+#   AUTH_SECRET=$(openssl rand -hex 32) docker compose -f docker-compose.dev.yml up --build
+#
+# Frontend http://localhost:8092, API http://localhost:8090,
+# Postgres 127.0.0.1:11432 (user/password/db postgres/postgres/novacron).
+# Ports: DEV_FRONTEND_PORT, DEV_API_PORT, DEV_POSTGRES_PORT.
+
+name: novacron-dev
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
 
 services:
   postgres:
-    image: postgres:15-alpine
+    image: postgres:17.12-alpine
+    restart: unless-stopped
+    logging: *logging
     environment:
       POSTGRES_USER: postgres
+      # Development only, published on loopback; never reuse in production.
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: novacron
     ports:
-      - "11432:5432"
+      - "127.0.0.1:${DEV_POSTGRES_PORT:-11432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -d novacron"]
       interval: 5s
       timeout: 5s
-      retries: 5
-    networks:
-      - novacron-network
-    restart: unless-stopped
+      retries: 10
 
-  # Applies database/migrations (golang-migrate) before the API starts; the
-  # api-server refuses to boot against an unmigrated schema.
+  # Applies database/migrations (golang-migrate); the api-server refuses to
+  # boot against an unmigrated schema.
   migrate:
+    image: ${NOVACRON_REGISTRY:-novacron}/novacron-migrate:${NOVACRON_VERSION:-dev}
     build:
-      context: .
-      dockerfile: docker/migrate.Dockerfile
+      context: ./database
+      dockerfile: Dockerfile.migrate
     restart: "no"
+    logging: *logging
     environment:
-      DB_URL: postgresql://postgres:postgres@postgres:5432/novacron?sslmode=disable
+      DB_URL: postgres://postgres:postgres@postgres:5432/novacron?sslmode=disable
     depends_on:
       postgres:
         condition: service_healthy
-    networks:
-      - novacron-network
 
-  # Backend API Service
-  novacron-api:
+  api:
+    image: ${NOVACRON_REGISTRY:-novacron}/novacron-api:${NOVACRON_VERSION:-dev}
     build:
       context: .
       dockerfile: docker/api.Dockerfile
-    ports:
-      - "8090:8090"
+    restart: unless-stopped
+    logging: *logging
     environment:
-      - LOG_LEVEL=debug
-      - API_PORT=8090
-      - DB_URL=postgresql://postgres:postgres@postgres:5432/novacron?sslmode=disable
-      - AUTH_SECRET=${AUTH_SECRET:?AUTH_SECRET is required (openssl rand -hex 32)}
-      - CORS_ALLOWED_ORIGINS=http://localhost:8092,http://localhost:3001
+      API_PORT: 8090
+      LOG_LEVEL: debug
+      DB_URL: postgres://postgres:postgres@postgres:5432/novacron?sslmode=disable
+      AUTH_SECRET: ${AUTH_SECRET:?AUTH_SECRET is required (openssl rand -hex 32)}
+      CORS_ALLOWED_ORIGINS: http://localhost:${DEV_FRONTEND_PORT:-8092}
+      FRONTEND_URL: http://localhost:${DEV_FRONTEND_PORT:-8092}
+      NOVACRON_PROCESS_SANDBOX: none
+    ports:
+      - "127.0.0.1:${DEV_API_PORT:-8090}:8090"
+    volumes:
+      - api-data:/var/lib/novacron
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8090/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     depends_on:
       postgres:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
-      redis:
-        condition: service_started
-    networks:
-      - novacron-network
-    restart: unless-stopped
-    healthcheck:
-      # docker/api.Dockerfile's runtime stage installs wget, not curl.
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8090/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
 
-  # Frontend development server (hot reload from the bind-mounted source).
-  # docker/frontend.Dockerfile's builder stage has the full dependency tree;
-  # `next dev` writes its build output into ./frontend/.next on the host.
-  novacron-frontend:
+  # `next dev` on the bind-mounted source; the image's `deps` stage carries
+  # the full dependency tree in the anonymous /app/node_modules volume.
+  frontend:
+    image: ${NOVACRON_REGISTRY:-novacron}/novacron-frontend-dev:${NOVACRON_VERSION:-dev}
     build:
       context: .
       dockerfile: docker/frontend.Dockerfile
-      target: builder
-      args:
-        # Host-published API origin (browsers cannot resolve compose names).
-        # The WebSocket origin is derived from it by lib/api/origin.ts.
-        - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-http://localhost:8090}
-    command: ["npm", "run", "dev", "--", "--hostname", "0.0.0.0", "--port", "3000"]
-    ports:
-      - "8092:3000"
+      target: deps
+    restart: unless-stopped
+    logging: *logging
+    # Host uid owns ./frontend; next dev writes ./frontend/.next as this user.
+    user: "${DEV_UID:-1000}:${DEV_GID:-1000}"
+    command: ["node_modules/.bin/next", "dev", "--hostname", "0.0.0.0", "--port", "3000"]
     environment:
-      - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-http://localhost:8090}
+      # Browsers cannot resolve compose names: the host-published API origin.
+      NEXT_PUBLIC_API_URL: http://localhost:${DEV_API_PORT:-8090}
+      NEXT_TELEMETRY_DISABLED: "1"
+    ports:
+      - "127.0.0.1:${DEV_FRONTEND_PORT:-8092}:3000"
     volumes:
       - ./frontend:/app
       - /app/node_modules
     depends_on:
-      - novacron-api
-    networks:
-      - novacron-network
-    restart: unless-stopped
-
-  # Redis: used by the hypervisor's auth persistence and the AI engine; the
-  # canonical api-server reads no REDIS_* keys.
-  redis:
-    image: redis:7-alpine
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis-data:/data
-    networks:
-      - novacron-network
-    restart: unless-stopped
-    command: redis-server --appendonly yes
-
-  # Monitoring and Metrics (Prometheus)
-  prometheus:
-    image: prom/prometheus:latest
-    ports:
-      - "9090:9090"
-    volumes:
-      - ./deployment/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./deployment/monitoring/alerting-rules.yml:/etc/prometheus/alerting-rules.yml:ro
-      - prometheus-data:/prometheus
-    networks:
-      - novacron-network
-    restart: unless-stopped
-    command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
-      - '--storage.tsdb.path=/prometheus'
-      - '--web.console.libraries=/etc/prometheus/console_libraries'
-      - '--web.console.templates=/etc/prometheus/consoles'
-      - '--storage.tsdb.retention.time=200h'
-      - '--web.enable-lifecycle'
-
-  # Grafana for visualization
-  grafana:
-    image: grafana/grafana:latest
-    ports:
-      - "3001:3000"
-    environment:
-      - GF_SECURITY_ADMIN_PASSWORD=admin
-    volumes:
-      - grafana-data:/var/lib/grafana
-    networks:
-      - novacron-network
-    restart: unless-stopped
+      - api
 
 volumes:
   postgres-data:
-  redis-data:
-  prometheus-data:
-  grafana-data:
-
-networks:
-  novacron-network:
-    driver: bridge
+  api-data:

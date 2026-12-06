@@ -16,6 +16,9 @@
 
 set -euo pipefail
 
+# shellcheck source=deploy/scripts/lib-secrets.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib-secrets.sh"
+
 ENV_FILE="/etc/novacron/novacron.env"
 DB_URL_ARG=""
 DUMP=""
@@ -102,8 +105,12 @@ fi
 
 pg_restore --list "$DUMP" >/dev/null 2>&1 || die "$DUMP is not a pg_restore archive (pg_dump -Fc output)"
 
-DB_NAME="$(psql "$DB_URL_ARG" -tAqc 'SELECT current_database()')" \
-  || die "cannot connect to $DB_URL_ARG (check the server is up and the URL credentials)"
+# The password reaches psql/pg_restore through PGPASSWORD, never their argv.
+pg_use_url "$DB_URL_ARG"
+DB_URL_SAFE="$(redact_url "$DB_URL_ARG")"
+
+DB_NAME="$(psql "$PG_URL" -tAqc 'SELECT current_database()')" \
+  || die "cannot connect to $DB_URL_SAFE (check the server is up and the URL credentials)"
 
 # An active control plane both races the restore and will be serving rows that
 # no longer exist mid-restore.
@@ -118,13 +125,13 @@ if command -v systemctl >/dev/null 2>&1; then
   done
 fi
 
-EXISTING="$(psql "$DB_URL_ARG" -tAqc \
+EXISTING="$(psql "$PG_URL" -tAqc \
   "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'")" || EXISTING="0"
 if [ "$EXISTING" -gt 0 ] && [ "$FORCE" != "1" ]; then
   refuse "$DB_NAME already has $EXISTING public tables — restore would overwrite them. Re-run with --force to drop and recreate the objects in the dump."
 fi
 
-RESTORE_ARGS=(--dbname="$DB_URL_ARG" --exit-on-error)
+RESTORE_ARGS=(--dbname="$PG_URL" --exit-on-error)
 if [ "$JOBS" -gt 1 ]; then
   RESTORE_ARGS+=(--jobs="$JOBS")
 else
@@ -144,7 +151,7 @@ log "restoring $DUMP into $DB_NAME (jobs=$JOBS)"
 pg_restore "${RESTORE_ARGS[@]}" "$DUMP" \
   || die "pg_restore failed — with --single-transaction the database is unchanged; fix the reported error and retry"
 
-TABLES="$(psql "$DB_URL_ARG" -tAqc \
+TABLES="$(psql "$PG_URL" -tAqc \
   "SELECT count(*) FROM information_schema.tables WHERE table_schema='public'")"
 log "restore ok: $DB_NAME now has $TABLES public tables"
 log "reminder: start the units again ('sudo systemctl start novacron-api-server') and check /health"

@@ -1,262 +1,110 @@
-# Docker Compose configuration for comprehensive testing environment
-version: '3.8'
+# Test environment (make test-env-up / test-env-down): postgres (database
+# novacron_test, migrated by `migrate`), Redis, and the api-server, for the
+# api-server tests that need a live database and for manual API testing.
+# Host ports are published on 127.0.0.1 only:
+#   TEST_POSTGRES_PORT (11432)  TEST_REDIS_PORT (16379)  TEST_API_PORT (18090)
+#
+# Profiles: testing (test-runner: backend/core short tests in a container),
+# security (OWASP ZAP baseline scan). Load drills: scripts/perf.
+# Credentials here are throwaway test values on loopback only.
+
+name: novacron-test
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
 
 services:
-  # ============================================================================
-  # Database Services
-  # ============================================================================
   postgres:
-    image: postgres:13-alpine
-    container_name: novacron-test-postgres
+    image: postgres:17.12-alpine
+    logging: *logging
     environment:
       POSTGRES_DB: novacron_test
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
     ports:
-      # Host 5432 is taken by a host-native postgres on this dev box; map to
-      # the repo-canonical non-colliding external port (docker-compose.yml
-      # uses 11432 for the same purpose).
-      - "11432:5432"
+      - "127.0.0.1:${TEST_POSTGRES_PORT:-11432}:5432"
     volumes:
       - postgres_test_data:/var/lib/postgresql/data
-      - ./scripts/init-test-db.sql:/docker-entrypoint-initdb.d/init.sql
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 10s
+      test: ["CMD-SHELL", "pg_isready -U postgres -d novacron_test"]
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
-  # ============================================================================
-  # Redis Cache Cluster for Testing
-  # ============================================================================
   redis-master:
-    image: redis:7-alpine
-    container_name: novacron-test-redis-master
-    command: redis-server --port 6379 --appendonly yes
+    image: redis:7.4.12-alpine
+    logging: *logging
+    command: ["redis-server", "--appendonly", "yes"]
     ports:
-      # Host 6379 is taken by a host-native redis-server on this dev box.
-      - "16379:6379"
+      - "127.0.0.1:${TEST_REDIS_PORT:-16379}:6379"
     volumes:
       - redis_master_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
+      interval: 5s
       timeout: 5s
-      retries: 3
+      retries: 10
 
-  redis-replica-1:
-    image: redis:7-alpine
-    container_name: novacron-test-redis-replica-1
-    command: redis-server --port 6379 --replicaof redis-master 6379 --appendonly yes
-    ports:
-      - "6380:6379"
-    volumes:
-      - redis_replica1_data:/data
-    depends_on:
-      - redis-master
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-
-  redis-replica-2:
-    image: redis:7-alpine
-    container_name: novacron-test-redis-replica-2
-    command: redis-server --port 6379 --replicaof redis-master 6379 --appendonly yes
-    ports:
-      - "6381:6379"
-    volumes:
-      - redis_replica2_data:/data
-    depends_on:
-      - redis-master
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-
-  # ============================================================================
-  # Message Queue for Testing
-  # ============================================================================
-  rabbitmq:
-    image: rabbitmq:3-management-alpine
-    container_name: novacron-test-rabbitmq
-    environment:
-      RABBITMQ_DEFAULT_USER: novacron
-      RABBITMQ_DEFAULT_PASS: novacron123
-    ports:
-      - "5672:5672"
-      - "15672:15672"
-    volumes:
-      - rabbitmq_data:/var/lib/rabbitmq
-    healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "ping"]
-      interval: 30s
-      timeout: 10s
-      retries: 5
-
-  # ============================================================================
-  # Monitoring Stack for Testing
-  # ============================================================================
-  prometheus:
-    image: prom/prometheus:latest
-    container_name: novacron-test-prometheus
-    command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
-      - '--storage.tsdb.path=/prometheus'
-      - '--web.console.libraries=/etc/prometheus/console_libraries'
-      - '--web.console.templates=/etc/prometheus/consoles'
-      - '--storage.tsdb.retention.time=7d'
-      - '--web.enable-lifecycle'
-    ports:
-      - "9090:9090"
-    volumes:
-      - ./deployment/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./deployment/monitoring/alerting-rules.yml:/etc/prometheus/alerting-rules.yml:ro
-      - prometheus_data:/prometheus
-    depends_on:
-      - redis-master
-    healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:9090/-/healthy"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-
-  grafana:
-    image: grafana/grafana:latest
-    container_name: novacron-test-grafana
-    environment:
-      - GF_SECURITY_ADMIN_USER=admin
-      - GF_SECURITY_ADMIN_PASSWORD=admin123
-      - GF_INSTALL_PLUGINS=redis-datasource
-    ports:
-      - "3001:3000"
-    volumes:
-      - grafana_data:/var/lib/grafana
-    depends_on:
-      - prometheus
-    healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:3000/api/health || exit 1"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-
-  # ============================================================================
-  # NovaCron Application Services for Testing
-  # ============================================================================
-  # Applies database/migrations (golang-migrate) before the API starts; the
-  # api-server refuses to boot against an unmigrated schema.
   migrate:
+    image: ${NOVACRON_REGISTRY:-novacron}/novacron-migrate:${NOVACRON_VERSION:-dev}
     build:
-      context: .
-      dockerfile: docker/migrate.Dockerfile
-    container_name: novacron-test-migrate
+      context: ./database
+      dockerfile: Dockerfile.migrate
     restart: "no"
+    logging: *logging
     environment:
-      - DB_URL=postgresql://postgres:postgres@postgres:5432/novacron_test?sslmode=disable
+      DB_URL: postgres://postgres:postgres@postgres:5432/novacron_test?sslmode=disable
     depends_on:
       postgres:
         condition: service_healthy
 
   api-server:
+    image: ${NOVACRON_REGISTRY:-novacron}/novacron-api:${NOVACRON_VERSION:-dev}
     build:
       context: .
       dockerfile: docker/api.Dockerfile
-    container_name: novacron-test-api-server
-    # Env names follow backend/pkg/config/config.go; REST and WebSocket share
-    # the single API_PORT listener.
+    logging: *logging
     environment:
-      - DB_URL=postgresql://postgres:postgres@postgres:5432/novacron_test?sslmode=disable
-      - API_PORT=8090
-      - AUTH_SECRET=test-auth-secret-key-for-testing
-      - LOG_LEVEL=debug
-      - CORS_ALLOWED_ORIGINS=http://localhost:8092,http://localhost:3001
+      API_PORT: 8090
+      LOG_LEVEL: debug
+      DB_URL: postgres://postgres:postgres@postgres:5432/novacron_test?sslmode=disable
+      # Test-only values (quoted: an all-digit value would become a YAML
+      # number, 7.46e+63), never used outside this stack.
+      AUTH_SECRET: "test-only-auth-secret-0000000000000000000000000000000000000001"
+      NOVACRON_MIGRATION_SECRET: "test-only-migration-secret-000000000000000000000000000000000002"
+      NOVACRON_PROCESS_SANDBOX: none
     ports:
-      # Host 8090 is squatted by an unrelated host process on this dev box
-      # (uvicorn); remap host side.
-      - "8095:8090"
+      - "127.0.0.1:${TEST_API_PORT:-18090}:8090"
+    volumes:
+      - api_test_data:/var/lib/novacron
     depends_on:
       postgres:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
-      redis-master:
-        condition: service_healthy
     healthcheck:
-      # docker/api.Dockerfile's runtime stage installs wget, not curl.
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:8090/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 60s
-    volumes:
-      # No ./backend bind mount: the image ships a compiled binary plus the
-      # /app/api Python service; a host bind mount would shadow it.
-      - api_logs:/var/log/novacron
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8090/readyz"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
 
-  hypervisor-service:
-    build:
-      context: .
-      dockerfile: docker/hypervisor.Dockerfile
-    container_name: novacron-test-hypervisor
-    environment:
-      - API_URL=http://api-server:8090
-      - REDIS_URL=redis://redis-master:6379
-      - HYPERVISOR_PORT=9000
-      - NODE_ID=test-node-1
-      - TEST_MODE=true
-      - MOCK_LIBVIRT=true
-    ports:
-      - "9000:9000"
-    depends_on:
-      api-server:
-        condition: service_healthy
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - hypervisor_data:/var/lib/novacron
-    healthcheck:
-      # alpine image: busybox wget only; the hypervisor binary serves /healthz.
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9000/healthz"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-
-  frontend:
-    build:
-      context: .
-      dockerfile: docker/frontend.Dockerfile
-    container_name: novacron-test-frontend
-    environment:
-      # Host-published API origin; WebSocket origin is derived from it.
-      - NEXT_PUBLIC_API_URL=http://localhost:8095
-      - NODE_ENV=test
-    ports:
-      - "8092:3000"
-    depends_on:
-      - api-server
-    healthcheck:
-      # node:18-alpine has no curl and the app has no /api/health route.
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:3000/"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-
-  # ============================================================================
-  # Testing Utilities
-  # ============================================================================
   test-runner:
+    profiles: ["testing"]
     build:
       context: .
       dockerfile: docker/test-runner.Dockerfile
-    container_name: novacron-test-runner
+    image: ${NOVACRON_REGISTRY:-novacron}/novacron-test-runner:${NOVACRON_VERSION:-dev}
+    logging: *logging
     environment:
-      - DB_URL=postgresql://postgres:postgres@postgres:5432/novacron_test?sslmode=disable
-      - REDIS_URL=redis://redis-master:6379
-      - API_URL=http://api-server:8090
-      - UI_URL=http://frontend:3000
-      - TEST_TIMEOUT=30m
-      - GO_TEST_FLAGS=-v -race
+      DB_URL: postgres://postgres:postgres@postgres:5432/novacron_test?sslmode=disable
+      REDIS_URL: redis://redis-master:6379
+      API_URL: http://api-server:8090
+      TEST_TIMEOUT: 30m
+      GO_TEST_FLAGS: -v -race
     volumes:
       - ./backend:/app
       - ./test-results:/test-results
@@ -268,123 +116,24 @@ services:
         condition: service_healthy
       api-server:
         condition: service_healthy
-    profiles:
-      - testing
 
-  load-tester:
-    image: grafana/k6:latest
-    container_name: novacron-load-tester
-    environment:
-      - API_URL=http://api-server:8090
-      - VUS=10
-      - DURATION=5m
-    volumes:
-      - ./tests/load:/scripts
-      - ./load-test-results:/results
-    depends_on:
-      - api-server
-    profiles:
-      - load-testing
-
-  # ============================================================================
-  # Security Testing
-  # ============================================================================
   security-scanner:
-    image: owasp/zap2docker-stable:latest
-    container_name: novacron-security-scanner
-    command: zap-baseline.py -t http://api-server:8090 -J zap-report.json
+    profiles: ["security"]
+    image: ghcr.io/zaproxy/zaproxy:2.17.1
+    logging: *logging
+    command: ["zap-baseline.py", "-t", "http://api-server:8090", "-J", "zap-report.json"]
     volumes:
       - ./security-results:/zap/wrk
     depends_on:
-      - api-server
-    profiles:
-      - security
+      api-server:
+        condition: service_healthy
 
-  # ============================================================================
-  # Mock External Services for Testing
-  # ============================================================================
-  mock-aws-service:
-    image: localstack/localstack:latest
-    container_name: novacron-mock-aws
-    environment:
-      - SERVICES=ec2,s3,iam
-      - DEBUG=1
-      - DATA_DIR=/tmp/localstack/data
-      - DOCKER_HOST=unix:///var/run/docker.sock
-    ports:
-      - "4566:4566"
-    volumes:
-      - localstack_data:/tmp/localstack
-      - /var/run/docker.sock:/var/run/docker.sock
-    profiles:
-      - multicloud
-
-  mock-cloud-metadata:
-    image: nginx:alpine
-    container_name: novacron-mock-metadata
-    volumes:
-      - ./tests/mocks/cloud-metadata:/usr/share/nginx/html:ro
-    ports:
-      - "8080:80"
-    profiles:
-      - multicloud
-
-  # ============================================================================
-  # Network Testing & Simulation
-  # ============================================================================
-  network-simulator:
-    image: nicolaka/netshoot:latest
-    container_name: novacron-network-simulator
-    privileged: true
-    command: sleep infinity
-    volumes:
-      - ./tests/network:/scripts
-    profiles:
-      - network-testing
-
-# ============================================================================
-# Named Volumes
-# ============================================================================
 volumes:
   postgres_test_data:
-    driver: local
   redis_master_data:
-    driver: local
-  redis_replica1_data:
-    driver: local
-  redis_replica2_data:
-    driver: local
-  rabbitmq_data:
-    driver: local
-  prometheus_data:
-    driver: local
-  grafana_data:
-    driver: local
-  api_logs:
-    driver: local
-  hypervisor_data:
-    driver: local
+  api_test_data:
   go_mod_cache:
-    driver: local
-  localstack_data:
-    driver: local
 
-# ============================================================================
-# Networks
-# ============================================================================
 networks:
   default:
-    name: novacron-test-network
-    driver: bridge
-    ipam:
-      config:
-        - subnet: 172.20.0.0/16
-
-# ============================================================================
-# Profiles for Different Testing Scenarios
-# ============================================================================
-# Usage Examples:
-# docker compose -f docker-compose.test.yml --profile testing up -d
-# docker compose -f docker-compose.test.yml --profile load-testing up load-tester
-# docker compose -f docker-compose.test.yml --profile security up security-scanner
-# docker compose -f docker-compose.test.yml --profile multicloud up mock-aws-service
+    name: novacron-test

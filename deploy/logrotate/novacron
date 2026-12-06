@@ -1,0 +1,16 @@
+# Rotation for the optional file log (LOG_OUTPUT=/var/log/novacron/<file>).
+# By default the units log to journald, which rotates by itself
+# (SystemMaxUse= in /etc/systemd/journald.conf). The api-server has no SIGHUP
+# reopen, but it opens the file with O_APPEND, so copytruncate is safe.
+# Installed by deploy/scripts/install-node.sh as /etc/logrotate.d/novacron.
+/var/log/novacron/*.log {
+    daily
+    rotate 14
+    maxsize 100M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    su novacron novacron
+}

@@ -1,101 +1,54 @@
-# Build stage for Go API
-FROM golang:1.25-alpine AS go-builder
+# NovaCron canonical api-server image (backend/cmd/api-server).
+#
+# Built by CI (ci.yml), published by release.yml as novacron-api, and run by
+# docker-compose.yml. The image holds the static Go binary plus the two
+# runtime tools the server shells out to inside a container: qemu-img (VM
+# disk images and backups) and busybox wget (HEALTHCHECK).
 
-# Install build dependencies
-RUN apk add --no-cache git gcc musl-dev
+FROM golang:1.27-alpine AS go-builder
 
-# Set working directory
 WORKDIR /app
 
-# Copy go mod and sum files (sdk/ is a module-replacement target of go.mod)
+# backend/core, backend/core/orchestration and backend/pkg/logger are replace
+# targets of the root go.mod, so they must be present before `go mod download`.
 COPY go.mod go.sum ./
-COPY sdk/go/go.mod sdk/go/go.sum ./sdk/go/
-
-# Copy backend directory first (needed for module replacement)
-COPY sdk ./sdk
 COPY backend ./backend
 
-# Download dependencies
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
 
-# Build the API service
-RUN CGO_ENABLED=0 GOOS=linux go build -a -o novacron-api ./backend/cmd/api-server
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
+    -o /out/novacron-api ./backend/cmd/api-server
 
-# Python build stage - Ubuntu 24.04 Python 3.12
-FROM python:3.12-slim AS py-builder
+FROM alpine:3.24.4
 
-# Set working directory
-WORKDIR /app
+RUN apk add --no-cache ca-certificates qemu-img tzdata && \
+    addgroup -g 1000 -S novacron && \
+    adduser -u 1000 -S -D -H -G novacron novacron && \
+    mkdir -p /var/lib/novacron/vms /var/lib/novacron/backups && \
+    chown -R novacron:novacron /var/lib/novacron && \
+    chmod 0700 /var/lib/novacron
 
-# Copy requirements file
-COPY backend/services/requirements.txt .
+COPY --from=go-builder /out/novacron-api /usr/local/bin/novacron-api
 
-# Install dependencies in a virtual environment
-RUN python -m venv /venv && \
-    /venv/bin/pip install --no-cache-dir --upgrade pip && \
-    /venv/bin/pip install --no-cache-dir -r requirements.txt
+# STORAGE_PATH holds VM disks; NOVACRON_BACKUP_PATH defaults to its sibling
+# /var/lib/novacron/backups. Mount one volume at /var/lib/novacron.
+ENV API_PORT=8090 \
+    LOG_LEVEL=info \
+    STORAGE_PATH=/var/lib/novacron/vms \
+    TZ=UTC
 
-# Final stage - Ubuntu 24.04 Python 3.12
-FROM python:3.12-slim
+VOLUME ["/var/lib/novacron"]
 
-# Set working directory
-WORKDIR /app
+USER novacron:novacron
 
-# Install runtime dependencies (wget: HEALTHCHECK; netcat: api-entrypoint.sh's
-# DB/hypervisor readiness polls — without it every `nc -z` fails and the
-# entrypoint burns its 30 retries on each boot).
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    wget \
-    netcat-openbsd \
-    && rm -rf /var/lib/apt/lists/*
-
-# Create novacron user
-RUN groupadd -r novacron && useradd -r -g novacron novacron
-
-# Create necessary directories
-RUN mkdir -p /etc/novacron /var/run/novacron /var/log/novacron
-RUN chown -R novacron:novacron /etc/novacron /var/run/novacron /var/log/novacron
-
-# Copy Go binary from builder
-COPY --from=go-builder /app/novacron-api /usr/local/bin/
-
-# Copy Python virtual environment
-COPY --from=py-builder /venv /venv
-
-# Copy Python API service
-COPY backend/services/api /app/api
-COPY backend/services/common /app/common
-
-# Expose ports
 EXPOSE 8090
 
-# Set user
-USER novacron
+# /livez answers whenever the process can serve HTTP; /readyz also needs the
+# database (see server_lifecycle.go).
+HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=3 \
+    CMD wget -q -O /dev/null "http://127.0.0.1:${API_PORT}/livez" || exit 1
 
-# Set environment variables
-ENV PATH="/venv/bin:$PATH" \
-    PYTHONPATH="/app" \
-    LOG_LEVEL=info \
-    API_PORT=8090
-
-# Add entrypoint script
-COPY docker/api-entrypoint.sh /usr/local/bin/
-USER root
-RUN chmod +x /usr/local/bin/api-entrypoint.sh
-USER novacron
-
-# Canonical api-server registers GET /health (no /api prefix). Healthcheck
-# used to probe /api/health — a path that does not exist — causing perpetual
-# unhealthy flaps. Also feed the exec directly to the application: the
-# previous " --config /etc/novacron/config.yaml" argument was dropped by the
-# binary (no flag parsing exists in backend/cmd/api-server) but misled
-# operators into thinking a config file was load-bearing.
-HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
-    CMD wget -q -O /dev/null http://localhost:8090/health || exit 1
-
-# Set entrypoint
-ENTRYPOINT ["api-entrypoint.sh"]
-
-# Default command
-CMD ["novacron-api"]
+ENTRYPOINT ["/usr/local/bin/novacron-api"]

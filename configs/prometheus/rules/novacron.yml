@@ -1,0 +1,92 @@
+# Recording and alerting rules for the metrics the stack really exports:
+#   api-server      novacron_http_*, go_sql_* (db_name="novacron"),
+#                   novacron_websocket_* , go_* and process_* runtime series
+#   postgres-exporter pg_*
+# Checked with: promtool check rules configs/prometheus/rules/novacron.yml
+
+groups:
+  - name: novacron-api.recording
+    rules:
+      - record: job:novacron_http_requests:rate5m
+        expr: sum by (job) (rate(novacron_http_requests_total[5m]))
+
+      - record: job:novacron_http_errors:ratio_rate5m
+        expr: |
+          sum by (job) (rate(novacron_http_requests_total{status_class="5xx"}[5m]))
+            /
+          sum by (job) (rate(novacron_http_requests_total[5m]))
+
+      - record: job:novacron_http_request_duration_seconds:p95_5m
+        expr: histogram_quantile(0.95, sum by (job, le) (rate(novacron_http_request_duration_seconds_bucket[5m])))
+
+  - name: novacron-api.alerts
+    rules:
+      - alert: NovaCronAPIDown
+        expr: up{job="novacron-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "NovaCron API metrics endpoint is unreachable"
+          description: "Prometheus has not scraped {{ $labels.instance }} for 2 minutes."
+
+      - alert: NovaCronAPIHighErrorRate
+        expr: job:novacron_http_errors:ratio_rate5m > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 5% of API requests fail with 5xx"
+          description: "5xx ratio is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: NovaCronAPIHighLatency
+        expr: job:novacron_http_request_duration_seconds:p95_5m > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API p95 latency above 1s"
+          description: "p95 request latency is {{ $value | humanizeDuration }}."
+
+      - alert: NovaCronDBPoolSaturated
+        expr: |
+          go_sql_in_use_connections{db_name="novacron"}
+            / on (instance, job, db_name)
+          go_sql_max_open_connections{db_name="novacron"} > 0.9
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API database pool is above 90% in use"
+          description: "{{ $value | humanizePercentage }} of DB_MAX_CONNECTIONS are in use."
+
+  - name: postgres.alerts
+    rules:
+      - alert: PostgresDown
+        expr: pg_up == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "PostgreSQL is not answering the exporter"
+          description: "pg_up has been 0 on {{ $labels.instance }} for 2 minutes."
+
+      - alert: PostgresConnectionsHigh
+        expr: sum by (instance) (pg_stat_activity_count) / on (instance) group_left max by (instance) (pg_settings_max_connections) > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL connections above 80% of max_connections"
+          description: "{{ $value | humanizePercentage }} of max_connections are in use."
+
+  - name: scrape.alerts
+    rules:
+      - alert: ScrapeTargetDown
+        expr: up == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Scrape target {{ $labels.job }} is down"
+          description: "{{ $labels.instance }} has been down for 5 minutes."

@@ -1,0 +1,4 @@
+# Alerting rules live in Prometheus (configs/prometheus/rules); Grafana
+# provisions no alert rules, contact points or policies. The file exists so
+# Grafana finds the directory (it logs an error at startup when it is missing).
+apiVersion: 1

@@ -1,0 +1,53 @@
+# Build context filter for every image built with the repository root as
+# context (docker/api.Dockerfile, docker/frontend.Dockerfile,
+# docker/test-runner.Dockerfile, tests/e2e/docker/Dockerfile). Keeps the
+# context small and keeps local secrets and tool state out of images.
+
+# VCS and agent/tool state
+.git
+.github
+.gitnexus
+.claude
+.claude-flow
+.codemap
+.codebase-memory
+.swarm
+.hive-mind
+.serena
+.beads
+.omp
+.paul
+.augment
+.bmad-core
+.gemini
+.qwen
+
+# Local secrets and TLS material
+.env
+.env.*
+certs
+**/*.pem
+**/*.key
+
+# Dependencies and build output (each Dockerfile installs/builds its own)
+**/node_modules
+**/.next
+**/.swc
+bin
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.venv
+**/.mypy_cache
+
+# Test and run artifacts
+**/coverage
+**/*.log
+**/*.test
+**/*.out
+**/*.prof
+test-results
+backups
+
+# Documentation is not needed by any image
+docs

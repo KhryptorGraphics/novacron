@@ -1,0 +1,5 @@
+# No plugin apps are provisioned. The file exists so Grafana finds the
+# directory (it logs an error at startup when provisioning/plugins is missing).
+apiVersion: 1
+
+apps: []

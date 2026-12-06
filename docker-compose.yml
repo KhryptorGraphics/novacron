@@ -1,347 +1,452 @@
-# NovaCron Docker Compose - Ubuntu 24.04 with Python 3.12 support
-version: '3.8'
+# NovaCron production stack (single host, docker compose v2).
+#
+#   nginx (TLS front door, the only service on public ports)
+#     ├─ /api/, /ws/, /graphql, /webhooks/, /health -> api (canonical api-server)
+#     └─ everything else                            -> frontend (Next.js)
+#   migrate   applies database/migrations once per `up`, then exits 0
+#   postgres  state; not published
+#   prometheus, grafana, postgres-exporter: monitoring, bound to 127.0.0.1
+#   profile "ai": ai-engine + redis (optional Python AI engine)
+#
+# Configuration: copy .env.production.example to .env.production (gitignored)
+# and run `docker compose --env-file .env.production up -d` (or
+# `make prod-up`). Compose refuses to start without these; generate secrets
+# with `openssl rand -hex 32` (hex keeps them URL-safe inside DB_URL):
+#   AUTH_SECRET, NOVACRON_MIGRATION_SECRET, POSTGRES_PASSWORD,
+#   GRAFANA_ADMIN_PASSWORD, NOVACRON_PUBLIC_URL (origin users open, e.g.
+#   https://novacron.example.com; it becomes the CORS/WebSocket origin)
+# Profile "ai" also needs REDIS_PASSWORD (redis refuses to start without it).
+#
+# TLS: generate the pair at deploy time (never commit or reuse a key) into
+# ./certs (or NOVACRON_TLS_DIR) as novacron.crt + novacron.key, readable by
+# uid 101 (nginx): `chown 101:101` + mode 0600 as root, else mode 0644.
+# Self-signed first boot:
+#   mkdir -p certs && openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+#     -keyout certs/novacron.key -out certs/novacron.crt -subj "/CN=novacron.local" \
+#     && chmod 0644 certs/novacron.key
+#
+# Images: novacron images are ${NOVACRON_REGISTRY}/novacron-<name>:${NOVACRON_VERSION}
+# (defaults build locally as novacron/novacron-<name>:dev; set
+# NOVACRON_REGISTRY=ghcr.io/khryptorgraphics and NOVACRON_VERSION=<release>
+# to run published images). Upgrade: change NOVACRON_VERSION (or rebuild),
+# `docker compose up -d`; migrate runs before the new api starts.
+#
+# Backups: scripts/ops/pg-backup.sh and scripts/ops/pg-restore.sh.
+
+name: novacron
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-service: &service
+  restart: unless-stopped
+  logging: *logging
+  security_opt:
+    - "no-new-privileges:true"
+  networks:
+    - novacron-network
 
 services:
-  # Postgres database - SECURITY HARDENED
   postgres:
-    image: postgres:15-alpine
-    restart: unless-stopped
-    user: "70:70"  # postgres user
+    <<: *service
+    image: postgres:17.12-alpine
+    user: "70:70"
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: novacron
+      POSTGRES_USER: ${POSTGRES_USER:-novacron}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required (openssl rand -hex 32)}
+      POSTGRES_DB: ${POSTGRES_DB:-novacron}
       POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
-    ports:
-      - "11432:5432"  # External port >11111 as required
     volumes:
-      - postgres_data:/var/lib/postgresql/data:rw
-    cap_drop:
-      - ALL
-    cap_add:
-      - SETUID
-      - SETGID
-      - DAC_OVERRIDE
-    security_opt:
-      - "no-new-privileges:true"
+      - postgres_data:/var/lib/postgresql/data
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=100m
-      - /var/run/postgresql:noexec,nosuid,size=100m
+      - /tmp:noexec,nosuid,size=64m
+      - /var/run/postgresql:noexec,nosuid,size=16m
+    shm_size: 256m
+    cap_drop:
+      - ALL
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 5s
-      retries: 5
-    networks:
-      - novacron-network
-
-  # Hypervisor service - SECURITY HARDENED
-  hypervisor:
-    build:
-      context: .
-      dockerfile: docker/hypervisor.Dockerfile
-    image: novacron/hypervisor:latest
-    restart: unless-stopped
-    user: "1000:1000"
-    environment:
-      NODE_ID: node1
-      LOG_LEVEL: info
-      STORAGE_PATH: /var/lib/novacron/vms
-      CLUSTER_ADDR: api:8090
-    volumes:
-      - hypervisor_data:/var/lib/novacron/vms:rw
-    cap_drop:
-      - ALL
-    cap_add:
-      - NET_ADMIN  # Only required capability for network management
-    security_opt:
-      - "no-new-privileges:true"
-      - "seccomp:unconfined"  # Required for hypervisor operations
-    read_only: true
-    tmpfs:
-      - /tmp:noexec,nosuid,size=100m
-      - /var/run:noexec,nosuid,size=100m
-    depends_on:
-      - api
-    networks:
-      - novacron-network
+      retries: 10
+      start_period: 20s
+    stop_grace_period: 60s
     deploy:
       resources:
         limits:
-          cpus: '4'
-          memory: 8G
-
-  # Redis Master for caching and AI Engine - SECURITY HARDENED
-  redis-master:
-    image: redis:7-alpine
-    restart: unless-stopped
-    user: "999:999"  # redis user
-    command: >
-      redis-server
-      --port 6379
-      --bind 0.0.0.0
-      --protected-mode yes
-      --requirepass ${REDIS_PASSWORD}
-      --maxmemory 1gb
-      --maxmemory-policy allkeys-lru
-      --save 900 1
-      --appendonly yes
-      --dir /data
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis_data:/data:rw
-    cap_drop:
-      - ALL
-    security_opt:
-      - "no-new-privileges:true"
-    read_only: true
-    tmpfs:
-      - /tmp:noexec,nosuid,size=100m
-    networks:
-      - novacron-network
-    healthcheck:
-      test: ["CMD", "redis-cli", "--no-auth-warning", "-a", "${REDIS_PASSWORD}", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 3
-    deploy:
-      resources:
-        limits:
+          cpus: "2"
           memory: 1G
-          cpus: '2.0'
 
-  # AI Engine service (Python 3.12) - SECURITY HARDENED
-  ai-engine:
+  # One-shot: golang-migrate over database/migrations (database/Dockerfile.migrate,
+  # the image release.yml publishes as novacron-migrate). Runs on every `up`;
+  # an up-to-date schema is a no-op. The api waits for it to exit 0.
+  # No healthcheck: it is a job, not a long-running service.
+  migrate:
+    image: ${NOVACRON_REGISTRY:-novacron}/novacron-migrate:${NOVACRON_VERSION:-dev}
     build:
-      context: ./ai-engine
-      dockerfile: Dockerfile
-    image: novacron/ai-engine:latest
-    restart: unless-stopped
-    user: "1000:1000"  # aiengine user from Dockerfile
-    # Env names follow ai-engine/ai_engine/config.py prefixes
-    # (DB_ REDIS_ ML_ NOVACRON_ MONITORING_ SECURITY_).
-    environment:
-      MONITORING_LOG_LEVEL: INFO
-      REDIS_URL: redis://:${REDIS_PASSWORD}@redis-master:6379
-      ML_MODEL_STORAGE_PATH: /var/lib/novacron/ai-models
-      # The api-server serves REST and WebSocket on one listener (API_PORT).
-      NOVACRON_API_URL: http://api:8090
-      NOVACRON_WS_URL: ws://api:8090
-    ports:
-      - "8093:8093"
-    volumes:
-      - ai_models:/var/lib/novacron/ai-models:rw
-    cap_drop:
-      - ALL
+      context: ./database
+      dockerfile: Dockerfile.migrate
+    restart: "no"
+    logging: *logging
     security_opt:
       - "no-new-privileges:true"
-    read_only: true
-    tmpfs:
-      - /tmp:noexec,nosuid,size=200m
-      - /var/log/novacron-ai:noexec,nosuid,size=100m
-    depends_on:
-      redis-master:
-        condition: service_healthy
     networks:
       - novacron-network
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8093/health"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-    deploy:
-      resources:
-        limits:
-          memory: 4G
-          cpus: '2.0'
-
-  # DB migration tool - builds & runs database/migrate.go (its own Go module)
-  # against postgres before the API starts, and publishes the migrate-db
-  # binary onto a shared volume so api-entrypoint.sh can defensively re-run
-  # it (idempotent). See docker/migrate.Dockerfile.
-  migrate:
-    build:
-      context: .
-      dockerfile: docker/migrate.Dockerfile
-    image: novacron/migrate:latest
-    restart: "no"
-    user: "1000:1000"
     environment:
-      # NOTE: sslmode=disable is correct here — the postgres:15-alpine
-      # container in this stack has no TLS cert configured (no ssl=on,
-      # no cert/key mounted); sslmode=require against it fails outright
-      # with "pq: SSL is not enabled on the server" (verified live). This
-      # traffic stays on the internal `novacron-network` bridge only.
-      DB_URL: postgresql://postgres:postgres@postgres:5432/novacron?sslmode=disable
-    volumes:
-      - migrate_bin:/shared/bin:rw
-    cap_drop:
-      - ALL
-    security_opt:
-      - "no-new-privileges:true"
+      DB_URL: postgres://${POSTGRES_USER:-novacron}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-novacron}?sslmode=disable
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=50m
+      - /tmp:noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
     depends_on:
       postgres:
         condition: service_healthy
-    networks:
-      - novacron-network
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 256M
 
-  # API service - SECURITY HARDENED
   api:
+    <<: *service
+    image: ${NOVACRON_REGISTRY:-novacron}/novacron-api:${NOVACRON_VERSION:-dev}
     build:
       context: .
       dockerfile: docker/api.Dockerfile
-    image: novacron/api:latest
-    restart: unless-stopped
-    user: "1000:1000"  # novacron user from Dockerfile
     environment:
-      LOG_LEVEL: info
       API_PORT: 8090
-      DB_URL: postgresql://postgres:postgres@postgres:5432/novacron?sslmode=disable
-      AUTH_SECRET: ${AUTH_SECRET}
-      HYPERVISOR_ADDRS: hypervisor:9000
-      # NOTE: the canonical api-server reads no REDIS_*/CACHE_* keys
-      # (backend/pkg/config/config.go has no consumers); they were removed so
-      # operators stop believing the API caches through Redis. The redis
-      # service is still started for the hypervisor's auth persistence and
-      # the AI engine.
-      # Shared secret validated (fail-closed) by /internal/migrate and
-      # related /internal/* endpoints for cross-node migration coordination.
-      # Generate a real value with: openssl rand -hex 32
-      NOVACRON_MIGRATION_SECRET: ${NOVACRON_MIGRATION_SECRET}
-      # Fabric jobs run unsandboxed here: this hardened container (cap_drop
-      # ALL, no-new-privileges, default seccomp) cannot create the user/mount
-      # namespaces bubblewrap needs. The systemd units run them under bwrap.
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DB_URL: postgres://${POSTGRES_USER:-novacron}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-novacron}?sslmode=disable
+      AUTH_SECRET: ${AUTH_SECRET:?AUTH_SECRET is required (openssl rand -hex 32)}
+      NOVACRON_MIGRATION_SECRET: ${NOVACRON_MIGRATION_SECRET:?NOVACRON_MIGRATION_SECRET is required (openssl rand -hex 32)}
+      # The browser reaches the API through nginx on this origin; it is the
+      # only origin the CORS and WebSocket origin checks accept.
+      CORS_ALLOWED_ORIGINS: ${NOVACRON_PUBLIC_URL:?NOVACRON_PUBLIC_URL is required (e.g. https://novacron.example.com)}
+      FRONTEND_URL: ${NOVACRON_PUBLIC_URL:?NOVACRON_PUBLIC_URL is required}
+      # Self-service signup (new account = viewer in its own organization).
+      # Off unless set to true in the env file.
+      NOVACRON_ALLOW_REGISTRATION: ${NOVACRON_ALLOW_REGISTRATION:-false}
+      # nginx is the only ingress; trust its X-Forwarded-For (the pinned
+      # network below) so the login rate limiter sees the real client.
+      NOVACRON_TRUSTED_PROXIES: ${NOVACRON_NETWORK_SUBNET:-172.28.0.0/16}
+      # Prometheus scrapes api:9100 on the internal network; never published.
+      NOVACRON_METRICS_ADDR: 0.0.0.0:9100
+      STORAGE_PATH: /var/lib/novacron/vms
+      # Fabric jobs run unsandboxed here: this container (cap_drop ALL,
+      # no-new-privileges, default seccomp) cannot create the namespaces
+      # bubblewrap needs. The systemd units run them under bwrap.
       NOVACRON_PROCESS_SANDBOX: none
-    ports:
-      - "8090:8090"  # REST API + WebSocket (single listener)
-    cap_drop:
-      - ALL
-    cap_add:
-      - NET_BIND_SERVICE
-    security_opt:
-      - "no-new-privileges:true"
+    expose:
+      - "8090"
+      - "9100"
+    volumes:
+      - api_data:/var/lib/novacron
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=100m
-    volumes:
-      - migrate_bin:/shared/bin:ro
+      - /tmp:nosuid,size=256m
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8090/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    stop_grace_period: 45s
     depends_on:
       postgres:
         condition: service_healthy
-      redis-master:
-        condition: service_healthy
       migrate:
         condition: service_completed_successfully
-    networks:
-      - novacron-network
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 2G
 
-  # Frontend service - SECURITY HARDENED
   frontend:
+    <<: *service
+    image: ${NOVACRON_REGISTRY:-novacron}/novacron-frontend:${NOVACRON_VERSION:-dev}
     build:
       context: .
       dockerfile: docker/frontend.Dockerfile
       args:
-        # Baked into the browser bundle: must be reachable from the user's
-        # browser, not the compose network (browsers cannot resolve "api").
-        # This file publishes the API on the host at 8090 with no proxy.
-        NEXT_PUBLIC_API_URL: http://localhost:8090
-    image: novacron/frontend:latest
-    restart: unless-stopped
-    user: "1001:1001"  # nextjs user from docker/frontend.Dockerfile
-    environment:
-      NODE_ENV: production
-    ports:
-      - "8092:3000"
-    cap_drop:
-      - ALL
-    security_opt:
-      - "no-new-privileges:true"
+        # Empty: the browser calls the origin it loaded the page from (nginx).
+        NEXT_PUBLIC_API_URL: ""
+    user: "1000:1000"
+    expose:
+      - "3000"
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=100m
-      # Only the cache is writable; mounting tmpfs over /app/.next itself
-      # would hide the production build `next start` needs.
-      - /app/.next/cache:noexec,nosuid,size=200m
-    depends_on:
-      - api
-    networks:
-      - novacron-network
+      - /tmp:noexec,nosuid,size=64m
+      # Only the cache is writable; a tmpfs over /app/.next would hide the build.
+      - /app/.next/cache:noexec,nosuid,uid=1000,gid=1000,size=256m
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 768M
 
-  # Prometheus for metrics - SECURITY HARDENED
+  nginx:
+    <<: *service
+    image: nginx:1.30.8-alpine
+    user: "101:101"
+    # nginx/nginx.conf is a template: substitute NOVACRON_PUBLIC_URL only
+    # (nginx's own $variables stay), then run nginx on the result.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - envsubst '$${NOVACRON_PUBLIC_URL}' < /etc/nginx/nginx.conf.template > /tmp/nginx.conf && exec nginx -c /tmp/nginx.conf -g 'daemon off;'
+    environment:
+      NOVACRON_PUBLIC_URL: ${NOVACRON_PUBLIC_URL:?NOVACRON_PUBLIC_URL is required}
+    ports:
+      - "${NOVACRON_HTTP_PORT:-80}:8080"
+      - "${NOVACRON_HTTPS_PORT:-443}:8443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf.template:ro
+      - ${NOVACRON_TLS_DIR:-./certs}:/etc/nginx/certs:ro
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+      - /var/cache/nginx:noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    # nginx resolves api/frontend per request (resolver 127.0.0.11), so it
+    # starts and recovers independently of their health.
+    depends_on:
+      api:
+        condition: service_started
+      frontend:
+        condition: service_started
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 128M
+
   prometheus:
-    image: prom/prometheus:latest
-    restart: unless-stopped
-    user: "65534:65534"  # nobody user
+    <<: *service
+    image: prom/prometheus:v3.16.0
+    user: "65534:65534"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-30d}
+      - --web.listen-address=:9090
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
     volumes:
       - ./configs/prometheus:/etc/prometheus:ro
-      - prometheus_data:/prometheus:rw
-    command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
-      - '--storage.tsdb.path=/prometheus'
-      - '--web.console.libraries=/etc/prometheus/console_libraries'
-      - '--web.console.templates=/etc/prometheus/consoles'
-      - '--web.enable-lifecycle'
-      - '--web.external-url=http://localhost:9090'
-      - '--storage.tsdb.retention.time=30d'
-    ports:
-      - "9090:9090"
-    cap_drop:
-      - ALL
-    security_opt:
-      - "no-new-privileges:true"
+      - prometheus_data:/prometheus
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=100m
-    networks:
-      - novacron-network
+      - /tmp:noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 1G
 
-  # Grafana for visualization - SECURITY HARDENED
-  grafana:
-    image: grafana/grafana:latest
-    restart: unless-stopped
-    user: "472:0"  # grafana user
+  postgres-exporter:
+    <<: *service
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1
+    user: "65534:65534"
     environment:
-      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
-      GF_USERS_ALLOW_SIGN_UP: 'false'
-      GF_INSTALL_PLUGINS: grafana-piechart-panel
-      GF_SECURITY_DISABLE_GRAVATAR: 'true'
-      GF_SECURITY_COOKIE_SECURE: 'true'
-      GF_SECURITY_COOKIE_SAMESITE: 'strict'
-      GF_SECURITY_STRICT_TRANSPORT_SECURITY: 'true'
-      GF_SECURITY_X_CONTENT_TYPE_OPTIONS: 'true'
-      GF_SECURITY_X_XSS_PROTECTION: 'true'
+      DATA_SOURCE_URI: postgres:5432/${POSTGRES_DB:-novacron}?sslmode=disable
+      DATA_SOURCE_USER: ${POSTGRES_USER:-novacron}
+      DATA_SOURCE_PASS: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    expose:
+      - "9187"
+    read_only: true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9187/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      postgres:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 128M
+
+  grafana:
+    <<: *service
+    image: grafana/grafana:13.3.2
+    user: "472:0"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD is required}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_SECURITY_COOKIE_SAMESITE: strict
+      # Deprecated header that browsers ignore; Grafana warns while it is on.
+      GF_SECURITY_X_XSS_PROTECTION: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      # No plugin downloads at start: the stack needs no external plugin.
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_LOG_MODE: console
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
     volumes:
       - ./configs/grafana/provisioning:/etc/grafana/provisioning:ro
-      - grafana_data:/var/lib/grafana:rw
-    ports:
-      - "3001:3000"
-    cap_drop:
-      - ALL
-    security_opt:
-      - "no-new-privileges:true"
+      - ./configs/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
     read_only: true
     tmpfs:
-      - /tmp:noexec,nosuid,size=100m
-      - /var/log/grafana:noexec,nosuid,size=100m
+      - /tmp:noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     depends_on:
-      - prometheus
-    networks:
-      - novacron-network
+      prometheus:
+        condition: service_started
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 512M
+
+  # Optional AI engine (docker compose --profile ai up -d). Nothing in the
+  # api-server calls it; it is reachable on 127.0.0.1:AI_ENGINE_PORT.
+  redis:
+    <<: *service
+    profiles: ["ai"]
+    image: redis:7.4.12-alpine
+    user: "999:1000"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    # The password goes into a tmpfs config file, not onto the command line.
+    command:
+      - sh
+      - -c
+      - |
+        : "$${REDIS_PASSWORD:?REDIS_PASSWORD is required for the ai profile}"
+        printf 'requirepass %s\n' "$$REDIS_PASSWORD" > /tmp/redis.conf
+        exec redis-server /tmp/redis.conf --appendonly yes --dir /data --maxmemory 512mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=4m,mode=0700,uid=999
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 768M
+
+  ai-engine:
+    <<: *service
+    profiles: ["ai"]
+    image: ${NOVACRON_REGISTRY:-novacron}/novacron-ai-engine:${NOVACRON_VERSION:-dev}
+    build:
+      context: ./ai-engine
+      dockerfile: Dockerfile
+    user: "1000:1000"
+    # Env names follow ai-engine/ai_engine/config.py prefixes. The keys are
+    # not `:?`-required here (that would block the stack without the ai
+    # profile); with ENVIRONMENT=production the engine refuses to start when
+    # SECURITY_API_KEY, ML_MODEL_SIGNING_KEY or NOVACRON_PASSWORD is empty.
+    # For the ai profile set AI_ENGINE_API_KEY, AI_ENGINE_MODEL_SIGNING_KEY
+    # (openssl rand -hex 32) and AI_ENGINE_NOVACRON_USERNAME/_PASSWORD (an API
+    # account the engine logs in with).
+    # First models: docker compose exec ai-engine python -m ai_engine.bootstrap
+    # && docker compose restart ai-engine
+    environment:
+      ENVIRONMENT: production
+      AI_ENGINE_HOST: 0.0.0.0
+      AI_ENGINE_PORT: 8093
+      SECURITY_API_KEY: ${AI_ENGINE_API_KEY:-}
+      ML_MODEL_SIGNING_KEY: ${AI_ENGINE_MODEL_SIGNING_KEY:-}
+      NOVACRON_USERNAME: ${AI_ENGINE_NOVACRON_USERNAME:-ai-engine}
+      NOVACRON_PASSWORD: ${AI_ENGINE_NOVACRON_PASSWORD:-}
+      MONITORING_LOG_LEVEL: INFO
+      REDIS_URL: redis://:${REDIS_PASSWORD:-}@redis:6379
+      ML_MODEL_STORAGE_PATH: /var/lib/novacron/ai-models
+      NOVACRON_API_URL: http://api:8090
+      NOVACRON_WS_URL: ws://api:8090
+    ports:
+      - "127.0.0.1:${AI_ENGINE_PORT:-8093}:8093"
+    volumes:
+      - ai_models:/var/lib/novacron/ai-models
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=256m
+      - /var/log/novacron-ai:noexec,nosuid,size=64m,uid=1000
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8093/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    depends_on:
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 4G
 
 networks:
   novacron-network:
     driver: bridge
+    # Pinned so NOVACRON_TRUSTED_PROXIES can name nginx's network.
+    ipam:
+      config:
+        - subnet: ${NOVACRON_NETWORK_SUBNET:-172.28.0.0/16}
 
 volumes:
   postgres_data:
-  hypervisor_data:
+  api_data:
   prometheus_data:
   grafana_data:
   redis_data:
-  ai_models:  # AI engine models storage
-  migrate_bin:  # shared migrate-db binary (built by the `migrate` service)
+  ai_models:

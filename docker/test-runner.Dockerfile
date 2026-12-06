@@ -3,7 +3,7 @@
 # The compose file bind-mounts ./backend to /app, so /app/core is the
 # backend/core module; its deps (e.g. backend/pkg/logger pseudo-versions)
 # resolve from the module proxy and are cached in the go_mod_cache volume.
-FROM golang:1.25-bookworm
+FROM golang:1.27-bookworm
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git gcc libc6-dev libibverbs-dev \

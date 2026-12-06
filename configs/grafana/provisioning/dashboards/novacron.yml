@@ -1,0 +1,14 @@
+# Loads every dashboard JSON mounted at /etc/grafana/dashboards
+# (configs/grafana/dashboards in the repository) into the "NovaCron" folder.
+apiVersion: 1
+
+providers:
+  - name: novacron
+    folder: NovaCron
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 60
+    options:
+      path: /etc/grafana/dashboards
+      foldersFromFilesStructure: false

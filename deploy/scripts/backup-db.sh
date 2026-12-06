@@ -13,6 +13,9 @@
 
 set -euo pipefail
 
+# shellcheck source=deploy/scripts/lib-secrets.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib-secrets.sh"
+
 ENV_FILE="/etc/novacron/novacron.env"
 OUT_DIR="/var/backups/novacron"
 KEEP=0
@@ -70,18 +73,25 @@ for bin in pg_dump pg_restore psql sha256sum; do
   command -v "$bin" >/dev/null 2>&1 || die "missing '$bin' — install the postgres client package (postgresql-client on Debian/Ubuntu)"
 done
 
-mkdir -p "$OUT_DIR" || die "cannot create $OUT_DIR (need root/sudo)"
+# A dump holds password hashes, session and API tokens: owner-only files in an
+# owner-only directory.
+umask 077
+{ mkdir -p "$OUT_DIR" && chmod 0700 "$OUT_DIR"; } || die "cannot create $OUT_DIR (need root/sudo)"
 [ -w "$OUT_DIR" ] || die "$OUT_DIR is not writable by $(id -un) — run with sudo"
 
-DB_NAME="$(psql "$DB_URL_ARG" -tAqc 'SELECT current_database()')" \
-  || die "cannot connect to $DB_URL_ARG (check the server is up and the URL credentials)"
-[ -n "$DB_NAME" ] || die "connected to $DB_URL_ARG but could not read current_database()"
+# The password reaches psql/pg_dump through PGPASSWORD, never their argv.
+pg_use_url "$DB_URL_ARG"
+DB_URL_SAFE="$(redact_url "$DB_URL_ARG")"
+
+DB_NAME="$(psql "$PG_URL" -tAqc 'SELECT current_database()')" \
+  || die "cannot connect to $DB_URL_SAFE (check the server is up and the URL credentials)"
+[ -n "$DB_NAME" ] || die "connected to $DB_URL_SAFE but could not read current_database()"
 
 # golang-migrate's bookkeeping table; recorded so a restore can be compared
 # against the schema the dump was taken at. Absent on a never-migrated DB.
-SCHEMA_VERSION="$(psql "$DB_URL_ARG" -tAqc \
+SCHEMA_VERSION="$(psql "$PG_URL" -tAqc \
   "SELECT version FROM schema_migrations LIMIT 1" 2>/dev/null || true)"
-SCHEMA_DIRTY="$(psql "$DB_URL_ARG" -tAqc \
+SCHEMA_DIRTY="$(psql "$PG_URL" -tAqc \
   "SELECT dirty FROM schema_migrations LIMIT 1" 2>/dev/null || true)"
 [ -n "$SCHEMA_VERSION" ] || SCHEMA_VERSION="unknown"
 
@@ -95,7 +105,7 @@ DUMP="$BASE.dump"
 # tables/objects from. --no-owner is deliberately NOT set: a restore on this
 # cluster should reproduce the original object ownership (use pg_restore
 # --no-owner explicitly when restoring onto a differently-owned cluster).
-pg_dump --format=custom --compress=6 --file="$DUMP" "$DB_URL_ARG" \
+pg_dump --format=custom --compress=6 --file="$DUMP" "$PG_URL" \
   || { rm -f "$DUMP"; die "pg_dump failed (see the pg_dump error above)"; }
 
 # A dump whose pg_restore --list fails is not a backup; catch it now, not on

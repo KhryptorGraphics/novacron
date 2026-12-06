@@ -1,68 +1,61 @@
-# Build stage
-FROM node:18-alpine AS builder
+# NovaCron frontend image (Next.js standalone server).
+#
+# Built by release.yml as novacron-frontend and run by docker-compose.yml
+# behind nginx. NEXT_PUBLIC_API_URL is baked into the browser bundle at build
+# time; leave it empty (the compose default) so lib/api/origin.ts uses the
+# origin the page was loaded from and every API and WebSocket call goes
+# through the same reverse proxy.
 
-# Set working directory
+# Node 24 LTS: its bundled npm 11 is the version package-lock.json is
+# maintained with (npm 10 in Node 22 rejects the lock's `overrides`).
+FROM node:24.23.0-alpine AS deps
+
 WORKDIR /app
 
-# Build arg for optional API origin (no default - same-origin fallback at
-# runtime; the WebSocket origin is derived from it by lib/api/origin.ts).
-ARG NEXT_PUBLIC_API_URL
+ARG NEXT_PUBLIC_API_URL=""
+ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL} \
+    NEXT_TELEMETRY_DISABLED=1
 
-# Expose the build arg as an env var for the build (empty if not provided)
-ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-}
+COPY frontend/package.json frontend/package-lock.json ./
 
-# Copy package.json and package-lock.json
-COPY frontend/package.json frontend/package-lock.json* ./
+# No lifecycle scripts: sharp, unrs-resolver and the Next.js compiler come as
+# prebuilt optional packages; puppeteer's browser download and msw's worker
+# copy are not used by the build.
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci --ignore-scripts
 
-# Install dependencies without lifecycle scripts: sharp, unrs-resolver and
-# the Next.js compiler come as prebuilt optional packages, and puppeteer's
-# browser download and msw's worker copy are not used by the build.
-RUN npm ci --ignore-scripts
+# docker-compose.dev.yml stops at `deps` (full dependency tree) and runs
+# `next dev` on the bind-mounted source.
+FROM deps AS builder
 
-# Copy source code
 COPY frontend/ ./
 
-# Build application
 RUN npm run build
 
-# Production stage
-FROM node:18-alpine AS runner
+FROM node:24.23.0-alpine AS runner
 
-# Set working directory
 WORKDIR /app
 
-# Create non-root user
-RUN addgroup --system --gid 1001 nodejs && \
-    adduser --system --uid 1001 nextjs
-
-# Set environment variables (runtime values take precedence over build-time)
 ENV NODE_ENV=production \
     PORT=3000 \
-    # NEXT_PUBLIC_API_URL is baked in at build time from the ARG above.
-    # No default here - origin.ts falls back to same-origin.
-    NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-}
+    HOSTNAME=0.0.0.0 \
+    NEXT_TELEMETRY_DISABLED=1
 
-# Copy build artifacts from builder stage.
-# NOTE (novacron-5c7): frontend/next.config.js does not enable
-# `output: 'standalone'`, so the standalone bundle never exists and the old
-# COPY of /app/.next/standalone failed the build. Ship the full .next build
-# with node_modules and run `next start` instead.
-COPY --from=builder /app/public ./public
-COPY --from=builder --chown=nextjs:nodejs /app/.next ./.next
-COPY --from=builder --chown=nextjs:nodejs /app/node_modules ./node_modules
-COPY --from=builder --chown=nextjs:nodejs /app/package.json ./package.json
+# `output: 'standalone'` (frontend/next.config.js) traces the server's own
+# dependencies into .next/standalone, so the image carries neither the full
+# node_modules tree nor the build toolchain. Static assets and public/ are not
+# part of the trace and are copied next to it.
+COPY --from=builder --chown=node:node /app/.next/standalone ./
+COPY --from=builder --chown=node:node /app/.next/static ./.next/static
+COPY --from=builder --chown=node:node /app/public ./public
 
-# Set user
-USER nextjs
+# The node user (uid 1000) from the base image; only .next/cache needs to be
+# writable (a tmpfs in docker-compose.yml).
+USER node
 
-# Health check: the app listens on PORT=3000 inside the container (the old
-# probe hit localhost:8092/api/health — a route that does not exist in the
-# frontend app, and on the wrong port); probe the root instead.
-HEALTHCHECK --interval=30s --timeout=10s --retries=3 \
-    CMD wget -q -O /dev/null http://localhost:3000/ || exit 1
-
-# Expose port
 EXPOSE 3000
 
-# Set command
-CMD ["npm", "start"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD wget -q -O /dev/null http://127.0.0.1:3000/ || exit 1
+
+CMD ["node", "server.js"]

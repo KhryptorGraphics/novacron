@@ -19,6 +19,9 @@
 
 set -euo pipefail
 
+# shellcheck source=deploy/scripts/lib-secrets.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib-secrets.sh"
+
 ENV_FILE="/etc/novacron/novacron.env"
 SECRET_FILE="/etc/novacron/migration.secret"
 SEEDS=""
@@ -135,8 +138,8 @@ fi
 
 sign() { # sign <node_id> <addr> <ts> — must byte-match the Go side:
          # hmac.New(sha256, secret) over fmt.Sprintf("%s|%s|%d", nodeID, addr, ts)
-  printf '%s|%s|%s' "$1" "$2" "$3" \
-    | openssl dgst -sha256 -hmac "$SECRET" -r | awk '{print $1}'
+         # The key stays inside bash (see lib-secrets.sh), never on argv.
+  hmac_sha256_hex "$SECRET" "$1|$2|$3"
 }
 
 TS="$(date +%s)"
@@ -226,10 +229,10 @@ systemctl restart "$UNIT"
 log "joined: the node will rejoin by itself after a reboot"
 cat <<EOF
 Verify from the seed (operator JWT required):
-  TOKEN=\$(curl -sS -X POST $PEER_SCHEME://localhost:8090/api/auth/login \\
+  TOKEN=\$(curl -sS ${PEER_CA:+--cacert $PEER_CA }-X POST $PEER_SCHEME://<seed>:<port>/api/auth/login \\
             -H 'Content-Type: application/json' \\
             -d '{"email":"you@example.com","password":"..."}' \\
           | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
-  curl -sS $PEER_SCHEME://<seed>:<port>/api/cluster/links -H "Authorization: Bearer \$TOKEN"
+  curl -sS ${PEER_CA:+--cacert $PEER_CA }$PEER_SCHEME://<seed>:<port>/api/cluster/nodes -H "Authorization: Bearer \$TOKEN"
 Measured link RTT/throughput appear within the heartbeat interval (~30s).
 EOF

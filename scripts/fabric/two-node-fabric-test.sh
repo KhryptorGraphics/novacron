@@ -352,6 +352,9 @@ start_node() { # start_node <a|b>
     # Assertion 5c bills a marketplace guest that runs for ~25s, so the vCPU
     # meter must sample well inside that window (10s is the meter's floor).
     NOVACRON_VCPU_METER_INTERVAL=10s
+    # The harness registers its own account on each node (see "auth" below);
+    # self-registration is off unless a node opts in.
+    NOVACRON_ALLOW_REGISTRATION=1
   )
   [ "$SANDBOX_MODE" = "bwrap" ] && env_common+=("NOVACRON_PROCESS_SANDBOX=bwrap")
 
@@ -504,6 +507,20 @@ else
   bad "job submission did not place the job on the peer (response: $job_json)"
 fi
 
+# stage_image <a|b> <file>: put a boot image into a node's images directory.
+# The API takes an image by bare file name and resolves it inside
+# <STORAGE_PATH>/images (filepath.Dir of the VM base path <STORAGE_PATH>/vms);
+# host paths are refused. Node B's api-server runs as root, so its copy is
+# placed with sudo.
+stage_image() {
+  local dir="$WORK/storage-$1/images"
+  if [ "$1" = "b" ]; then
+    sudo mkdir -p "$dir" && sudo cp "$2" "$dir/" && sudo chmod 0644 "$dir/$(basename "$2")"
+  else
+    mkdir -p "$dir" && cp "$2" "$dir/"
+  fi
+}
+
 # --- assertion 3: transfer admission queue ----------------------------------
 
 head2 "assertion 3: second transfer to a busy link is queued with an ETA"
@@ -519,8 +536,10 @@ else
       *)             CIRROS_URL="https://download.cirros-cloud.net/0.6.2/cirros-0.6.2-x86_64-disk.img";;
     esac
   fi
-  if curl -sSL --proto-redir '=https' --max-time 300 -o "$IMG" "$CIRROS_URL" && [ -s "$IMG" ]; then
-    vm_json="$(api a POST /api/vms "{\"name\":\"queue-vm-$RUN_ID\",\"image\":\"$IMG\",\"memory_mb\":256,\"vcpus\":1,\"disk_size_gb\":1,\"node_id\":\"fab-a\"}")"
+  if curl -sSL --proto-redir '=https' --max-time 300 -o "$IMG" "$CIRROS_URL" && [ -s "$IMG" ] \
+     && stage_image a "$IMG" && stage_image b "$IMG"; then
+    IMG_NAME="$(basename "$IMG")"
+    vm_json="$(api a POST /api/vms "{\"name\":\"queue-vm-$RUN_ID\",\"image\":\"$IMG_NAME\",\"memory_mb\":256,\"vcpus\":1,\"disk_size_gb\":1,\"node_id\":\"fab-a\"}")"
     VM_ID="$(json_get 'd.get("id","")' "$vm_json")"
     if [ -n "$VM_ID" ]; then
       api a POST "/api/vms/$VM_ID/start" >/dev/null
@@ -541,7 +560,7 @@ else
       QUEUE_MSG="VM creation failed: $vm_json"
     fi
   else
-    QUEUE_MSG="cirros image download failed"
+    QUEUE_MSG="cirros image download (or staging into the nodes' images directories) failed"
   fi
   if [ "$QUEUE_OK" = "1" ]; then ok "transfer admission: $QUEUE_MSG"; else bad "transfer admission: $QUEUE_MSG"; fi
 fi
@@ -819,6 +838,36 @@ print(json.dumps({"name": "fabric-sandbox-probe-"+sys.argv[1], "command": "/bin/
     fi
   fi
 fi
+
+# Resource limits: a unit pinned to node B with a 64 MiB memory limit holds
+# ~300 MB in a shell variable. The process driver must kill it (cgroup v2
+# memory.max when the server's cgroup is delegated, else its watchdog) and the
+# unit must end failed with a reason that names the memory limit, reported as
+# exit_reason and appended to the unit's stderr log.
+if [ "$WU_SHA_GOT" != "$WU_SHA" ]; then
+  skip "work-unit memory limit" "artifact upload failed (see above)"
+else
+  ml_body_json="$(python3 -c 'import json,sys
+print(json.dumps({"name": "fabric-memory-limit-"+sys.argv[1], "command": "/bin/bash",
+  "args": ["-c", "big=$(head -c 300000000 /dev/zero | tr \"\\0\" x); sleep 30; echo ${#big}"],
+  "artifact_hashes": [sys.argv[2]], "node_id": "fab-b", "limits": {"memory_mb": 64}}))' "$RUN_ID" "$WU_SHA")"
+  ml_submit="$(api a POST /api/compute/work-units "$ml_body_json")"
+  ML_ID="$(json_get 'd.get("work_unit_id","")' "$ml_submit")"
+  if [ -z "$ML_ID" ]; then
+    bad "work-unit memory limit: submit failed: $ml_submit"
+  else
+    ml_body="$(wait_work_unit "$ML_ID" failed 90)"; ML_RC=$?
+    ML_REASON="$(json_get 'd.get("exit_reason") or ""' "$ml_body")"
+    ML_STDERR="$(json_get '(d.get("logs") or {}).get("stderr","")' "$ml_body")"
+    if [ "$ML_RC" = "0" ] && { printf '%s' "$ML_REASON" | grep -q "memory limit exceeded" \
+         || printf '%s' "$ML_STDERR" | grep -q "novacron: memory limit exceeded"; }; then
+      ok "work-unit memory limit: the unit on node B was killed at 64 MiB and ended failed (${ML_REASON:-reason in its stderr log})"
+    else
+      bad "work-unit memory limit: expected status failed with a memory-limit reason: $(wu_diag "$ml_body")"
+    fi
+  fi
+fi
+
 # --- live-guest probes ------------------------------------------------------
 # Assertions 6-7 need ground truth about which node actually RUNS the guest.
 # The API's state is a DB row overlaid by the manager's in-memory view, so a node
@@ -953,7 +1002,7 @@ pidfile_alive_root() {
 head2 "assertion 5c: marketplace order is metered, invoiced and paid out"
 if [ "$HAVE_QEMU" = "0" ]; then
   skip "marketplace order to payout" "qemu not installed"
-elif [ -z "${IMG:-}" ] || [ ! -f "${IMG:-}" ]; then
+elif [ -z "${IMG_NAME:-}" ]; then
   skip "marketplace order to payout" "no cirros image (see the queue assertion above)"
 else
   MP_MSG=""
@@ -975,7 +1024,7 @@ else
   if [ -z "$MP_MSG" ]; then
     mp_order_json="$(python3 -c 'import json,sys
 print(json.dumps({"offer_id": sys.argv[1], "name": "mp-"+sys.argv[2], "vcpus": 1,
-  "memory_mb": 256, "disk_size_gb": 1, "image": sys.argv[3]}))' "$MP_OFFER" "$RUN_ID" "$IMG")"
+  "memory_mb": 256, "disk_size_gb": 1, "image": sys.argv[3]}))' "$MP_OFFER" "$RUN_ID" "$IMG_NAME")"
     mp_order="$(api a POST /api/marketplace/orders "$mp_order_json" 180)"
     MP_ORDER="$(json_get 'd.get("id","")' "$mp_order")"
     [ -n "$MP_ORDER" ] || MP_MSG="order create failed: $mp_order"
@@ -1041,6 +1090,88 @@ print("ok gross=%d fee=%d net=%d" % (g,f,n))' "$MP_ORG" <<<"$mp_payouts" 2>&1)"
     esac
   fi
   [ -z "$MP_MSG" ] || bad "marketplace: $MP_MSG"
+fi
+
+# --- assertion 5d: a backup taken on node A restores and boots on node B -----
+# Node A pauses its guest, copies the disk to a qcow2 backup and writes its
+# sidecar. A restore aimed at fab-b has node B stream the file from node A
+# across the veth (into a .partial file), check its size and SHA-256, build a
+# new VM from it and drop the fetched copy. The proof is node B's own qemu
+# reporting "running" for the restored guest.
+head2 "assertion 5d: backup on node A restores and boots on node B"
+if [ "$HAVE_QEMU" = "0" ]; then
+  skip "cross-node backup restore" "qemu not installed"
+elif [ -z "${IMG_NAME:-}" ]; then
+  skip "cross-node backup restore" "no cirros image (see the queue assertion above)"
+else
+  BK_MSG=""; BK_VM=""; BK_RESTORED=""
+  bk_vm_json="$(api a POST /api/vms "{\"name\":\"bk-src-$RUN_ID\",\"image\":\"$IMG_NAME\",\"memory_mb\":256,\"vcpus\":1,\"disk_size_gb\":1,\"node_id\":\"fab-a\"}" 120)"
+  BK_VM="$(json_get 'd.get("id","")' "$bk_vm_json")"
+  [ -n "$BK_VM" ] || BK_MSG="source VM create failed: $bk_vm_json"
+  if [ -z "$BK_MSG" ]; then
+    api a POST "/api/vms/$BK_VM/start" >/dev/null
+    bk_qmp=""
+    deadline=$(( $(date +%s) + 60 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      bk_qmp="$(vm_qemu_status a "$BK_VM")"
+      [ "$bk_qmp" = "running" ] && break
+      sleep 2
+    done
+    [ "$bk_qmp" = "running" ] || BK_MSG="source guest never ran on node A (qemu='${bk_qmp:-<unprobeable>}')"
+  fi
+  if [ -z "$BK_MSG" ]; then
+    bk_start="$(api a POST "/api/vms/$BK_VM/backups")"
+    BK_ID="$(json_get 'd.get("backup_id","")' "$bk_start")"
+    [ -n "$BK_ID" ] || BK_MSG="backup request refused: $bk_start"
+  fi
+  if [ -z "$BK_MSG" ]; then
+    bk_status=""; bk_detail=""
+    deadline=$(( $(date +%s) + 300 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      bk_detail="$(api a GET "/api/backups/$BK_ID")"
+      bk_status="$(json_get 'd.get("status","")' "$bk_detail")"
+      [ "$bk_status" = "completed" ] || [ "$bk_status" = "failed" ] && break
+      sleep 2
+    done
+    if [ "$bk_status" != "completed" ]; then
+      BK_MSG="backup did not complete: $bk_detail"
+    elif [ "$(vm_qemu_status a "$BK_VM")" != "running" ]; then
+      BK_MSG="source guest was not resumed after the backup"
+    elif [ ! -s "$WORK/storage-a/backups/$BK_ID.json" ]; then
+      BK_MSG="no sidecar $WORK/storage-a/backups/$BK_ID.json next to the backup file"
+    else
+      ok "backup $BK_ID of $BK_VM completed on node A ($(json_get 'd.get("size_bytes",0)' "$bk_detail") bytes, sidecar written, guest resumed)"
+    fi
+  fi
+  if [ -z "$BK_MSG" ]; then
+    bk_restore="$(api a POST "/api/backups/$BK_ID/restore" "{\"name\":\"bk-restored-$RUN_ID\",\"node_id\":\"fab-b\"}" 300)"
+    BK_RESTORED="$(json_get 'd.get("id","")' "$bk_restore")"
+    if [ -z "$BK_RESTORED" ] || [ "$(json_get 'd.get("node_id","")' "$bk_restore")" != "fab-b" ]; then
+      BK_MSG="restore on fab-b failed: $bk_restore"
+    fi
+  fi
+  if [ -z "$BK_MSG" ]; then
+    api b POST "/api/vms/$BK_RESTORED/start" >/dev/null
+    bk_qmp_b=""
+    deadline=$(( $(date +%s) + 90 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      bk_qmp_b="$(vm_qemu_status b "$BK_RESTORED")"
+      [ "$bk_qmp_b" = "running" ] && break
+      sleep 2
+    done
+    bk_leftover="$(sudo find "$WORK/storage-b/backups/incoming" -type f 2>/dev/null | head -3)"
+    if [ "$bk_qmp_b" != "running" ]; then
+      BK_MSG="restored guest $BK_RESTORED does not run on node B (qemu='${bk_qmp_b:-<unprobeable>}' $(vm_qmp_note b "$BK_RESTORED"))"
+    elif [ -n "$bk_leftover" ]; then
+      BK_MSG="node B kept the fetched backup copy after the restore: $bk_leftover"
+    else
+      ok "backup from node A restored as $BK_RESTORED on node B and boots there (qemu running; fetched copy removed)"
+    fi
+  fi
+  [ -z "$BK_MSG" ] || bad "cross-node backup restore: $BK_MSG"
+  # Free both guests' memory for the assertions that follow.
+  [ -n "$BK_RESTORED" ] && api b DELETE "/api/vms/$BK_RESTORED" >/dev/null
+  [ -n "$BK_VM" ] && api a DELETE "/api/vms/$BK_VM" >/dev/null
 fi
 
 # --- assertion 6: bounce-back migration B -> A ------------------------------
@@ -1374,10 +1505,12 @@ if [ "${FABRIC_DRILL:-0}" = "1" ]; then
 
   # The guest under test must genuinely live on node B when node B dies, so it
   # is created pinned to B.
+  # The guest boots from the image staged into node B's images directory by
+  # the queue assertion; the API takes its bare file name.
   drill_img=""
-  for c in "$WORK"/cirros*.img "${IMG:-}"; do
-    [ -n "$c" ] && [ -f "$c" ] && drill_img="$c" && break
-  done
+  if [ -n "${IMG_NAME:-}" ] && sudo test -f "$WORK/storage-b/images/$IMG_NAME"; then
+    drill_img="$IMG_NAME"
+  fi
   if [ -z "$drill_img" ]; then
     bad "node-loss drill: no bootable image available to create the drill's guest (the drill did not run)"
   else

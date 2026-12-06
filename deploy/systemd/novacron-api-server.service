@@ -25,6 +25,15 @@ Environment=API_PORT=8090
 # /usr/bin/bwrap (install-node.sh requires the bubblewrap package) and
 # unprivileged user namespaces, which nothing in this unit restricts.
 Environment=NOVACRON_PROCESS_SANDBOX=bwrap
+# Process-VM resource limits: the server moves itself into
+# <unit cgroup>/novacron-server and runs each fabric job / work unit in
+# <unit cgroup>/novacron-vm-<id> with memory.max (+memory.swap.max=0,
+# memory.oom.group=1), cpu.max and pids.max. That needs the unit's cgroup
+# delegated and writable; without it a watchdog enforces memory and process
+# count only. Server-wide defaults (a work unit's own `limits` override them):
+# NOVACRON_PROCESS_MEMORY_LIMIT_MB, NOVACRON_PROCESS_PIDS_LIMIT,
+# NOVACRON_PROCESS_CPU_LIMIT (cores), NOVACRON_PROCESS_LIMIT_MODE=auto|cgroup|watchdog.
+Delegate=yes
 # Written by deploy/scripts/install-node.sh (0600 root:root — systemd reads it
 # as root and passes the variables to the service): DB_URL, AUTH_SECRET,
 # NOVACRON_MIGRATION_SECRET, NOVACRON_NODE_ID, STORAGE_PATH, NOVACRON_JOIN_ADDR,
@@ -36,19 +45,51 @@ EnvironmentFile=/etc/novacron/novacron.env
 ExecStart=/opt/novacron/bin/api-server
 
 # --- hardening that holds for this workload ---
+# Each line below was exercised on a two-node install (systemd as PID 1, a
+# KVM guest started and stopped, a bubblewrap work unit run): see
+# docs/evidence/prod-readiness-2026-12-05/DeployArtifacts.txt.
 NoNewPrivileges=yes
 ProtectSystem=strict
-# ProtectSystem=strict makes /var read-only as well, so the VM disk roots (and
-# the file-log sink, when LOG_OUTPUT points at one) must be listed explicitly.
+# ProtectSystem=strict makes /var read-only as well, so the VM disk roots,
+# disk backups (<STORAGE_PATH>/backups) and the file-log sink, when LOG_OUTPUT
+# points at one, must be listed explicitly. A moved STORAGE_PATH or
+# NOVACRON_BACKUP_PATH needs a drop-in adding it here.
 ReadWritePaths=/var/lib/novacron /var/log/novacron
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
-ProtectControlGroups=yes
+ProtectKernelLogs=yes
+# ProtectControlGroups=yes would mount /sys/fs/cgroup read-only and block the
+# delegated subtree above (systemd >= 257 offers ProtectControlGroups=private;
+# Ubuntu 24.04 ships 255).
+ProtectControlGroups=no
+ProtectClock=yes
+ProtectHostname=yes
+# Other users' processes are hidden from /proc; the service still sees its own
+# qemu children, which run as the same user.
+ProtectProc=invisible
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
+RemoveIPC=yes
+KeyringMode=private
+UMask=0027
+SystemCallArchitectures=native
+# A deny list, not an allow list: these groups are never needed by the server,
+# qemu or bubblewrap. (@mount and the namespace calls stay: bwrap needs them.)
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
+# INET/INET6: API, peers, postgres over TCP, QEMU migration/NBD, guest SLIRP
+# networking. UNIX: postgres socket, QMP/monitor sockets. NETLINK: interface
+# listing, and bwrap configures loopback in the sandbox's network namespace.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# Device cgroup: the standard pseudo devices (/dev/null, zero, random, urandom,
+# tty, ptmx) plus what qemu opens. PCI passthrough
+# (NOVACRON_GPU_PASSTHROUGH_ENABLE=1) needs a drop-in: DeviceAllow=char-vfio rw.
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=char-pts rw
 # Only CAP_NET_BIND_SERVICE: the default API ports are unprivileged, but keeping
 # this one lets an operator move the API to 443 without editing the unit. The
 # bounding set is inherited by every child, so it is also what guarantees a
@@ -61,11 +102,14 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 #   guests through per-VM configuration, not through the control plane's unit.
 # PrivateDevices=yes: would hide /dev/kvm from those children.
 # MemoryDenyWriteExecute=yes: qemu's TCG path (no /dev/kvm) JITs guest code.
+# RestrictNamespaces= / PrivateUsers=: bubblewrap creates user, mount, pid,
+#   net, ipc, uts and cgroup namespaces for every fabric job.
+# ProcSubset=pid: host alerts read /proc/meminfo and /proc/stat.
+# ProtectControlGroups=yes: see Delegate= above.
+# PrivateNetwork= / IPAddressDeny=: peers, users and migrations reach this node.
 # AppArmorProfile=: systemd fails the start unless the profile is already
 #   loaded in the kernel. Load apparmor/novacron-api (it names
 #   /opt/novacron/bin/api-server) and opt in with a drop-in instead.
-# SystemCallFilter= / RestrictAddressFamilies=: qemu's device and network paths
-#   need a wider surface than can be verified on real guests here.
 # ExecReload=: the server handles SIGTERM/SIGINT only, so `kill -HUP` would kill
 #   it and let Restart= bring it back — reload is `systemctl restart`.
 

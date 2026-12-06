@@ -1,32 +1,73 @@
-#include <tunables/global>
+# AppArmor profile for the NovaCron api-server (both systemd roles run this binary).
+#
+# Optional. Nothing loads it by default, and it has only been compile-checked
+# (apparmor_parser -Q -K on Ubuntu 24.04's parser), never run in enforce mode:
+# see deploy/README.md, "AppArmor". To use it on a node installed by
+# deploy/scripts/install-node.sh:
+#
+#   sudo install -m 0644 /opt/novacron/deploy/apparmor/novacron-api /etc/apparmor.d/novacron-api
+#   sudo apparmor_parser -r -W /etc/apparmor.d/novacron-api
+#   sudo aa-complain novacron-api          # watch `journalctl -k | grep apparmor` first
+#   sudo systemctl edit novacron-api-server   # [Service] AppArmorProfile=novacron-api
+#
+# The profile attaches to /opt/novacron/bin/api-server (the path install-node.sh
+# installs) and gives each kind of child the profile it needs:
+#   qemu-system-* and qemu-img   -> novacron-api//qemu     (guests, disk images)
+#   /usr/bin/bwrap               -> novacron-api//sandbox  (fabric jobs, work units)
+#   cloud-init seed ISO tools    -> novacron-api-child
+# It assumes NOVACRON_PROCESS_SANDBOX=bwrap (what both units set): an
+# unsandboxed process VM would exec its command directly, and that exec is
+# denied here.
 
-/opt/novacron/bin/api-server flags=(attach_disconnected,mediate_deleted) {
-  #include <abstractions/base>
-  #include <abstractions/nameservice>
-  #include <abstractions/ssl_certs>
-  
-  # Executable
+abi <abi/4.0>,
+
+include <tunables/global>
+
+profile novacron-api /opt/novacron/bin/api-server flags=(attach_disconnected,mediate_deleted) {
+  include <abstractions/base>
+  include <abstractions/nameservice>
+  include <abstractions/ssl_certs>
+  include <abstractions/openssl>
+
   /opt/novacron/bin/api-server mr,
-  
-  # Configuration files
+
+  # Configuration: the env file is read by systemd, the TLS files and the peer
+  # CA bundle (NOVACRON_PEER_CA_FILE) by the server.
+  /etc/novacron/ r,
   /etc/novacron/** r,
-  /opt/novacron/config/** r,
-  
-  # Data directories
-  /var/lib/novacron/** rw,
+
+  # State: VM disks, pidfiles, QMP sockets, volumes, work-unit artifacts and
+  # checkpoints, VM disk backups (<STORAGE_PATH>/backups by default).
+  /var/lib/novacron/ r,
+  /var/lib/novacron/** rwlk,
+  /var/log/novacron/ r,
   /var/log/novacron/** rw,
-  
-  # Temporary files
-  /tmp/** rw,
-  /var/tmp/** rw,
-  
-  # Process information
-  @{PROC}/sys/kernel/random/uuid r,
+  owner /tmp/** rwk,
+  owner /var/tmp/** rwk,
+
+  # Go runtime and host metrics (host alerts read /proc/meminfo and /proc/stat;
+  # GOMAXPROCS reads the cgroup's CPU limit; the reconcile path reads qemu's
+  # /proc/<pid>/cmdline).
+  @{PROC}/ r,
   @{PROC}/meminfo r,
   @{PROC}/stat r,
   @{PROC}/loadavg r,
-  
-  # Network
+  @{PROC}/cpuinfo r,
+  @{PROC}/sys/kernel/random/uuid r,
+  @{PROC}/sys/net/core/somaxconn r,
+  @{PROC}/@{pid}/cmdline r,
+  @{PROC}/@{pid}/stat r,
+  @{PROC}/@{pid}/status r,
+  owner @{PROC}/@{pid}/cgroup r,
+  owner @{PROC}/@{pid}/mountinfo r,
+  /sys/fs/cgroup/** r,
+  /sys/kernel/mm/transparent_hugepage/hpage_pmd_size r,
+  /sys/devices/system/cpu/** r,
+  /sys/devices/system/node/** r,
+  /sys/class/net/ r,
+  /sys/class/net/*/statistics/* r,
+  /dev/kvm r,
+
   network inet stream,
   network inet6 stream,
   network inet dgram,
@@ -34,55 +75,139 @@
   network unix stream,
   network unix dgram,
   network netlink raw,
-  
-  # Signal handling
-  signal (receive) set=(term, kill, int, quit, hup, usr1, usr2),
-  signal (send) set=(term, kill, int, quit, hup, usr1, usr2) peer=unconfined,
-  
-  # Library access
-  /lib{,32,64}/** mr,
-  /usr/lib{,32,64}/** mr,
-  
-  # System information
-  /sys/class/net/ r,
-  /sys/class/net/*/statistics/* r,
-  /sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq r,
-  
-  # Database connections (PostgreSQL)
-  /var/run/postgresql/.s.PGSQL.* rw,
-  
-  # Certificate management
-  /etc/ssl/certs/ r,
-  /etc/ssl/certs/** r,
-  /usr/share/ca-certificates/** r,
-  
-  # Deny dangerous capabilities
+
+  # Postgres over its local socket, QMP/monitor sockets of the guests.
+  /{var/,}run/postgresql/.s.PGSQL.* rw,
+  unix (connect, send, receive) type=stream,
+
+  # Children. qemu and bwrap get their own profiles; the stop path signals them.
+  /usr/bin/qemu-system-* Cx -> qemu,
+  /usr/bin/qemu-img Cx -> qemu,
+  /usr/bin/bwrap Cx -> sandbox,
+  /usr/bin/{cloud-localds,genisoimage,mkisofs,xorriso} Px -> novacron-api-child,
+  signal (send) set=(term, kill, int, cont, stop) peer=novacron-api//qemu,
+  signal (send) set=(term, kill, int, cont, stop) peer=novacron-api//sandbox,
+  signal (send) set=(term, kill) peer=novacron-api-child,
+  signal (receive) set=(term, kill, int, quit, hup, urg) peer=unconfined,
+  signal (send, receive) peer=novacron-api,
+
+  # The unit's bounding set is CAP_NET_BIND_SERVICE; say the same here.
+  capability net_bind_service,
   deny capability sys_admin,
   deny capability sys_module,
   deny capability sys_rawio,
   deny capability dac_read_search,
   deny capability dac_override,
-  
-  # Allow specific capabilities needed
-  capability net_bind_service,
-  
-  # Logging
+
   /dev/log w,
+
+  # qemu-system-<arch> (guests) and qemu-img (create/convert/info/resize).
+  profile qemu flags=(attach_disconnected,mediate_deleted) {
+    include <abstractions/base>
+
+    /usr/bin/qemu-system-* mrix,
+    /usr/bin/qemu-img mrix,
+    # firmware, option ROMs, keymaps, loadable modules (seabios, ipxe, OVMF, ...)
+    /usr/share/** r,
+    /usr/lib/** mr,
+    /etc/qemu/** r,
+
+    /var/lib/novacron/ r,
+    /var/lib/novacron/** rwk,
+    owner /tmp/** rwk,
+    owner /var/tmp/** rwk,
+
+    /dev/kvm rw,
+    /dev/ptmx rw,
+    /dev/pts/* rw,
+    /dev/hugepages/** rw,
+    # opt-in PCI/GPU passthrough (NOVACRON_GPU_PASSTHROUGH_ENABLE=1)
+    /dev/vfio/** rw,
+    /sys/bus/pci/** r,
+    /sys/devices/** r,
+    /sys/kernel/iommu_groups/** r,
+    /sys/fs/cgroup/** r,
+    /sys/kernel/mm/transparent_hugepage/** r,
+    @{PROC}/sys/vm/overcommit_memory r,
+    @{PROC}/sys/kernel/cap_last_cap r,
+    owner @{PROC}/@{pid}/** r,
+
+    # QMP/monitor sockets, live migration and NBD (NOVACRON_MIGRATION_PORT_RANGE),
+    # SLIRP user networking for the guests.
+    network inet stream,
+    network inet6 stream,
+    network inet dgram,
+    network inet6 dgram,
+    network unix stream,
+    unix,
+
+    signal (receive) peer=novacron-api,
+    signal (send, receive) peer=novacron-api//qemu,
+  }
+
+  # bubblewrap and the fabric job it runs: bwrap builds the namespaces, the job
+  # then sees only the binds bwrap gives it (read-only /usr, its declared
+  # paths, a private work directory), with no network.
+  profile sandbox flags=(attach_disconnected,mediate_deleted) {
+    include <abstractions/base>
+
+    # Ubuntu 23.10+ refuses unprivileged user namespaces to unconfined-by-name
+    # binaries unless the profile grants them.
+    userns,
+    capability sys_admin,
+    capability sys_chroot,
+    capability setpcap,
+    capability setuid,
+    capability setgid,
+    capability net_admin,
+    mount,
+    umount,
+    pivot_root,
+
+    /usr/bin/bwrap mr,
+    @{PROC}/ r,
+    @{PROC}/** rw,
+    /sys/** r,
+    /dev/** rw,
+    /newroot/** rwlk,
+    /oldroot/** rwlk,
+    /tmp/** rwlk,
+
+    # The job: anything under /usr (the read-only bind) runs inherited, and it
+    # may write its work directory, checkpoint and artifact paths, which all
+    # live under STORAGE_PATH.
+    /{,usr/}{,s}bin/** mrix,
+    /usr/** mrix,
+    /etc/** r,
+    /var/lib/novacron/ r,
+    /var/lib/novacron/** rwlkix,
+
+    network unix stream,
+    network unix dgram,
+    network netlink raw,
+
+    signal (receive) peer=novacron-api,
+    signal (send, receive) peer=novacron-api//sandbox,
+  }
 }
 
-# Child profiles for spawned processes
+# Tools the api-server runs to build a cloud-init seed ISO for a guest.
 profile novacron-api-child flags=(attach_disconnected,mediate_deleted) {
-  #include <abstractions/base>
-  
-  /bin/bash ix,
+  include <abstractions/base>
+
+  /{usr/,}bin/{ba,da,}sh ix,
   /usr/bin/** ix,
-  /opt/novacron/bin/** ix,
-  
-  # Temporary execution
-  /tmp/** rw,
-  
-  # Standard I/O
+  /usr/share/** r,
+  /usr/lib/** mr,
+  /etc/** r,
+
+  /var/lib/novacron/ r,
+  /var/lib/novacron/** rw,
+  owner /tmp/** rw,
+
   /dev/null rw,
   /dev/zero r,
   /dev/urandom r,
+
+  signal (receive) peer=novacron-api,
 }
