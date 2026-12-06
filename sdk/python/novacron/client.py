@@ -36,6 +36,7 @@ VM_BASE = "/api/v1/vms"
 BACKUP_BASE = "/api/v1/backups"
 POWER_ACTIONS = ("start", "stop", "pause", "resume", "restart")
 _MAX_ERROR_BODY = 64 * 1024
+VM_PAGE_LIMIT = 1000  # largest ?limit= GET /api/v1/vms accepts
 
 
 def _escape(identifier: str) -> str:
@@ -148,9 +149,22 @@ class NovaCronClient:
 
     # --- virtual machines -------------------------------------------------
 
-    async def start_vm(self, vm_id: str) -> None:
-        """Start VM"""
-        await self._request("POST", f"/api/vms/{vm_id}/start")
+    async def _list_all(self, path: str, key: str, limit: int,
+                        params: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+        """Walk a paged list ({key: [...], "limit", "offset", "has_more"}) from
+        offset 0 until has_more is false or a page is empty."""
+        items: List[Dict[str, Any]] = []
+        while True:
+            query = dict(params or {}, limit=str(limit), offset=str(len(items)))
+            _, data = await self._request("GET", path, params=query)
+            page = (data or {}).get(key) or []
+            items.extend(page)
+            if not page or not (data or {}).get("has_more"):
+                return items
+
+    async def list_vms(self) -> List[VM]:
+        """Every VM visible to the caller, newest first (all pages)."""
+        return [VM.from_dict(item) for item in await self._list_all(VM_BASE, "vms", VM_PAGE_LIMIT)]
 
     async def get_vm(self, vm_id: str) -> VM:
         return VM.from_dict((await self._request("GET", f"{VM_BASE}/{_escape(vm_id)}"))[1])
