@@ -163,8 +163,10 @@ deploy/p2pnet/agentdb.rvf.idmap.json
 # Local tooling lockfiles
 .claude/.headroom_wrap_settings.lock
 
-# Generated Spec Kit scaffold (per-checkout init output, not repo source)
-novacron/
+# Generated Spec Kit scaffold (per-checkout init output, not repo source).
+# Anchored: an unanchored `novacron/` also hid sdk/go/novacron and every other
+# source directory named novacron.
+/novacron/
 
 # claude-flow tool metrics (regenerated locally, not repo state)
 .claude-flow/metrics/
