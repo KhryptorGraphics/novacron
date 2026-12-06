@@ -113,8 +113,10 @@ jobs:
             backend/core/go.sum
             backend/core/orchestration/go.sum
 
-      - name: Install cgo prerequisites
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libibverbs-dev
+      # qemu-utils: the VM create path inspects and converts boot images with
+      # the real qemu-img, and the agent's create tests exercise it.
+      - name: Install cgo prerequisites and qemu-img
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libibverbs-dev qemu-utils
 
       # The ONNX inference packages (dwcp/onnxinfer, prediction, partition) skip
       # without a runtime library; install the pinned one so they run here.
@@ -189,11 +191,12 @@ jobs:
             go.sum
             backend/core/go.sum
 
-      - name: Install cgo prerequisites
+      - name: Install cgo prerequisites and qemu-img
         # backend/core's rdma transport compiles a cgo libibverbs variant
         # whenever cgo && linux; the onnxruntime dependency also has no
         # non-cgo build, so backend/core cannot be built with CGO_ENABLED=0.
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libibverbs-dev
+        # qemu-utils: the agent's create tests run the real qemu-img.
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libibverbs-dev qemu-utils
 
       - name: Build canonical API server (arm64)
         run: go build ./backend/cmd/api-server

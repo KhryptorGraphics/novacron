@@ -12,10 +12,18 @@ import (
 	"github.com/khryptorgraphics/novacron/backend/core/vm"
 )
 
-func TestUbuntu2404ProfilePrepareConfig(t *testing.T) {
+// requireQemuImg skips tests whose create path runs the real qemu-img (the
+// driver inspects and converts the boot image with it); CI installs
+// qemu-utils so they run there.
+func requireQemuImg(t *testing.T) {
+	t.Helper()
 	if _, err := exec.LookPath("qemu-img"); err != nil {
-		t.Skip("qemu-img not on PATH: the driver builds the boot disk with the real qemu-img")
+		t.Skip("qemu-img not on PATH: the driver inspects and builds the boot disk with the real qemu-img")
 	}
+}
+
+func TestUbuntu2404ProfilePrepareConfig(t *testing.T) {
+	requireQemuImg(t)
 	t.Setenv("PATH", installUbuntu2404TestTools(t))
 
 	baseDir := t.TempDir()
@@ -65,6 +73,7 @@ func TestUbuntu2404ProfilePrepareConfig(t *testing.T) {
 }
 
 func TestVMManagerCreateUbuntu2404VMUsesBaseImageAndCloudInitISO(t *testing.T) {
+	requireQemuImg(t)
 	t.Setenv("PATH", installUbuntu2404TestTools(t))
 
 	baseDir := t.TempDir()

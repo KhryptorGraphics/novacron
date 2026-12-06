@@ -94,6 +94,7 @@ func TestCreateVMRequestValidateRejectsCustomPlacementWithoutConstraints(t *test
 }
 
 func TestVMManagerCreateVMDefaultsToKVMContract(t *testing.T) {
+	requireQemuImg(t)
 	t.Setenv("PATH", installUbuntu2404TestTools(t))
 
 	managerConfig := vm.DefaultVMManagerConfig()
