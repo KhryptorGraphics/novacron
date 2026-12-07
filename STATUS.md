@@ -96,8 +96,11 @@ script before it was landed: a probe file with one extra compile error and a
 baseline with one extra signature each fail the gate with the offending line
 named. The two feature cohorts
 behind `novacron_vm_advanced_migration` (9 files, 5080 lines) and
-`novacron_vm_distribution` (5 files, 6724 lines) **do not compile** — 247
-errors between them, not local typos: they redeclare types the untagged code
+`novacron_vm_distribution` (5 files, 6724 lines) **do not compile**: 64
+diagnostics for the first cohort on its own, 186 for the second on its own,
+and 247 when both tags are enabled in one invocation (the sets overlap, so
+the combined run is not their sum). The causes are not local typos: they
+redeclare types the untagged code
 already owns (`MigrationMetrics`, `MigrationStrategy`, `MigrationType`,
 `PredictiveCache`, `AccessPattern`, `StateConflict`,
 `MemoryDistributionMetrics`, `AccessPredictions`, `InvalidationMessage`,

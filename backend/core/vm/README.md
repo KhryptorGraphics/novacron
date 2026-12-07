@@ -46,8 +46,10 @@ compiled into anything the project ships:
   `vm_state_sharding_helpers.go`, `distributed_state_coordinator.go`.
 
 **Neither cohort compiles.** `go build -tags novacron_vm_advanced_migration
-./...` and `go build -tags novacron_vm_distribution ./...` both fail with
-247 errors between them, for reasons that are not local typos:
+./...` and `go build -tags novacron_vm_distribution ./...` both fail, for
+reasons that are not local typos: 64 diagnostics for the first cohort on its
+own, 186 for the second on its own, and 247 when both tags are enabled in
+one invocation (the sets overlap, so the combined run is not their sum).
 
 - They redeclare types the untagged code already owns (`MigrationMetrics`,
   `MigrationStrategy`, `MigrationType`, `PredictiveCache`, `AccessPattern`,
