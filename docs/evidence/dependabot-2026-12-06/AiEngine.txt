@@ -1,0 +1,91 @@
+AiEngine slice: Dependabot PRs #1 #4 #5 #6 #7 #8 (ai-engine/)
+Date: 2026-12-06/07. Worktree /tmp/nc-dep-AiEngine (branch dep/AiEngine from origin/main 668f776f).
+
+== Review
+#4 68e17f1b numpy>=2.5.5          requirements-core.txt only, author dependabot[bot]
+#5 d01251ef flake8>=7.5.0,<8      requirements-dev.txt only, author dependabot[bot]
+#6 8c395526 scikit-learn>=1.9.1   requirements-core.txt only, author dependabot[bot]
+#7 ba756a69 pytest>=9.2.0         requirements-dev.txt only, author dependabot[bot]
+#8 11f648ef lightgbm>=4.7.0       requirements-core.txt only, author dependabot[bot]
+#1 f9c56729 Dockerfile FROM python:3.13-slim -> 3.15-slim, Dockerfile only, author dependabot[bot]
+
+CI (ci.yml job "AI engine (pytest)", PYTHON_VERSION 3.13) and ai-engine/Dockerfile install only
+ai-engine/requirements.lock (hashed, wheels only). Lock on main before the change:
+  numpy==2.5.5 scikit-learn==1.9.1 lightgbm==4.7.0 pytest==9.2.0 -> already satisfy #4 #6 #7 #8
+  flake8==6.1.0 (pyflakes 3.1.0, pycodestyle 2.11.1) -> violates #5's new floor >=7.5.0
+So the floor bumps alone change nothing CI installs; #5 needs the lock regenerated.
+
+== Change (commit 36e0d81f on main)
+- floors raised exactly as in #4-#8; requirements-core.txt header reworded (floors of numpy,
+  scikit-learn, lightgbm are now the locked releases, not the lowest cp313 wheels).
+- lock regenerated as its header documents:
+    uv pip compile requirements.txt --universal --python-version 3.13 --generate-hashes
+      --no-build --no-header -o <lock body>   (uv 0.13.12; existing pins kept as preferences)
+  diff: flake8 6.1.0 -> 7.5.0, pycodestyle 2.11.1 -> 2.15.0, pyflakes 3.1.0 -> 4.1.0. Nothing else.
+  New hashes checked against https://pypi.org/pypi/<pkg>/<ver>/json: all six sha256 match the
+  wheel and sdist on files.pythonhosted.org. No new packages.
+- GitNexus impact: requirements-core.txt / requirements-dev.txt -> File node, impactedCount 0,
+  risk UNKNOWN; requirements.lock not indexed (risk UNKNOWN). Consumers by grep:
+  .github/workflows/ci.yml (ai-engine job), ai-engine/Dockerfile, ai-engine/requirements.txt,
+  ai-engine/README.md (docs). Gates below cover the CI job and the Dockerfile.
+  detect-changes: worktree is not an indexed repo; change has no code symbols (manifests only).
+
+== Gates (all on the new lock)
+1. Clean CPython 3.13.5 venv (uv venv --seed), pip install --require-hashes --only-binary :all:
+   -r requirements.lock (as CI): exit 0. numpy 2.5.5, scikit-learn 1.9.1, lightgbm 4.7.0,
+   pytest 9.2.0, flake8 7.5.0, pyflakes 4.1.0, pycodestyle 2.15.0, xgboost 2.1.4, pandas 2.3.3,
+   tensorflow 2.22.0.
+2. python -m pytest (ai-engine, CI command): 98 passed, 0 failed, 0 skipped, 110.7s
+   (baseline 95 + the 3 new bootstrap tests). Includes tests/test_api.py (/health).
+3. tests/test_bootstrap.py with torch present (clean venv: lock + torch 2.15.0+cu132,
+   include-system-site-packages=false): 9 passed; "Autoencoder detector unavailable" 0 times.
+4. Model artifacts: no ai-engine models are tracked in the repo (backend/core/network/dwcp/
+   monitoring/models/*.pkl belong to the DWCP training scripts, not ai-engine). bootstrap.py
+   writes NOVACRON-header joblib files; test_bootstrap trains, saves and reloads all four
+   services (pass). Also loaded artifacts written on 2026-12-05 by the previous lock
+   (/tmp/nc-pr-py/live-models, 5 files) with the new env: all four services loaded, failure
+   prediction 1 (p=0.985), anomaly prediction 1 (score 0.719), no InconsistentVersionWarning.
+5. flake8: CI does not run flake8 and the repo has no flake8 config. Informational, default
+   config, ai_engine + tests: flake8 6.1.0 -> 1882 findings, 7.5.0 -> 1882 findings, identical
+   per-code counts. Not a gate.
+6. Image (docker build -f ai-engine/Dockerfile ai-engine, base python:3.13-slim): built;
+   run with -p 127.0.0.1:18990:8093: /health 200 (status degraded, no models), Docker health
+   "healthy", user aiengine; in-image versions 3.13.18 / numpy 2.5.5 / sklearn 1.9.1 /
+   lightgbm 4.7.0 / flake8 7.5.0. pytest inside the image (tests + pyproject mounted): 98 passed.
+Warnings worth noting (not failures): joblib 1.5.3 numpy_pickle triggers numpy 2.5
+"Setting the shape on a NumPy array has been deprecated" (6319x, third-party; joblib 1.6.0
+exists); failure_predictor.py:194 uses pandas freq 'T' (FutureWarning, pandas unchanged).
+Changelog/grep: no use in ai_engine of APIs removed in numpy 2.x (np.float_, product, trapz,
+in1d, row_stack ...), sklearn force_all_finite, or lightgbm early_stopping_rounds/verbose_eval
+fit kwargs; flake8 7 removed --include-in-doctest/--exclude-from-doctest (not used).
+
+== Landing
+git push origin HEAD:main -> eda552e1..36e0d81f. PRs #4 #5 #6 #7 #8 closed with a comment
+pointing at 36e0d81f.
+
+== #1 python:3.15-slim: DECLINED (left open)
+- public.ecr.aws/docker/library/python:3.15-slim pulled (Python 3.15.2), tagged python:3.15-slim.
+- docker build with the PR's Dockerfile, context ai-engine: FAILED at
+  "pip install --only-binary :all: --require-hashes -r requirements.lock":
+    ERROR: Ignored the following versions that require a different python version:
+      3.3.0 Requires-Python >=3.9,<3.14; 3.3.1..3.3.5 Requires-Python >=3.10,<3.15
+    ERROR: No matching distribution found for dynaconf==3.3.5
+- Wheel-tag check of all 149 applicable lock pins against cp315 (sys_tags of the 3.15 image):
+  146 ok, no installable wheel for h5py==3.14.0, pandas==2.3.3, tensorflow==2.22.0
+  (and dynaconf's Requires-Python <3.15 on every 3.3.x).
+- Regenerating the lock for 3.15 is impossible within the declared ranges:
+  uv pip compile ... --python-version 3.15 --no-build -> "No solution found" (pandas).
+  PyPI: tensorflow has no cp315 wheel in any release (latest 2.22.0); h5py none (latest
+  3.16.0); pandas has cp315 wheels only from 3.0.6 (requirements-core.txt caps pandas<3).
+- CI's PYTHON_VERSION (3.13) is shared with the backend job (onnxruntime==1.22.1: no cp315
+  wheel) and the sdk/python job; it cannot move to 3.15 either.
+
+== GitNexus detect_changes (run after the push, against the pre-push base)
+mcp__gitnexus_detect_changes --repo /home/kp/repos/novacron --scope compare --base-ref eda552e1
+  --worktree /tmp/nc-dep-AiEngine
+-> changed_files 3, changed_count 0, affected_count 0, risk_level low, no partial flag.
+
+== Acceptance from main 36e0d81f (git archive origin/main ai-engine)
+uv venv --python 3.13 + uv pip install --require-hashes -r requirements.lock: exit 0
+python -m pytest -q: exit 0, 98 tests passed (72 + 26 progress dots, no F/E/s)
+docker build -f Dockerfile . (ai-engine context): exit 0

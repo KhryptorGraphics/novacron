@@ -1,0 +1,62 @@
+GoDeps evidence: Dependabot PRs #21 and #22 (2026-12-06)
+Worktree /tmp/nc-dep-GoDeps (branch dep/GoDeps from origin/main 668f776f); baseline worktree /tmp/nc-dep-GoDeps-main at 668f776f.
+Go 1.27.4 (/snap/go/current/bin). Services: postgres:17.12-alpine 127.0.0.1:15541, stripe-mock:latest 127.0.0.1:18941,
+hashicorp/vault:1.21 dev server 127.0.0.1:18942 (PKI configured as ci.yml does).
+
+== PR #21 go-minor-and-patch, head fbd85a446757fb2f80f8b0711b0758d0253cf461, one commit by dependabot[bot]; files only go.mod/go.sum in /, backend/core, backend/core/orchestration, cli, database.
+go directive stays "go 1.26.0" in every go.mod; no toolchain line added. go mod verify: all modules verified (5 modules).
+go mod tidy: no diff in backend/core, orchestration, cli, database. ROOT: diff (golang.org/x/time v0.15.0 -> v0.16.0, klauspost/cpuid/v2 sum v2.4.0 -> v2.4.2).
+  Without it: `go build ./backend/cmd/api-server` at the PR head -> "go: updates to go.mod needed; to update it: go mod tidy" (PR as-is would break CI).
+Direct requirement changes:
+  /: golang-jwt/jwt/v5 5.3.1->5.4.0, golang-migrate v4.19.0->4.20.1, klauspost/compress 1.20.2->1.20.5, lib/pq 1.10.9->1.12.3, logrus 1.9.4->1.10.2 (+indirect: nats.go 1.56.0, onnxruntime_go 1.38.0, go-redis 9.24.1, zap 1.28.0, miekg/dns 1.1.72, lz4 4.1.35, mdns 1.0.7 ...)
+  backend/core: aws-sdk-go-v2 1.41.5->1.49.0 (config 1.33.26, credentials 1.21.7, cloudwatch 1.77.1, costexplorer 1.76.0, ec2 1.352.0, s3 1.117.1), cilium/ebpf 0.9.1->0.22.0, fsnotify 1.10.1, golang-jwt 5.4.0, mdns 1.0.7, vault/api 1.20.0->1.23.0, compress 1.20.5, cpuid 2.4.2, lib/pq 1.12.3, lz4 4.1.35, go-redis 9.12.1->9.24.1, zerolog 1.35.1, logrus 1.10.2, vishvananda/netlink 1.2.1-beta.2->1.3.1, onnxruntime_go 1.22.0->1.38.0, zap 1.28.0, x/time 0.16.0
+  orchestration: nats.go 1.37.0->1.56.0, logrus 1.10.2
+  cli: fatih/color 1.19.0, logrus 1.10.2, cobra 1.8.0->1.10.2, viper 1.18.2->1.21.0, x/term 0.48.0
+  database: golang-migrate 4.17.0->4.20.1, lib/pq 1.12.3
+Release notes read (behaviour-relevant):
+  onnxruntime_go v1.38.0: headers ORT_API_VERSION 31 (README: ONNX Runtime 1.31.0). v1.22.0 used API 22.
+    With CI's ORT 1.22.1: `NOVACRON_ONNXRUNTIME_LIB=.../libonnxruntime.so.1.22.1 go test -v ./network/dwcp/onnxinfer/` ->
+    SKIP "Platform-specific initialization failed: Error setting ORT API base: 2" (tests would silently skip in CI).
+    Fix: ci.yml installs onnxruntime==1.31.1 (cp313 manylinux_2_28_x86_64 wheel sha256 74deb3ab... see below).
+  lib/pq 1.11/1.12: pq.Error.Error() text now appends position/SQLSTATE; repo matches pq errors by Code only (marketplace.go, networks.go) -> no impact. Supports PostgreSQL 14+ (CI 15/17).
+  golang-jwt 5.4.0: tokens with CR/LF in a segment rejected as malformed (stricter; fine).
+  nats.go 1.56.0 BREAKING: TLS settings imply TLS; orchestration/events/event_bus.go sets no TLS options -> no impact.
+  netlink 1.3.x: dumps may return ErrDumpInterrupted; network/provision already retries (listLinks/listAddrs). bandwidth_monitor.discoverInterfaces does not retry (library, not on server path; transient error only).
+  go-redis 9.24: dial retry behaviour change only. logrus 1.10: no API break. cilium/ebpf 0.22: only under build tag novacron_vm_advanced_migration, which does not build on main either (same undefined-symbol errors before/after); every ebpf/asm/link/perf symbol used still exists in 0.22.0.
+ORT wheel: onnxruntime-1.31.1-cp313-cp313-manylinux_2_28_x86_64.whl sha256 74a6a52994616c4d18b33db1e13c226333a70a6ba07480a5cab9c2a50dff1430 -> libonnxruntime.so.1.31.1
+Gates on the PR + root tidy + ORT change:
+  build+vet ./... in /, backend/core, backend/core/orchestration, cli, database, sdk/go: all rc=0
+  root: FABRIC_PG*=127.0.0.1:15541 postgres, DB_TEST_URL/NOVACRON_TEST_DATABASE_URL=.../postgres, STRIPE_MOCK_URL=http://127.0.0.1:18941
+    go test -race -p 4 -count=1 -timeout 30m -json ./... -> rc=0, 783 pass, 0 fail, 3 skip (vm_lifecycle Error_Recovery/Performance/Edge_Cases, need root)
+  backend/core: NOVACRON_ONNXRUNTIME_LIB=1.31.1 lib, vault env set: go test -short -count=1 -timeout 30m ./... -> rc=0, 1530 pass, 0 fail, 28 skip
+    (skips: auth DB replay, OVS suite, 8 rdma, 5 provision (CAP_NET_ADMIN), ACME, 2 dwcp stress, 8 vm integration/root) - none in onnxinfer/prediction/partition
+  backend/core race subset ./vm/ ./auth/... ./netutil/... ./audit/... -short -race: 4 ok
+  ONNX: go test -race -count=1 -v ./network/dwcp/onnxinfer/ ./network/dwcp/prediction/ ./network/dwcp/partition/ with ORT 1.31.1 -> 70 PASS, 0 SKIP, 0 FAIL
+  provision (netlink 1.3.1): go test -c ./network/provision; unshare --user --map-root-user --net provision.test -test.v -> 9 PASS (incl. the 5 CAP_NET_ADMIN tests)
+  orchestration: go vet + go test -short -race ./... -> 6 ok
+  cli: go vet + go test -race -count=1 ./... -> 4 ok, 3 no test files
+  sdk/go: go vet + go test -race -count=1 ./... -> 1 ok
+  database: go vet + go test -race ./... -> 1 ok
+  govulncheck ./... main(668f776f) vs branch for /, backend/core, orchestration, cli, database: "No vulnerabilities found" in all 10 runs.
+  actionlint .github/workflows/ci.yml: ok
+Source/workflow changes: ci.yml ONNX step 1.22.1 -> 1.31.1; onnxinfer.go/onnxinfer_test.go/partition dqn_onnx_test.go comment+skip text 1.22 -> 1.31 (no executable change).
+Linking: `go list -deps ./backend/cmd/api-server` has no onnxinfer/onnxruntime_go; backend/core/cmd/novacron neither; only main package linking onnxinfer is backend/core/network/dwcp/partition/training.
+GitNexus: impact onnxinfer.go file -> LOW (12); LibraryEnv/loadOrSkip touched (comments/message only); detect_changes compare vs origin/main: 2 touched symbols, 0 affected processes, partial (dqn_onnx_test.go hunk outside a symbol).
+Landed: 28ecfaec "build(deps): bump the go-minor-and-patch group, ONNX Runtime 1.31 in CI (supersedes #21)" on main (rebased onto f543a446); PR #21 closed as superseded.
+
+== PR #22 tablewriter 0.0.5 -> 1.1.5 in /cli, head b03dba84f48ccee99e5102da069e7b16c5b7de7c, one commit by dependabot[bot]; files cli/go.mod, cli/go.sum.
+New deps: clipperhouse/displaywidth 0.10.0, clipperhouse/uax29/v2 2.6.0, olekukonko/{cat,errors 1.2.0,ll 0.1.6}, cespare/xxhash/v2 2.3.0; go-runewidth 0.0.9 -> 0.0.19.
+Bump alone fails to compile: printer.go: table.SetBorder/SetHeaderLine/SetColumnSeparator/SetHeaderAlignment undefined.
+No existing test pinned the table format -> added cli/pkg/output/printer_test.go TestTableOutputFormat with golden output recorded by running the printer on v0.0.5 (slice/struct/map/long-unbroken-words/empty).
+Migration (cli/pkg/output/printer.go): newPlainTable -> tablewriter.NewTable with Blueprint renderer (left/right border " ", no top/bottom, SeparatorsNone, LinesNone), header align left (slice) / centre (struct, map), row align left, WithRowMaxWidth(30+2).
+  First attempt with row max 30 failed the golden (1.x counts padding: wrapped at 28) -> max 32 matches byte for byte.
+Gates: cli go build/vet ./... ok; go test -race -count=1 ./... -> 4 ok (TestTableOutputFormat 5/5 subtests pass); go mod tidy+verify clean; govulncheck: No vulnerabilities found.
+  Real binary: `novacron version` output from 668f776f build and the new build -> cmp identical.
+GitNexus: impact printSliceTable/printStructTable/printMapTable/printTable -> target not found (cli not indexed, UNKNOWN). Consumers by grep: version command (struct table), fabric.go printPayload (JSON/YAML only). detect_changes --scope all: 0 symbols, unmapped printer.go/printer_test.go.
+Landed: 4b729710 on main; PR #22 closed as superseded.
+
+== Follow-up
+Fresh clone of main at b9b48182: go build ./... && go vet ./... rc=0 in all 8 modules (/, backend/core, backend/core/orchestration, backend/examples, backend/pkg/logger, cli, database, sdk/go).
+  backend/examples (replaces backend/core, not in CI) had failed after 28ecfaec with "updates to go.mod needed"; fixed by go mod tidy in b9b48182 (build/vet/test -race ok).
+CI - Canonical Verification run 47726166065 on ad0b91f2 (contains 28ecfaec, 4b729710, b9b48182): success, all 11 jobs green (incl. Backend core module with the ONNX Runtime 1.31.1 step).
+Containers godeps-pg/godeps-stripe/godeps-vault removed; worktrees /tmp/nc-dep-GoDeps and /tmp/nc-dep-GoDeps-main removed.

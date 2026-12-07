@@ -1,0 +1,69 @@
+ImagesActions: Dependabot PRs #2 (frontend image Node) and #3 (anchore/sbom-action pin)
+Worktree /tmp/nc-dep-ImagesActions, branch dep/ImagesActions from origin/main 668f776f.
+
+== PR #3 anchore/sbom-action cbc38865 -> dfcb83b9 (head 5360ea14, dependabot[bot], 1 line in release.yml)
+git ls-remote https://github.com/anchore/sbom-action:
+  cbc38865ddc58538a945a03d89c790e960422bf2 refs/tags/v0.24.4
+  dfcb83b97731532d72be422cbc51ee64adb6fd56 refs/tags/v0.24.4^{}
+gh api repos/anchore/sbom-action/git/tags/cbc38865...: annotated tag "v0.24.4", tagger github-actions[bot]
+  2026-11-23T22:34:05Z, object dfcb83b9... type commit (local git fetch of the tag confirms: cat-file -t cbc38865 = tag,
+  rev-parse v0.24.4^{commit} = dfcb83b9).
+gh api .../commits/dfcb83b9: "chore(deps-dev): bump prettier from 3.8.5 to 3.10.1 (#786)", signature verified,
+  on anchore/sbom-action main (compare main...dfcb83b9: behind 7, ahead 0). Release v0.24.4 published 2026-11-23.
+compare cbc38865...dfcb83b9 -> 404 (expected: the old pin is a tag object, not a commit).
+Finding: both pins name the same release v0.24.4; the new pin is the peeled commit. No code change, so the
+  "# v0.24.4" comment is correct and no dist/, action.yml or dependency diff exists.
+Last release run 47596245555 (2026-12-06) downloaded the action via the tag-object SHA; Generate SBOM succeeded.
+Only release.yml uses anchore/sbom-action.
+actionlint v1.7.7 on PR head release.yml: clean. PR checks (old base) show failures in Backend core module,
+  arm64, Clients, CircleCI: from the PR's stale base, unrelated to release.yml (not run on PRs); main is green.
+Merged: gh pr merge 3 --squash --match-head-commit 5360ea14 -> eda552e1.
+
+== PR #2 node 24.23.0-alpine -> 26.13.1-alpine (head 5d113a36, dependabot[bot], docker/frontend.Dockerfile only)
+Node schedule (nodejs/Release schedule.json): v26 LTS since 2026-10-28, end 2029-04-30; v24 maintenance since
+  2026-10-20; v20 end 2026-04-30 (e2e-tests.yml still used 20).
+Images (public.ecr.aws/docker/library, buildx imagetools inspect): 26.13.1-alpine and 26.14.0-alpine both
+  linux/amd64 + linux/arm64/v8.
+  26.13.1-alpine: node v26.13.1, npm 11.20.0, Alpine 3.24.4, image built 3 weeks ago
+  26.14.0-alpine: node v26.14.0, npm 11.21.3, Alpine 3.25.0, built 2 days ago (same npm/Alpine as 24.23.0-alpine)
+  -> landed 26.14.0 instead of 26.13.1.
+Change (commit 10ea7f28 on main): Dockerfile both stages node:26.14.0-alpine + comment; ci.yml NODE_VERSION 24->26;
+  e2e-tests.yml NODE_VERSION 20->26. actionlint .github/workflows/*.yml: clean.
+GitNexus: no code symbols changed (Dockerfile + YAML); detect-changes could not run against the worktree
+  (worktree not indexed: "Repository not found").
+
+Image build (docker build -f docker/frontend.Dockerfile ., as ci.yml Container images / compose with empty
+  NEXT_PUBLIC_API_URL): rc=0; npm ci --ignore-scripts added 1097 packages; next build "Compiled successfully";
+  no install/load errors, only npm deprecation warnings and existing ESLint warnings.
+Native packages in the builder stage on Node 26.14.0 (linux/amd64 musl): @next/swc-linux-x64-musl loads (39 exports),
+  sharp 0.35.6 + @img/sharp-linuxmusl-x64 loads, vips 8.18.8, rendered a PNG (97 bytes), unrs-resolver
+  (@unrs/resolver-binding-linux-x64-musl) loads. lightningcss is not a dependency. Lockfile has the arm64-musl
+  variants (sharp-linuxmusl-arm64 0.35.6, swc-linux-arm64-musl 15.5.29, resolver-binding-linux-arm64-musl 1.12.2).
+Sizes: Node 26 image 339 MB (338,975,908 B) vs Node 24 image 332 MB (331,513,725 B), +7.5 MB.
+Run (read-only, tmpfs /tmp and /app/.next/cache, cap-drop ALL, as compose), Node 26 on 127.0.0.1:18982,
+  Node 24 baseline on 18983, identical results:
+  / 200, /auth/login 200, /vms 200, /marketplace 200, unknown route 404,
+  /_next/static/chunks/webpack-*.js 200 application/javascript,
+  headers: Content-Security-Policy (nonce + strict-dynamic), X-Frame-Options DENY, X-Content-Type-Options nosniff,
+  Referrer-Policy, Permissions-Policy; process uid=1000(node) (next-server pid 1); Config.User=node;
+  HEALTHCHECK healthy; no errors in container logs.
+  Playwright canonical-release-smoke against the Node 26 container: 1 passed.
+
+Node 26 gates (local Node v26.14.0, npm 11.21.3):
+  frontend: npm ci --ignore-scripts ok (1097 pkgs); tsc --noEmit ok; jest --ci: 48 suites / 210 tests passed;
+    npm run lint ok (warnings only); npm run build ok.
+  sdk/typescript: npm ci + npm test (3 suites / 39 tests) + npm run build + tsc --noEmit ok.
+  root: npm ci ok; npm run typecheck:e2e ok.
+  e2e-tests.yml flow on Node 26: Postgres 17.12 (127.0.0.1:18984), migrate up (version 27), seeds 01/02 +
+    live-usage fixture, api-server on 18985, frontend built with NEXT_PUBLIC_API_URL=http://127.0.0.1:18985 and
+    next start on 18986: canonical-release-smoke 1 passed; live-stack.spec 1 passed.
+Not run: arm64 image build/run (no arm64 binfmt/qemu on this host; release.yml builds arm64 natively);
+  Postgres 15 variant of the e2e flow.
+Cleanup: containers nc-ia-fe26/fe24/pg removed, services stopped, images removed, worktree removed.
+GitNexus impact (after landing; no further push): docker/frontend.Dockerfile -> File node, impactedCount 0, risk UNKNOWN;
+  .github/workflows/ci.yml -> not indexed. Confirmed by grep: frontend.Dockerfile is consumed by ci.yml (Container
+  images job), release.yml (images matrix, amd64+arm64), docker-compose.yml (frontend service) and
+  docker-compose.dev.yml (target deps, runs next dev). Gates run against them: CI-style docker build + container run,
+  compose-style hardened run, e2e flow; docker-compose.dev.yml `next dev` on the image was not run (the deps stage
+  it uses built and the same tree ran next dev-free gates on Node 26 locally).
+GitNexus detect_changes (post-landing, temp worktree at 10ea7f28, --scope compare --base-ref 3a61b4ab): changed_files 3, changed_count 0, affected_count 0, risk_level low.

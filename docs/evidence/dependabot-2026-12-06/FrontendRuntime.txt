@@ -1,0 +1,102 @@
+FrontendRuntime: Dependabot PRs #14, #15, #13 + #17, #12 (all frontend/)
+Date: 2026-12-06/07 UTC. Worktree /tmp/nc-dep-FrontendRuntime (branch dep/FrontendRuntime), Node v26.14.0 / npm 11.21.3
+(CI uses NODE_VERSION 26 since 10ea7f28). Heavy commands ran through ~/.cache/novacron-pr/heavy.
+
+Gate script (same commands as ci.yml canonical-frontend and e2e-tests.yml smoke), run on each candidate tree:
+  frontend: npm ci --ignore-scripts; npx --no-install tsc --noEmit; npm run lint; CI=true npm test -- --ci --coverage=false;
+            NEXT_PUBLIC_API_URL=http://127.0.0.1:8090 NEXT_TELEMETRY_DISABLED=1 npm run build
+  root:     npm ci --ignore-scripts; next start on 127.0.0.1:18960;
+            PLAYWRIGHT_BASE_URL=http://127.0.0.1:18960 npx --no-install playwright test tests/e2e/canonical-release-smoke.spec.ts
+  extra runtime probe (not committed; generated from the smoke spec, same mocks and login, deleted after each run):
+            visits /monitoring (asserts a chart canvas renders), /marketplace, /marketplace/sell, /core/vms/vm-1, /core/vms
+            and fails on any uncaught page error. The smoke does not visit these pages.
+
+Baseline main 668f776f: tsc 0 errors; lint 0 errors / 108 warnings; Jest 48 suites / 210 tests passed; build ok; smoke 1 passed.
+
+Review of every PR: commits only by dependabot[bot]; diffs touch only frontend/package.json and frontend/package-lock.json;
+every new "resolved" URL is on registry.npmjs.org; no new hasInstallScript.
+
+== #14 react-chartjs-2 5.3.1 -> 6.0.0  => MERGED f543a446 (gh pr merge --squash, head 64e3ca8c)
+- Lock: only react-chartjs-2 changes (no packages added/removed). Peers: react ^16.8||^17||^18||^19, chart.js ^4.1.1 (tree 4.6.2).
+- 6.0.0 is ESM-only ("exports" default ./dist/index.js, no CJS build); d.ts diff vs 5.3.1: ForwardedRef uses RefObject instead of
+  MutableRefObject. Our only use: src/components/monitoring/MonitoringDashboard.tsx imports Line, Bar, Doughnut (no refs, no
+  event helpers). The Jest test mocks react-chartjs-2, so the browser probe is what proves it renders.
+- Tree origin/main(eda552e1)+#14: tsc 0; lint 0 err / 108 warn; Jest 48/210; build ok; smoke 1 passed; probe 1 passed,
+  /monitoring canvases=1, no page errors. (A first smoke run failed because a leftover next-server from the baseline run held
+  port 18960; fixed the gate teardown and re-ran: passed.)
+
+== #15 lucide-react 0.258.0 -> 1.87.0  => MERGED 741b0b70 (gh pr merge --squash, head eb5ab796; the rebased head's diff was
+   byte-identical to the reviewed one, main had only moved in Go files)
+- Lock: only lucide-react changes. Peer: react ^16.5.1||^17||^18||^19.
+- Icon check (/tmp script: parses every `import {..} from 'lucide-react'` in frontend/src, incl. multi-line and `as` aliases, then
+  checks each name against the installed package's exports): 83 distinct names; missing in 0.258.0: 0; missing in 1.87.0: 0.
+  No namespace/dynamic/subpath imports, no LucideIcon/LucideProps type use, no lucide config elsewhere. No source change needed.
+  1.x icons add aria-hidden="true" by default when no a11y prop is passed (Jest axe tests still pass).
+- Tree origin/main(f543a446)+#15: tsc 0; lint 0 err / 108 warn; Jest 48/210 (axe included); build ok; smoke 1 passed; probe 1 passed.
+
+== #13 + #17 @tanstack/react-query and react-query-devtools 4.44.0 -> 5.108.4  => APPLIED in 8ef75e0d (supersedes; both closed)
+- Lock regenerated on top of main (after #16/#20 landed: conflict in package-lock.json, regenerated from main's lock with
+  npm install --package-lock-only, versions pinned to the PRs' 5.108.4). Added: query-devtools 5 and its Solid.js UI deps
+  (@corvu/utils, @internationalized/number, @kobalte/core, @kobalte/utils, @solid-primitives/* x11, @tanstack/solid-virtual,
+  @tanstack/virtual-core, seroval, seroval-plugins, solid-js, solid-presence, solid-prevent-scroll, solid-transition-group);
+  removed: is-what. Same package set as PR #13's lock. Devtools stay excluded from production builds (NODE_ENV check in the package).
+- Uses found (grep useQuery/useMutation/useInfiniteQuery/QueryClient/isLoading/cacheTime/keepPreviousData/onSuccess/onError/
+  useErrorBoundary/Hydrate/logger): all calls were already single-object; no cacheTime, useErrorBoundary, Hydrate, query-level
+  onSuccess/onError (only mutation onSuccess, still valid in v5).
+- Source changes:
+  * useMarketplace.ts usePagedList: initialPageParam: 0; keepPreviousData: true -> placeholderData: keepPreviousData (spread only
+    when requested, exactOptionalPropertyTypes); wrapper isLoading reads query.isPending.
+  * useVMs.ts: initialPageParam: 0; isLoading reads isPending; explicit VMList return type (next build's declaration emit failed
+    with TS2742 on the inferred v5 type; tsc --noEmit does not report it).
+  * useVM.ts, MonitoringDashboard.tsx (3 queries), ImageSelect.tsx, admin/marketplace (nodes), offers/[id] (offer),
+    sell (profile): query isLoading -> isPending. v5 isLoading = isPending && isFetching, v4 isLoading = no data yet (also while
+    disabled); isPending keeps the v4 behaviour exactly.
+  * mutation .isLoading -> .isPending (v5 removed it): DeployDialog, OfferFormDialog, admin/marketplace (assign, setStatus,
+    generate, pay), orders (action, review), sell (setStatus, updateProfile, register).
+  * Test edits (5 files, one line each, no assertion touched): marketplace-admin-page, marketplace-orders-page, marketplace-page,
+    marketplace-sell-page, DeployDialog tests drop the QueryClient `logger` option, which v5 removed (TS error otherwise).
+- GitNexus impact (upstream) before editing: usePagedList 13 LOW, useVMs 8 LOW, useVM 2 LOW, QueryProvider 1 LOW, ImageSelect 5 LOW,
+  MonitoringDashboard 1 LOW, OperatorSellBody 2 LOW, DeployDialog 5 LOW, OfferFormDialog 3 LOW, NodesCard/OperatorsCard/PayoutsCard/
+  OfferPageBody/OrdersBody 1 LOW, OrdersTable 2 LOW, OperatorDashboard 3 LOW, useNodeImages 4 LOW; frontend/package.json 0 UNKNOWN
+  (File node; consumers are npm ci in ci.yml canonical-frontend, e2e-tests.yml and docker/frontend.Dockerfile, all gated here).
+- detect_changes (compare vs origin/main, worktree): 21 changed symbols (NodesCard, OperatorsCard, PayoutsCard, OfferPageBody,
+  OrdersTable, OrdersBody, OperatorDashboard, OperatorSellBody, DeployDialog, OfferFormDialog, MonitoringDashboard, ImageSelect,
+  usePagedList, useVM, useVMs and their queryFn/getNextPageParam/isLoading/isSuccess members), 80 affected processes (all
+  marketplace/VM/monitoring UI -> API client flows), risk unknown, partial (5 test-file hunks outside symbols). No HIGH/CRITICAL.
+- First tries: tsc 1 error (placeholderData undefined vs exactOptionalPropertyTypes) -> fixed; then build failed TS2742 -> fixed.
+- Final tree (rebased, 8ef75e0d): npm ci ok; tsc 0; lint 0 err / 107 warn; Jest 48/210; build ok; smoke 1 passed; probe 1 passed.
+
+== #12 react-dom 18.2.0 -> 19.3.1 + @types/react-dom  => APPLIED in 8cd01ad8 (supersedes; closed)
+- As opened it cannot work alone: react-dom 19.3.1 peers react ^19.3.1, tree had react 18.2.0.
+- Peer check (/tmp script over package-lock.json, every peerDependency vs the resolved version) for react/react-dom 19 only:
+  unmet @testing-library/react@14.3.1 (react ^18, react-dom ^18), framer-motion@10.18.0 (react ^18, react-dom ^18),
+  lucide-react@0.258.0 (fixed by #15). Radix UI, next 15.5.29, next-themes, recharts, react-hook-form, react-chartjs-2,
+  @tanstack/react-query 5, react-use-websocket: React 19 in range.
+- Coupled change: react 19.3.1, react-dom 19.3.1 (exact, as before), @types/react ^19.3.3, @types/react-dom ^19.3.0,
+  @testing-library/react ^16.3.3 + @testing-library/dom ^10.4.1 (v16 makes dom a peer), framer-motion ^11.18.2 (supports 18||19;
+  our use is motion.* and AnimatePresence mode="wait" only). After: unmet react peers 0 (only the pre-existing tailwindcss-animate
+  "insiders" range parse, also present on main). Lock: added motion-dom, motion-utils; removed @emotion/is-prop-valid,
+  @emotion/memoize, nested @testing-library/react deps (dom/aria-query/chalk), @types/prop-types, deep-equal, es-get-iterator,
+  is-arguments, object-is. No non-npm URLs, no install scripts.
+- Removed-API scan: no ReactDOM.render, findDOMNode, unmountComponentAtNode, defaultProps, string refs, legacy context; one
+  react-dom/test-utils act import (hydration test).
+- First tsc: 3 errors -> fixed: useSecurity.ts useRef<NodeJS.Timeout>() x2 -> useRef<NodeJS.Timeout | undefined>(undefined);
+  a11y-components.tsx AccessibleField children typed ReactElement<HTMLAttributes<HTMLElement>> (cloneElement props are unknown in
+  React 19 types; AccessibleField has no consumers, grep).
+- First Jest: roles.hydration.test.tsx 3 failed "ReferenceError: MessageChannel is not defined" (react-dom/server browser build in
+  jsdom). A worker_threads MessageChannel polyfill made them pass but Jest no longer exited (open MessagePort), so instead the test
+  loads react-dom/server.node (the build Next's server uses) and takes act from 'react' (react-dom/test-utils act is deprecated in
+  19). Same 34 "testing environment is not configured to support act" console warnings as on main; assertions unchanged.
+- Second full Jest: analytics-page.test.tsx "renders without crashing when monitoring metrics are null" failed once (DOM showed
+  the cards still at "…", i.e. before the mocked metrics fetch resolved). The test waited for static text "Virtual machines" then
+  read N/A synchronously. Same test: passed in the first React 19 run, 10/10 alone, and in a third full run. Fixed the race by
+  awaiting findAllByText('N/A') (same expectation, now waits for the values it asserts).
+- GitNexus impact: useSecurityEvents 4 LOW, useSecurityMetrics 7 LOW, AccessibleField 0 UNKNOWN (no consumers by grep).
+  detect_changes: 4 changed symbols (AccessibleFieldProps, children, useSecurityEvents, useSecurityMetrics), 1 affected process
+  (AnalyticsPage -> UseRole), partial (2 test files). No HIGH/CRITICAL.
+- Final tree 8cd01ad8 (= pushed): npm ci ok (1066 packages); tsc 0; lint 0 err / 107 warn; Jest 48/210; build ok; smoke 1 passed;
+  probe 1 passed (/monitoring canvases=1; browser console errors identical to the React 18 run: 9x unmocked 500s, 2 WebSocket
+  404s, no page errors, no hydration errors); docker build -f docker/frontend.Dockerfile ok, image user "node" (image removed).
+
+Not run: live-stack E2E (needs api-server + Postgres; not affected by these frontend-only bumps beyond what the smoke covers).
+Nothing left running; port 18960 free.

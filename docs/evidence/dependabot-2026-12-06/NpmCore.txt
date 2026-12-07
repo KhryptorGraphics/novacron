@@ -1,0 +1,66 @@
+NpmCore: Dependabot PRs #9, #10, #11, #23, #24 (2026-12-06)
+Worktree /tmp/nc-dep-NpmCore (branch dep/NpmCore from origin/main 668f776f). Node v26.14.0, npm 11.21.3.
+Heavy commands ran through ~/.cache/novacron-pr/heavy.
+
+== PR #9  build(deps): npm-minor-and-patch group, 12 updates, 3 directories
+Head reviewed: 9e25f35114aab4bb0e2957a64f472e8b7d41d8fe, author dependabot[bot], files: package.json/lock in /, frontend/, sdk/typescript/ only.
+Manifest bumps:
+  /                : @playwright/test 1.63.0 -> 1.65.2 (dev; lock: playwright, playwright-core 1.63.0 -> 1.65.2)
+  frontend (runtime deps, shipped in the Next bundle): chart.js ^4.3.0 -> ^4.6.2 (4.5.1 -> 4.6.2, @kurkle/color 0.3.4 -> 0.6.6),
+      class-variance-authority ^0.6.1 -> ^0.7.1 (adds nested clsx 2.1.1), react-hook-form ^7.45.1 -> ^7.92.0 (7.80.0 -> 7.92.0),
+      recharts ^3.1.2 -> ^3.11.3 (3.9.1 -> 3.11.3; victory-vendor 37.3.6 -> 38.1.1, d3-* patch bumps, nested clsx removed)
+  frontend (dev): @testing-library/user-event 14.6.1 -> 14.6.14, autoprefixer 10.5.2 -> 10.7.1, axe-core 4.12.1 -> 4.14.1,
+      eslint-plugin-testing-library 7.16.2 -> 7.16.3
+  sdk/typescript (dev): @types/ws 8.18.1 -> 8.18.2, prettier 3.9.8 -> 3.10.1, ts-jest 29.4.12 -> 29.4.15 (handlebars 4.7.9 -> 4.7.10)
+Lock audit: every new "resolved" on registry.npmjs.org; no new hasInstallScript; only added/removed entries are the clsx move.
+Gates (PR merged onto 668f776f):
+  npm ci --ignore-scripts (/, frontend, sdk): exit 0, no ERESOLVE/peer warnings
+  frontend: npx --no-install tsc --noEmit exit 0; npm run lint exit 0, 0 errors / 108 warnings;
+            npx jest --ci --coverage=false: 48 suites / 210 tests passed;
+            NEXT_PUBLIC_API_URL=http://localhost:18990 npm run build exit 0;
+            Playwright 1.65.2 mocked smoke (next start :18950, canonical-release-smoke.spec.ts): 1 passed
+  sdk/typescript: npm test 3 suites / 39 tests passed; tsc --noEmit exit 0; npm run build exit 0
+            (npm run lint exits 2: "ESLint couldn't find a configuration file" - no eslint config exists in sdk/typescript; not a CI gate)
+  root: npm run typecheck:e2e exit 0; npx playwright test --list: 2 tests in 2 files
+Merged: gh pr merge 9 --squash --match-head-commit 9e25f351 -> 2751bf7960cbb1e2eaa3503d16d440a576f3ace3
+
+== typescript 7.0.2 package facts (npm view typescript@7.0.2)
+exports "." -> ./lib/version.cjs (only {version, versionMajorMinor}); bin tsc -> native Go binary from
+optional deps @typescript/typescript-<platform> 7.0.2; JS compiler API only under ./unstable/*.
+node -e "require('typescript').createProgram" -> undefined.
+ts-jest 29.4.15 (latest) peer typescript ">=4.3 <7"; @typescript-eslint 6.21.0 via ts-api-utils peer ">=4.2.0".
+TS 7 rejects moduleResolution "node": error TS5108: Option 'moduleResolution=node10' has been removed.
+
+== PR #10  typescript 5.9.3 -> 7.0.2 in /  (head reviewed b6254d09, rebased ec76e4fe; lock identical to my commit)
+Lock: typescript 7.0.2 + 20 @typescript/typescript-<platform> optional packages, all registry.npmjs.org, no install scripts.
+With PR alone: npm ci ok; npm run typecheck:e2e -> tests/e2e/tsconfig.json(6,25): error TS5108 (moduleResolution=node10 removed).
+Migration: tests/e2e/tsconfig.json module commonjs -> nodenext, moduleResolution node -> nodenext (specs stay CJS).
+Then: npm ci --ignore-scripts ok, typecheck:e2e exit 0 (a deliberate type error in a probe file still fails, TS2322),
+      playwright test --list 2 tests, mocked smoke against the frontend build (:18951) 1 passed.
+Applied in 20b0e566 (pushed to main); PR closed as superseded.
+
+== PR #11  @types/node 20.19.24 -> 26.6.11 in /  (head reviewed 59c114d6, rebased f9d3f483)
+Lock: @types/node 26.6.11 + undici-types 6.21.0 -> 8.9.0; integrity hashes identical to the PR.
+Regenerated with npm install -D -E @types/node@26.6.11 on top of 20b0e566 (adjacent devDependencies line).
+Gates: npm ci ok, typecheck:e2e exit 0, playwright --list 2 tests. Specs use only process.env and Buffer.from (Node 24 has both).
+Applied in 786f2f9b (pushed with 20b0e566: 2751bf79..786f2f9b); PR closed as superseded.
+
+== PR #24  @types/node 20.19.43 -> 26.6.11 in /sdk/typescript  (rebased head a0283da3)
+Rebased head byte-identical to my own regeneration (npm install -D @types/node@^26.6.11). Lock: @types/node, undici-types 8.9.0.
+Gates: npm ci --ignore-scripts ok (no peer warnings); tsc --noEmit exit 0; jest 3 suites / 39 tests passed; npm run build exit 0;
+       tsc -p tsconfig.test.json --rootDir . exit 0 (without --rootDir it reports TS6059 rootDir for tests/: config quirk independent of this bump).
+SDK Node APIs used: events.EventEmitter, net.connect/Socket, tls.TLSSocket, crypto.randomUUID - all in Node 16+;
+types only, no change to emitted JS.
+Merged: gh pr merge 24 --squash --match-head-commit a0283da3 -> 3a61b4ab97254e6d0bb6913ac841a95777295f29
+
+== PR #23  typescript ^5.2.0 -> ^7.0.2 in /sdk/typescript  (head reviewed 09c2068f, rebased 7e9ff1f8) - DECLINED, left open
+npm ci --ignore-scripts on the PR lock (rebased head, on top of 3a61b4ab):
+  npm error code ERESOLVE / While resolving: ts-jest@29.4.15 / Could not resolve dependency: peer typescript@">=4.3 <7" from ts-jest@29.4.15
+Same with a freshly regenerated lock (npm install -D typescript@^7.0.2 warns "ERESOLVE overriding peer dependency"; npm ci then fails ERESOLVE,
+  npm ls: typescript@7.0.2 invalid: ">=4.3 <7" from node_modules/ts-jest).
+Even with TS 7 forced into node_modules: tsc --noEmit -> tsconfig.json(5,25): error TS5108 moduleResolution=node10 removed;
+  npm test: 3 suites failed - "The TypeScript compiler "typescript" (version 7.0.2) does not expose the JavaScript compiler API required by ts-jest."
+No ts-jest release supports TypeScript 7 (latest 29.4.15). Needs a test-tooling redesign (alias @typescript/typescript6 for ts-jest or drop ts-jest).
+
+Not run: frontend container image build (docker/frontend.Dockerfile), live-stack E2E (needs api-server + Postgres).
+Cleanup: frontend servers on 18950/18951 stopped, worktree removed.

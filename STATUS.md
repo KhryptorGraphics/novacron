@@ -21,7 +21,61 @@ which overstate completion and should not be trusted.
   archived to `docs/archive/research/` on 2026-12-05; they are NOT part of the
   build/test surface and carry unsupported figures (see the note there).
 - Evidence of every check below: `docs/evidence/prod-readiness-2026-12-05/`
-  (one file per worker; `Main.txt` holds the joins and final runs).
+  (one file per worker; `Main.txt` holds the joins and final runs) and, for
+  the dependency updates, `docs/evidence/dependabot-2026-12-06/`.
+
+## Dependabot review - 2026-12-06 (24 pull requests: 20 landed, 4 declined)
+
+Each PR was read (commit author, diff, lockfile `resolved` hosts, new install
+scripts, upstream changelog) and verified locally with the gates CI runs for its
+area before it reached `main`; release notes in PR bodies were treated as data.
+Where the update needed a lockfile regeneration or source changes it was applied
+as a commit that says `(supersedes #N)` and the PR was closed with a comment.
+
+| PR | Update | Result |
+|---|---|---|
+| #9 | npm minor/patch group (12 updates, `/`, `frontend`, `sdk/typescript`) | merged `2751bf79` |
+| #10, #11 | root `typescript` 5.9.3 -> 7.0.2, `@types/node` -> 26.6.11 | applied `20b0e566`, `786f2f9b`; TS 7 rejects `moduleResolution: node`, so `tests/e2e/tsconfig.json` uses `nodenext` |
+| #24 | `sdk/typescript` `@types/node` -> 26.6.11 | merged `3a61b4ab` |
+| #2 | frontend image base `node` 24 -> 26.14.0-alpine | applied `10ea7f28`: CI (`NODE_VERSION` 24 -> 26, `e2e-tests.yml` 20 -> 26) and the image now run the Node major that has been LTS since 2026-10-28 |
+| #3 | `anchore/sbom-action` pin | merged `eda552e1`; the new SHA is the commit behind tag `v0.24.4` (the old pin was the tag object), so the code is identical |
+| #4-#8 | ai-engine floors (numpy 2.5.5, scikit-learn 1.9.1, lightgbm 4.7, pytest 9.2, flake8 7.5) | applied `36e0d81f` with a refreshed hashed lock (only flake8, pycodestyle, pyflakes moved); 98 pytest pass; models saved under the old lock still load |
+| #21 | Go minor/patch group (29 updates, 5 modules) | applied `28ecfaec`, `b9b48182`: needed `go mod tidy` (x/time) and ONNX Runtime 1.31 in CI, because `onnxruntime_go` 1.38 uses C API 31 |
+| #22 | `tablewriter` 0.0.5 -> 1.1.5 | applied `4b729710`: CLI printer moved to the v1 API, output pinned byte for byte by a new test |
+| #14, #15, #16 | `react-chartjs-2` 6, `lucide-react` 1.87 (all 83 imported icons exist), `cssnano` 10 | merged `f543a446`, `741b0b70`, `ad0b91f2` (the CSS output is byte-identical; nothing loads cssnano) |
+| #13, #17 | `@tanstack/react-query` and devtools 4 -> 5.108.4 | applied `8ef75e0d`: `initialPageParam`, `placeholderData: keepPreviousData`, `isPending`; 21 symbols in the marketplace/VM/monitoring UI |
+| #20 | frontend `@types/node` -> 26.6.11 | applied `bee6988c` (one test used `.at(-1)`, which the new typings reject for the ES2020 lib) |
+| #12 | `react-dom` 19.3.1 | applied `8cd01ad8` together with `react` 19.3.1, `@testing-library/react` 16 and `framer-motion` 11 (the PR alone could not work: react-dom 19 needs the same `react`) |
+| #1 | ai-engine base image `python` 3.15-slim | **declined**: the locked install fails (`dynaconf` 3.3.x needs Python < 3.15) and the lock has no cp315 wheels for h5py, tensorflow, pandas; CI's Python 3.13 also runs `onnxruntime`/`sdk/python` |
+| #18 | `eslint-plugin-react-hooks` 7.1.1 | **declined**: `eslint-config-next` 15.5 loads its own nested 5.2.0, so v7 would never run; forcing it reports 27 errors in 20 files. Needs the Next 16 / ESLint 9 move |
+| #19 | frontend `typescript` 7.0.2 | **declined**: no JS compiler API; `tsc` 8 errors, Next refuses it ("upgrade to Next.js v16.2.11"), `next build` fails; `@typescript-eslint` needs < 6.1 |
+| #23 | `sdk/typescript` `typescript` 7.0.2 | **declined**: `npm ci` ERESOLVE (`ts-jest` 29.4.15 peers `typescript <7`); forced, all 3 suites fail |
+
+Checks run: root `go test -race` with Postgres 17 + stripe-mock 783 pass / 0 fail /
+3 skip (need root); `backend/core -short` 1530 pass; onnxinfer/prediction/partition
+70 pass with runtime 1.31.1; govulncheck clean on the 5 changed modules; frontend
+tsc 0, lint 0 errors (107 warnings), Jest 48 suites / 210 tests, `next build`,
+mocked browser smoke and the live-stack spec on Node 26; sdk/typescript 39 pass;
+ai-engine pytest 98 pass and the image built and answered `/health`; the frontend
+image built and served `/`, `/auth/login`, a static chunk and the CSP header.
+CI on `8cd01ad8` (React 19, the head of this work; the first runs on Node 26): all
+11 jobs and E2E green. GitNexus `detect_changes` on the landed range `668f776f..36e0d81f`:
+0 changed symbols, low; the later source edits (Go `onnxinfer` comments, CLI
+printer, react-query 5 and React 19 call sites) were analysed per worktree: no
+HIGH or CRITICAL, results partial where a hunk sits outside any symbol.
+
+Consequences and open decisions:
+- anything that runs the ONNX inference code needs `libonnxruntime` >= 1.31 now
+  (older libraries make onnxinfer report `ErrUnavailable`); the shipped
+  `api-server` and the node agent do not link `onnxinfer`.
+- TypeScript 7 is a native compiler without the JS API: only the root e2e type
+  check uses it. `frontend` stays on 5.1.6 and `sdk/typescript` on 5.x until
+  Next 16 / ts-jest support it; `eslint-plugin-react-hooks` 7 waits for Next 16
+  and ESLint 9. Python 3.15 waits for wheels of the ai-engine dependencies.
+- `@types/node` 26 is newer than the Node 24 some developers use: a Node 25/26-only
+  API would type-check there and fail at runtime.
+- Not run: arm64 image build (CI's release job builds it natively), the
+  live-stack E2E on Postgres 15 locally, `docker-compose.dev.yml` on the new image.
 
 ## Production-readiness pass — 2026-12-05/06
 

@@ -1,0 +1,61 @@
+FrontendTooling: Dependabot PRs #16 #18 #19 #20 (frontend/) - 2026-12-06
+Worktrees: /tmp/nc-dep-FrontendTooling (branch dep/FrontendTooling) + detached /tmp/nc-dep-FrontendTooling-pr{16,18,19,20}; all removed at the end.
+Node v26.14.0 / npm 11 locally (CI NODE_VERSION "26" since 10ea7f28). Gate script per tree:
+  npm ci --ignore-scripts; npx --no-install tsc --noEmit; npm run lint; npm test -- --ci --coverage=false;
+  NEXT_PUBLIC_API_URL=http://localhost:18970 npm run build; size + sha256 of .next/static/css/*.css
+
+BASELINE origin/main 668f776f: tsc 0 errors; lint 0 errors / 108 warnings; jest 48/48 suites, 210/210 tests; build ok;
+  CSS 1 file, 65150 bytes, 4 lines (minified), sha256 bd365f0c595e1b32ed9ae966330a0528d981ed2b3540c925a9d00e0729a44e4a
+
+#16 cssnano ^6.0.5 -> 10 (head 9e61e9e8, rebased by Dependabot after #9 to ebc52163 = 10.0.1)
+  commits: dependabot[bot] only; files: frontend/package.json, frontend/package-lock.json.
+  lock: +3 (@colordx/core 7.5.0, 2x nested @csstools/css-tokenizer 4.0.3), -51 (old cssnano-preset-default plugin tree), changed cssnano 6.1.2->10.0.1
+    (peer postcss ^8.5.34, engines node ^22.22.3||^24.15.0||>=26), postcss-calc 9.0.1->11.3.0. All resolved URLs registry.npmjs.org; no new install scripts.
+  usage: nothing loads cssnano (postcss.config.js = tailwindcss + autoprefixer; no other reference outside package.json); Next 15.5 minifies CSS with its own bundled minifier.
+    Installed postcss 8.5.34 satisfies the peer; Node 24/26 satisfy engines.
+  gates on main@668f776f + PR: tsc 0; lint 0 err/108 warn; jest 48/210; build ok; CSS byte-identical (same sha256 bd365f0c..., 65150 bytes, minified).
+  re-verified as main(eda552e1..f543a446, incl. #9 #14) + #16 + #20 + test fix: npm ci ok, tsc 0, lint 0/107, jest 48/210, build ok, CSS identical,
+    docker build -f docker/frontend.Dockerfile (node:26.14.0-alpine) ok.
+  merged: gh pr merge 16 --squash --match-head-commit ebc52163 -> ad0b91f262c69518a0ab06aace3b538a03743fa4
+  note: #15 (lucide-react) landed on main seconds before this merge; main ad0b91f2 + #20 was gated in full afterwards (see #20), green.
+
+#18 eslint-plugin-react-hooks ^5.2.0 -> ^7.1.1 (head 4c0639de) - DECLINED, left open
+  lock: +eslint-config-next/node_modules/eslint-plugin-react-hooks 5.2.0 (nested), +hermes-estree 0.25.1, +hermes-parser 0.25.1, +zod 4.6.7,
+    +zod-validation-error 4.0.2; changed eslint-plugin-react-hooks 5.2.0->7.1.1 (peer eslint ...^8||^9||^10 ok). npmjs only, no install scripts.
+  gates: tsc 0; lint 0 err/108 warn; jest 48/210; build ok. BUT the 7.1.1 copy is never loaded:
+    eslint-config-next@15.5.29 depends on eslint-plugin-react-hooks ^5.0.0 and extends plugin:react-hooks/recommended; the repo .eslintrc.json does not
+    list the plugin itself. DEBUG=eslintrc:* shows the plugin loaded from node_modules/eslint-config-next/node_modules/eslint-plugin-react-hooks (5.2.0);
+    `eslint --rule '{"react-hooks/set-state-in-effect":"error"}' src/app/page.tsx` -> "Definition for rule 'react-hooks/set-state-in-effect' was not found"
+    (same with --resolve-plugins-relative-to .). The bump is a no-op for lint that only adds hermes-parser + zod.
+  probe with 7.1.1 actually loaded (nested 5.2.0 hidden, recommended rules enabled): 27 errors in 20 files
+    (26 react-hooks/set-state-in-effect, 1 react-hooks/purity in MonitoringDashboard.tsx:560) - over the ~10 limit for code fixes;
+    using v7 needs eslint-config-next 16 / ESLint 9 flat config.
+
+#19 typescript 5.1.6 -> 7.0.2 (head c54a229a) - DECLINED, left open
+  typescript@7.0.2 package: "type":"module", exports "." = lib/version.cjs (only version, versionMajorMinor); bin tsc runs a native
+    @typescript/typescript-<platform> binary (20 optionalDependencies). No JS compiler API: require('typescript').createProgram === undefined.
+  lock also nests typescript 6.0.3 under eslint-plugin-testing-library (@typescript-eslint 8.74 peer typescript ">=4.8.4 <6.1.0").
+  npm ci --ignore-scripts ok (no overrides). jest 48/210 ok (SWC).
+  tsc --noEmit exit 1, 8 errors: TS5102 Option 'baseUrl' has been removed (tsconfig.json 30,5); TS5090 Non-relative paths are not allowed x6
+    (tsconfig.json 33..48); TS5102 Option 'downlevelIteration' has been removed (tsconfig.json 63,5).
+  npm run lint exit 1: "TypeScript 7.0.2 is not supported by this version of Next.js. The TypeScript 7 native compiler does not provide the
+    JavaScript compiler API that Next.js requires. Install TypeScript 6 ... or upgrade to a Next.js v16.2.11 or later".
+  npm run build exit 1: "Module not found: Can't resolve '@/components/...'" (5 errors; the tsconfig paths cannot be read without the TS API).
+  Needs Next 16.2.11+ (a framework major) plus tsconfig migration; @typescript-eslint 5.62 / 8.74 peers also exclude TS 7.
+
+#20 @types/node ^20.4.0 -> ^26.6.11 (head f87456ae, rebased to ca7e3dc1)
+  lock: @types/node 20.19.43 -> 26.6.11, undici-types 6.21.0 -> 8.9.0; nothing added/removed; npmjs only.
+  gates on PR: lint 0/108, jest 48/210, build ok, but tsc exit 2, 1 error:
+    src/__tests__/components/auth/TwoFactorSettings.test.tsx(39,76): error TS2550: Property 'at' does not exist on type 'HTMLElement[]'
+    (tsconfig lib ES2020; @types/node 20 declared at() on arrays, 26 does not).
+  fix: that test indexes the last "Disable 2FA" button instead of .at(-1)! (only .at( use in frontend/src).
+  GitNexus: impact on the test file -> target not found (risk UNKNOWN); impact frontend/package.json -> impactedCount 0, risk UNKNOWN;
+    package-lock.json not indexed. Consumers: jest (frontend/jest.config.js) for the test; npm ci / tsc / next build / docker build for the manifests - all gated.
+  detect_changes --scope compare --base-ref origin/main --worktree /tmp/nc-dep-FrontendTooling: changed_count 0, affected_count 0, changed_files 3,
+    risk unknown, partial (unmapped: the test file).
+  final tree = main ad0b91f2 (#9 #14 #15 #16 ...) + #20 + fix: npm ci ok; tsc 0; lint 0 err/107 warn (one fewer non-null assertion); jest 48/210;
+    build ok; CSS identical sha256 bd365f0c...
+  pushed bee6988cbc0d27a365d48f8a7d58d6b55aef68cf to main; PR #20 closed as superseded.
+  Mismatch risk: typings are Node 26 while frontend CI/image run Node 26 (since 10ea7f28) - matched now; local devs on Node 24 could type-check
+    against Node 26-only APIs without a compile error.
+  Clean check: fresh detached worktree at bee6988c, frontend npm ci --ignore-scripts -> ok (1049 packages).

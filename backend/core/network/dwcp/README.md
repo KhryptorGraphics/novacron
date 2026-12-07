@@ -22,7 +22,7 @@ The packages compile and their unit tests run in-process (`go test
 | `resilience` | Circuit breaker, retry with jitter, rate limiter, bulkhead, timeouts, error budgets, and fault injectors (`chaos.go`) for tests. |
 | `loadbalancing` | Geographic server pool, TCP-connect health checks, session affinity. |
 | `optimization`, `optimization/lockfree`, `optimization/simd` | Buffer pools, batch processing, lock-free queue/ring/stack, amd64 assembly for checksum and XOR with generic fallbacks. CPU/heap profiling runs only with `NOVACRON_PPROF=1`. |
-| `onnxinfer` | Runs single-input float32 ONNX models through ONNX Runtime (cgo; set `NOVACRON_ONNXRUNTIME_LIB` to `libonnxruntime.so`). Without cgo it returns an error. Test models live in `onnxinfer/testdata`. |
+| `onnxinfer` | Runs single-input float32 ONNX models through ONNX Runtime (cgo; set `NOVACRON_ONNXRUNTIME_LIB` to `libonnxruntime.so` 1.31 or newer: the Go bindings use C API version 31 and an older library reports `ErrUnavailable`). Without cgo it returns an error. Test models live in `onnxinfer/testdata`. |
 | `metrics` | Prometheus collectors and an HTTP `/metrics` exporter. |
 | `security` | TLS configuration and certificate management, AES-GCM helpers. `acme_integration.go` does not decode PEM properly (see its comment) and `vault_integration.go` needs a Vault server. |
 | `prediction` (`data_collector.go`) | Samples latency (median TCP connect time to configured `host:port` targets), connect-failure ratio and, when `SetBandwidthURL` is set, download throughput. Without a bandwidth URL bandwidth is recorded as 0. |
