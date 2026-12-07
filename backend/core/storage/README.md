@@ -4,10 +4,25 @@ Volume management for NovaCron nodes.
 
 ## Used by the product
 
-`vm` and the hypervisor agent use `StorageManager`, `BaseStorageService` and
-the local volume driver (`driver_local.go`, `volume_operations.go`): create,
-attach, detach and delete file-backed volumes on the node's disk. The
-api-server links the package through `vm`.
+The api-server imports this package directly and constructs a `StorageManager`
+(`backend/cmd/api-server/main.go`). The GraphQL volume API
+(`backend/api/graphql`) is the only product surface over it: `volumes`,
+`createVolume` and `changeVolumeTier` for file-backed volumes under
+`<storage_path>/volumes`. `StorageManager` keeps its own volume map and writes
+the volume files itself — it does not go through the `StorageDriver` registry,
+so the local driver (`driver_local.go`) is not on the api-server path.
+
+The node agent (`backend/core/cmd/novacron`) constructs a `StorageManager`
+too, but its runtime API exposes no volume routes and the manager is
+discarded (`_ = storageManager` in `initializeAPI`).
+
+`BaseStorageService` (`storage.go`) and the local volume driver
+(`driver_local.go`) are production code with no production call site: this
+package's own unit tests are their only callers, and the driver is registered
+in the registry but never instantiated by `CreateDriver` outside tests. The
+`vm` package's volume adapter was removed in `464b11b6` — nothing constructed
+it, and guest disks are handled by the KVM driver and the api-server's
+`vm_backups` path, not by this package.
 
 ## Library code not wired into any binary
 
@@ -17,8 +32,8 @@ have unit tests, but no server or agent code constructs them. They have not
 been run across real nodes.
 
 `compression`, `deduplication` and `encryption` are imported only by
-`distributed_storage.go`, so they are compiled into the binaries but never
-called on the product path:
+`distributed_storage.go` and the `backend/examples/storage_efficiency` sample,
+so they are compiled into the binaries but never called on the product path:
 
 - `compression`: gzip, zlib and LZW from the Go standard library, with levels
   1-9. There is no zstd or LZMA here.
