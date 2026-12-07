@@ -74,9 +74,11 @@ rewriting them against the untagged types.
 `scripts/check-build-tags.sh` compiles every tag the project claims to
 support and, for these two, compares the **full** normalized diagnostic set
 against the baseline in `scripts/build-tag-baseline.txt` — 64 diagnostics for
-`novacron_vm_advanced_migration`, 186 for `novacron_vm_distribution`. A
-diagnostic that appears or disappears is drift and fails the gate, so a new
-tag-specific regression cannot hide behind the known errors, and the known
-errors cannot quietly disappear either. A build that fails without Go
+`novacron_vm_advanced_migration`, 186 for `novacron_vm_distribution`, and 247
+for the two compiled together (a third, distinct invocation: a type that only
+collides when both cohorts are present is invisible to the single-cohort
+runs). A diagnostic that appears or disappears is drift and fails the gate,
+so a new tag-specific regression cannot hide behind the known errors, and the
+known errors cannot quietly disappear either. A build that fails without Go
 compile diagnostics (a tool or dependency error) is reported as such, not as
 the documented state.

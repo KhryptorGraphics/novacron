@@ -85,16 +85,19 @@ support. The default build and all eight legacy variant tags
 `novacron_working`, `novacron_simple_api`) compile. For the two broken
 cohorts the script does not merely require a failure: it compares the **full**
 normalized diagnostic set against the baseline in
-`scripts/build-tag-baseline.txt` (64 diagnostics for
-`novacron_vm_advanced_migration`, 186 for `novacron_vm_distribution`), so a
-diagnostic that appears or disappears is reported as drift — a new
-tag-specific regression cannot hide behind the known errors, and the known
-errors cannot quietly disappear either. A failure without Go compile
-diagnostics (`.go:NN`) is reported as a tool or dependency error rather than
-as the documented state. Both drift directions were exercised against the
-script before it was landed: a probe file with one extra compile error and a
-baseline with one extra signature each fail the gate with the offending line
-named. The two feature cohorts
+`scripts/build-tag-baseline.txt`, for three invocations — 64 diagnostics for
+`novacron_vm_advanced_migration` alone, 186 for `novacron_vm_distribution`
+alone, and 247 for the two compiled together (a distinct invocation: a type
+that only collides when both cohorts are present is invisible to the
+single-cohort runs). A diagnostic that appears or disappears is reported as
+drift — a new tag-specific regression cannot hide behind the known errors,
+and the known errors cannot quietly disappear either. A failure without Go
+compile diagnostics (`.go:NN`) is reported as a tool or dependency error rather
+than as the documented state. Every drift direction was exercised against the
+script before it was landed: a probe file with one extra compile error, a
+baseline with one extra signature, and a probe that compiles only when both
+cohorts are enabled each fail the gate with the offending line named. The two
+feature cohorts
 behind `novacron_vm_advanced_migration` (9 files, 5080 lines) and
 `novacron_vm_distribution` (5 files, 6724 lines) **do not compile**: 64
 diagnostics for the first cohort on its own, 186 for the second on its own,

@@ -10,6 +10,10 @@
 # tag-specific regression cannot hide behind the known errors. Update this file and
 # backend/core/vm/README.md together when the cohorts change.
 #
+# The third section is the two cohorts compiled together, a distinct invocation:
+# a type that only collides when both are present is invisible to the two
+# single-cohort runs.
+#
 # Regenerate a section with:
 #   cd backend/core && go build -gcflags=-e -tags <tag> ./... 2>&1 \
 #     | awk -f ../../scripts/normalize-build-errors.awk | LC_ALL=C sort
@@ -267,3 +271,252 @@ unknown field VMID in struct literal of type AccessPredictions :: vm/predictive_
 unknown field VMID in struct literal of type AccessPredictions :: vm/predictive_prefetching.go
 unknown field VMID in struct literal of type DistributedVMState :: vm/vm_state_sharding_helpers.go
 update.Data undefined (type *ShardUpdateMessage has no field or method Data) :: vm/vm_state_sharding_helpers.go
+
+## novacron_vm_advanced_migration,novacron_vm_distribution
+(1 << capBPF) (untyped int constant 549755813888) overflows uint32 :: vm/ebpf_capability.go
+AccessPattern redeclared in this block :: vm/vm.go|vm/predictive_prefetching.go
+AccessPattern redeclared in this block :: vm/vm_state_sharding.go|vm/predictive_prefetching.go
+AccessPredictions redeclared in this block :: vm/predictive_prefetching.go|vm/memory_state_distribution.go
+BandwidthLimiter redeclared in this block :: vm/wan_optimizer.go|vm/memory_state_distribution.go
+ConflictResolution redeclared in this block :: vm/vm_state_sharding_helpers.go|vm/distributed_state_coordinator.go
+ConflictType redeclared in this block :: vm/vm_state_sharding_helpers.go|vm/distributed_state_coordinator.go
+ConflictTypeVersionMismatch redeclared in this block :: vm/vm_state_sharding_helpers.go|vm/distributed_state_coordinator.go
+ErrMigrationNotFound redeclared in this block :: vm/vm_migration_execution.go|vm/migration_errors.go
+InvalidationMessage redeclared in this block :: vm/memory_state_distribution.go|vm/memory_state_distribution.go
+MemoryDistributionMetrics redeclared in this block :: vm/vm.go|vm/memory_state_distribution.go
+MigrationMetrics redeclared in this block :: vm/vm.go|vm/live_migration.go
+MigrationProgress redeclared in this block :: vm/vm_types_minimal.go|vm/predictive_prefetching.go
+MigrationStrategy redeclared in this block :: vm/vm.go|vm/memory_state_distribution.go
+MigrationType redeclared in this block :: vm/vm_migration_types.go|vm/predictive_prefetching.go
+MigrationTypeCold redeclared in this block :: vm/vm_migration_types.go|vm/predictive_prefetching.go
+MigrationTypeLive redeclared in this block :: vm/vm_migration_types.go|vm/predictive_prefetching.go
+PredictiveCache redeclared in this block :: vm/vm.go|vm/predictive_prefetching.go
+ShardUpdateMessage redeclared in this block :: vm/vm_state_sharding_helpers.go|vm/vm_state_sharding.go
+StateConflict redeclared in this block :: vm/vm.go|vm/distributed_state_coordinator.go
+StateConflict redeclared in this block :: vm/vm_state_sharding_helpers.go|vm/distributed_state_coordinator.go
+UpdateMessage redeclared in this block :: vm/memory_state_distribution.go|vm/memory_state_distribution.go
+VMState redeclared in this block :: vm/vm_types_minimal.go|vm/distributed_state_coordinator.go
+assignment mismatch: 2 variables but msd.shardingManager.federation.ListClusters returns 1 value :: vm/memory_state_distribution.go
+assignment mismatch: 2 variables but sm.federation.ListClusters returns 1 value :: vm/vm_state_sharding.go
+bl.lastReset undefined (type *BandwidthLimiter has no field or method lastReset) :: vm/wan_optimizer.go
+bl.lastReset undefined (type *BandwidthLimiter has no field or method lastReset) :: vm/wan_optimizer.go
+bl.lastReset undefined (type *BandwidthLimiter has no field or method lastReset) :: vm/wan_optimizer.go
+bl.lastReset undefined (type *BandwidthLimiter has no field or method lastReset) :: vm/wan_optimizer.go
+bl.limit undefined (type *BandwidthLimiter has no field or method limit) :: vm/wan_optimizer.go
+bl.resetInterval undefined (type *BandwidthLimiter has no field or method resetInterval) :: vm/wan_optimizer.go
+bl.resetInterval undefined (type *BandwidthLimiter has no field or method resetInterval) :: vm/wan_optimizer.go
+bl.used undefined (type *BandwidthLimiter has no field or method used) :: vm/wan_optimizer.go
+bl.used undefined (type *BandwidthLimiter has no field or method used) :: vm/wan_optimizer.go
+bl.used undefined (type *BandwidthLimiter has no field or method used) :: vm/wan_optimizer.go
+bl.used undefined (type *BandwidthLimiter has no field or method used) :: vm/wan_optimizer.go
+cannot convert "" (untyped string constant) to type VMState :: vm/driver_kvm_enhanced.go
+cannot convert lastState (variable of type string) to type VMState :: vm/restart_supervisor.go
+cannot convert lastState (variable of type string) to type VMState :: vm/restart_supervisor.go
+cannot convert rec.lastState (variable of struct type VMState) to type string :: vm/restart_supervisor.go
+cannot convert vm.State (variable of string type State) to type VMState :: vm/mock_hypervisor.go
+cannot convert vmInfo.State (variable of string type State) to type VMState :: vm/driver_kvm_enhanced.go
+cannot use "cold" (untyped string constant) as MigrationType value in constant declaration :: vm/vm_migration_types.go
+cannot use "live" (untyped string constant) as MigrationType value in constant declaration :: vm/vm_migration_types.go
+cannot use "warm" (untyped string constant) as MigrationType value in constant declaration :: vm/vm_migration_types.go
+cannot use &ContainerDriver{…} (value of type *ContainerDriver) as VMDriver value in return statement: *ContainerDriver does not implement VMDriver (wrong type for method GetStatus) :: vm/driver_container.go
+cannot use &ContainerdDriver{…} (value of type *ContainerdDriver) as VMDriver value in return statement: *ContainerdDriver does not implement VMDriver (wrong type for method GetStatus) :: vm/driver_containerd.go
+cannot use &CoreStubDriver{} (value of type *CoreStubDriver) as VMDriver value in return statement: *CoreStubDriver does not implement VMDriver (wrong type for method GetStatus) :: vm/driver_core_stub.go
+cannot use &ProcessDriver{…} (value of type *ProcessDriver) as VMDriver value in return statement: *ProcessDriver does not implement VMDriver (wrong type for method GetStatus) :: vm/driver_process.go
+cannot use StateRunning (constant "running" of string type State) as VMState value in argument to s.manager.ListVMsByState :: vm/restart_supervisor.go
+cannot use StateRunning (constant "running" of string type State) as VMState value in assignment :: vm/restart_supervisor.go
+cannot use StateUnknown (constant "unknown" of string type State) as VMState value in assignment :: vm/restart_supervisor.go
+cannot use StateUnknown (constant "unknown" of string type State) as VMState value in return statement :: vm/mock_hypervisor.go
+cannot use StateUnknown (constant "unknown" of string type State) as VMState value in return statement :: vm/mock_hypervisor.go
+cannot use deltaSync (variable of type *WANMigrationDeltaSync) as WANMigrationDeltaSync value in struct literal: *WANMigrationDeltaSync does not implement WANMigrationDeltaSync (type *WANMigrationDeltaSync is pointer to interface, not interface) :: vm/memory_state_distribution.go
+cannot use driverState (variable of struct type VMState) as State value in argument to vm.SetState :: vm/vm_manager.go
+cannot use driverState (variable of struct type VMState) as State value in assignment :: vm/vm_manager.go
+cannot use engine.duringMigrationPrefetchHook (value of type func(ctx context.Context, vmID string, progress *MigrationProgress) error) as MigrationHook value in array or slice literal :: vm/predictive_prefetching.go
+cannot use engine.postMigrationFeedbackHook (value of type func(ctx context.Context, vmID string, result *MigrationResult) error) as MigrationHook value in array or slice literal :: vm/predictive_prefetching.go
+cannot use engine.preMigrationPredictionHook (value of type func(ctx context.Context, vmID string, migrationSpec *MigrationSpec) error) as MigrationHook value in array or slice literal :: vm/predictive_prefetching.go
+cannot use map[string]interface{}{…} (value of type map[string]interface{}) as []byte value in struct literal :: vm/vm_state_sharding.go
+cannot use map[string]interface{}{…} (value of type map[string]interface{}) as []byte value in struct literal :: vm/vm_state_sharding.go
+cannot use map[string]interface{}{…} (value of type map[string]interface{}) as []byte value in struct literal :: vm/vm_state_sharding.go
+cannot use map[string]interface{}{…} (value of type map[string]interface{}) as []byte value in struct literal :: vm/vm_state_sharding.go
+cannot use map[string]interface{}{…} (value of type map[string]interface{}) as []byte value in struct literal :: vm/vm_state_sharding_helpers.go
+cannot use map[string]interface{}{…} (value of type map[string]interface{}) as []byte value in struct literal :: vm/vm_state_sharding_helpers.go
+cannot use map[string]interface{}{…} (value of type map[string]interface{}) as []byte value in struct literal :: vm/vm_state_sharding_helpers.go
+cannot use msd.convertPageNumbersToBlocks(dirtyPages) (value of type []string) as []uint64 value in argument to msd.deltaSync.PreComputeDeltas :: vm/memory_state_distribution.go
+cannot use msg (variable of type *OwnershipChangeMessage) as []byte value in struct literal :: vm/vm_state_sharding.go
+cannot use page.AccessCount (variable of type uint64) as uint32 value in struct literal :: vm/memory_state_distribution.go
+cannot use page.AccessCount (variable of type uint64) as uint32 value in struct literal :: vm/memory_state_distribution.go
+cannot use update (variable of type *ShardUpdateMessage) as []byte value in struct literal :: vm/vm_state_sharding.go
+cannot use vectorClock (variable of type map[string]uint64) as []byte value in struct literal :: vm/vm_state_sharding.go
+cannot use vm.State() (value of string type State) as VMState value in map index :: vm/vm_manager.go
+conflict.ConflictID undefined (type StateConflict has no field or method ConflictID) :: vm/vm.go
+crossCluster.SendMessage undefined (type *federation.CrossClusterComponents has no field or method SendMessage) :: vm/vm_state_sharding.go
+crossCluster.SendMessage undefined (type *federation.CrossClusterComponents has no field or method SendMessage) :: vm/vm_state_sharding.go
+crossCluster.SendMessage undefined (type *federation.CrossClusterComponents has no field or method SendMessage) :: vm/vm_state_sharding.go
+crossCluster.SendMessage undefined (type *federation.CrossClusterComponents has no field or method SendMessage) :: vm/vm_state_sharding.go
+crossCluster.SendMessage undefined (type *federation.CrossClusterComponents has no field or method SendMessage) :: vm/vm_state_sharding.go
+crossCluster.SendMessage undefined (type *federation.CrossClusterComponents has no field or method SendMessage) :: vm/vm_state_sharding.go
+crossCluster.SendMessage undefined (type *federation.CrossClusterComponents has no field or method SendMessage) :: vm/vm_state_sharding_helpers.go
+crossCluster.SendMessage undefined (type *federation.CrossClusterComponents has no field or method SendMessage) :: vm/vm_state_sharding_helpers.go
+crossCluster.SendMessage undefined (type *federation.CrossClusterComponents has no field or method SendMessage) :: vm/vm_state_sharding_helpers.go
+crossCluster.SendMessageWithResponse undefined (type *federation.CrossClusterComponents has no field or method SendMessageWithResponse) :: vm/vm_state_sharding.go
+declared and not used: blockIDs :: vm/memory_state_distribution.go
+declared and not used: ctx :: vm/vm_state_sharding.go
+declared and not used: pageNum :: vm/predictive_prefetching.go
+declared and not used: prediction :: vm/predictive_prefetching.go
+engine.deltaSync.PreComputeDeltas undefined (type *WANMigrationDeltaSync is pointer to interface, not interface) :: vm/predictive_prefetching.go
+f.collection.Close() (no value) used as value :: vm/ebpf_migration_filter.go
+h.msd undefined (type *HybridMigration has no field or method msd) :: vm/memory_state_distribution.go
+h.msd undefined (type *HybridMigration has no field or method msd) :: vm/memory_state_distribution.go
+h.msd undefined (type *HybridMigration has no field or method msd) :: vm/memory_state_distribution.go
+impossible type assertion: r.shardingManager.federation.(*federation.CrossClusterComponents) :: vm/vm_state_sharding.go
+impossible type assertion: r.shardingManager.federation.(*federation.CrossClusterComponents) :: vm/vm_state_sharding.go
+impossible type assertion: r.shardingManager.federation.(*federation.CrossClusterComponents) :: vm/vm_state_sharding.go
+impossible type assertion: r.shardingManager.federation.(*federation.CrossClusterComponents) :: vm/vm_state_sharding.go
+impossible type assertion: sm.federation.(*federation.CrossClusterComponents) :: vm/vm_state_sharding.go
+impossible type assertion: sm.federation.(*federation.CrossClusterComponents) :: vm/vm_state_sharding.go
+impossible type assertion: sm.federation.(*federation.CrossClusterComponents) :: vm/vm_state_sharding.go
+impossible type assertion: sm.federation.(*federation.CrossClusterComponents) :: vm/vm_state_sharding_helpers.go
+impossible type assertion: sm.federation.(*federation.CrossClusterComponents) :: vm/vm_state_sharding_helpers.go
+impossible type assertion: sm.federation.(*federation.CrossClusterComponents) :: vm/vm_state_sharding_helpers.go
+invalid operation: driverState != localState (mismatched types VMState and State) :: vm/vm_manager.go
+invalid operation: status != StateCreated (mismatched types VMState and State) :: vm/hypervisor_test_suite.go
+invalid operation: status != StateStopped (mismatched types VMState and State) :: vm/hypervisor_test_suite.go
+invalid operation: status == StateFailed (mismatched types VMState and State) :: vm/hypervisor_test_suite.go
+invalid operation: status == StateFailed (mismatched types VMState and State) :: vm/restart_supervisor.go
+invalid operation: status == StateRunning (mismatched types VMState and State) :: vm/vm_operations.go
+invalid operation: status == StateStopped (mismatched types VMState and State) :: vm/restart_supervisor.go
+invalid operation: status == StateUnknown (mismatched types VMState and State) :: vm/restart_supervisor.go
+invalid operation: status == expectedState (mismatched types VMState and State) :: vm/hypervisor_test_suite.go
+invalid operation: vm.State() == state (mismatched types State and VMState) :: vm/vm_manager.go
+invalid receiver type WANMigrationDeltaSync (pointer or interface type) :: vm/predictive_prefetching.go
+manager.abTestingFramework.StartABTest undefined (type *ABTestingFramework has no field or method StartABTest) :: vm/predictive_prefetching.go
+manager.rollbackManager.RollbackToVersion undefined (type *ModelRollbackManager has no field or method RollbackToVersion) :: vm/predictive_prefetching.go
+method BandwidthLimiter.Wait already declared at vm/memory_state_distribution.go:1618:29 :: vm/wan_optimizer.go
+method ConflictType.String already declared at vm/distributed_state_coordinator.go:541:23 :: vm/vm_state_sharding_helpers.go
+method MemoryStateDistribution.convertPageNumbersToBlocks already declared at vm/memory_state_distribution.go:1240:37 :: vm/memory_state_distribution.go
+method MemoryStateDistribution.performDeltaMigration already declared at vm/memory_state_distribution.go:692:37 :: vm/memory_state_distribution.go
+method PredictivePrefetchingEngine.extractVMFeatures already declared at vm/predictive_prefetching.go:457:41 :: vm/predictive_prefetching.go
+msd.metrics.DeltasSynced.Inc undefined (type "sync/atomic".Int64 has no field or method Inc) :: vm/memory_state_distribution.go
+msd.metrics.MigrationsCompleted.Inc undefined (type "sync/atomic".Int64 has no field or method Inc) :: vm/memory_state_distribution.go
+msd.metrics.MigrationsCompleted.Inc undefined (type "sync/atomic".Int64 has no field or method Inc) :: vm/memory_state_distribution.go
+msd.metrics.MigrationsCompleted.Inc undefined (type "sync/atomic".Int64 has no field or method Inc) :: vm/memory_state_distribution.go
+msd.metrics.RecoveriesCompleted.Inc undefined (type "sync/atomic".Int64 has no field or method Inc) :: vm/memory_state_distribution.go
+multiple-value engine.extractVMFeatures(vmID) (value of type (*VMDataFeatures, error)) in single-value context :: vm/predictive_prefetching.go
+not enough arguments in call to engine.extractVMFeatures :: vm/predictive_prefetching.go
+predictions.PagePredictions undefined (type *AccessPredictions has no field or method PagePredictions) :: vm/memory_state_distribution.go
+predictions.PagePredictions undefined (type *AccessPredictions has no field or method PagePredictions) :: vm/memory_state_distribution.go
+predictions.PagePredictions undefined (type *AccessPredictions has no field or method PagePredictions) :: vm/memory_state_distribution.go
+predictions.PagePredictions undefined (type *AccessPredictions has no field or method PagePredictions) :: vm/memory_state_distribution.go
+predictions.PagePredictions undefined (type *AccessPredictions has no field or method PagePredictions) :: vm/memory_state_distribution.go
+predictions.PagePredictions undefined (type *AccessPredictions has no field or method PagePredictions) :: vm/memory_state_distribution.go
+predictions.PagePredictions undefined (type *AccessPredictions has no field or method PagePredictions) :: vm/memory_state_distribution.go
+r.getReplicaVectorClock undefined (type *ShardRecoveryManager has no field or method getReplicaVectorClock) :: vm/vm_state_sharding.go
+resolvedConflict.DetectedAt undefined (type *StateConflict has no field or method DetectedAt) :: vm/vm.go
+sm.distributedCoordinator undefined (type *VMStateShardingManager has no field or method distributedCoordinator) :: vm/vm_state_sharding.go
+sm.distributedCoordinator undefined (type *VMStateShardingManager has no field or method distributedCoordinator) :: vm/vm_state_sharding.go
+sourceNode.GetID undefined (type Node has no field or method GetID) :: vm/vm_migration_execution.go
+targetNode.CreateVM undefined (type Node has no field or method CreateVM) :: vm/vm_migration_execution.go
+targetNode.CreateVM undefined (type Node has no field or method CreateVM) :: vm/vm_migration_execution.go
+targetNode.CreateVM undefined (type Node has no field or method CreateVM) :: vm/vm_migration_execution.go
+targetNode.EnsureDirectoryExists undefined (type Node has no field or method EnsureDirectoryExists) :: vm/vm_migration_execution.go
+targetNode.EnsureDirectoryExists undefined (type Node has no field or method EnsureDirectoryExists) :: vm/vm_migration_execution.go
+targetNode.EnsureDirectoryExists undefined (type Node has no field or method EnsureDirectoryExists) :: vm/vm_migration_execution.go
+targetNode.EnsureDirectoryExists undefined (type Node has no field or method EnsureDirectoryExists) :: vm/vm_migration_execution.go
+targetNode.EnsureDirectoryExists undefined (type Node has no field or method EnsureDirectoryExists) :: vm/vm_migration_execution.go
+targetNode.EnsureDirectoryExists undefined (type Node has no field or method EnsureDirectoryExists) :: vm/vm_migration_execution.go
+targetNode.GetDiskPath undefined (type Node has no field or method GetDiskPath) :: vm/vm_migration_execution.go
+targetNode.GetID undefined (type Node has no field or method GetID) :: vm/vm_migration_execution.go
+targetNode.GetID undefined (type Node has no field or method GetID) :: vm/vm_migration_execution.go
+targetNode.GetID undefined (type Node has no field or method GetID) :: vm/vm_migration_execution.go
+targetNode.GetID undefined (type Node has no field or method GetID) :: vm/vm_migration_execution.go
+targetNode.GetID undefined (type Node has no field or method GetID) :: vm/vm_migration_execution.go
+targetNode.GetID undefined (type Node has no field or method GetID) :: vm/vm_migration_execution.go
+targetNode.GetID undefined (type Node has no field or method GetID) :: vm/vm_migration_execution.go
+targetNode.GetMemoryDeltaPath undefined (type Node has no field or method GetMemoryDeltaPath) :: vm/vm_migration_execution.go
+targetNode.GetMemoryStatePath undefined (type Node has no field or method GetMemoryStatePath) :: vm/vm_migration_execution.go
+targetNode.GetVM undefined (type Node has no field or method GetVM) :: vm/vm_migration_execution.go
+targetNode.GetVM undefined (type Node has no field or method GetVM) :: vm/vm_migration_execution.go
+targetNode.GetVM undefined (type Node has no field or method GetVM) :: vm/vm_migration_execution.go
+targetNode.GetVM undefined (type Node has no field or method GetVM) :: vm/vm_migration_execution.go
+targetNode.GetVM undefined (type Node has no field or method GetVM) :: vm/vm_migration_execution.go
+targetNode.GetVM undefined (type Node has no field or method GetVM) :: vm/vm_migration_execution.go
+targetNode.ReceiveFile undefined (type Node has no field or method ReceiveFile) :: vm/vm_migration_execution.go
+targetNode.ReceiveFile undefined (type Node has no field or method ReceiveFile) :: vm/vm_migration_execution.go
+targetNode.ReceiveFile undefined (type Node has no field or method ReceiveFile) :: vm/vm_migration_execution.go
+targetNode.ReceiveFile undefined (type Node has no field or method ReceiveFile) :: vm/vm_migration_execution.go
+targetNode.ReceiveFile undefined (type Node has no field or method ReceiveFile) :: vm/vm_migration_execution.go
+targetNode.ReceiveFile undefined (type Node has no field or method ReceiveFile) :: vm/vm_migration_execution.go
+too many arguments in call to msd.shardingManager.federation.ListClusters :: vm/memory_state_distribution.go
+too many arguments in call to sm.federation.ListClusters :: vm/vm_state_sharding.go
+too many arguments in call to sm.recoveryManager.ReconcileVectorClocks :: vm/vm_state_sharding_helpers.go
+too many arguments in call to wo.bandwidthLimiter.Wait :: vm/wan_optimizer.go
+undefined: DefaultMigrationOptions :: vm/wan_migration_optimizer.go
+undefined: MigrationTypePostCopy :: vm/memory_state_distribution.go
+undefined: MigrationTypePostCopy :: vm/memory_state_distribution.go
+undefined: MigrationTypePreCopy :: vm/memory_state_distribution.go
+undefined: MigrationTypePreCopy :: vm/memory_state_distribution.go
+undefined: bytes :: vm/wan_migration_delta_sync.go
+undefined: bytes :: vm/wan_migration_delta_sync.go
+undefined: consensus.Manager :: vm/vm_state_sharding.go
+undefined: federation :: vm/distributed_state_coordinator.go
+undefined: federation :: vm/memory_state_distribution.go
+undefined: federation :: vm/predictive_prefetching.go
+undefined: federation :: vm/predictive_prefetching.go
+undefined: grpc :: vm/predictive_prefetching.go
+undefined: http :: vm/predictive_prefetching.go
+undefined: sync.Waitex :: vm/wan_optimizer.go
+undefined: unix.BPFMapCreate :: vm/ebpf_capability.go
+undefined: unix.BPFMapCreateAttr :: vm/ebpf_capability.go
+unknown field AccessSequence in struct literal of type AccessPredictions :: vm/predictive_prefetching.go
+unknown field CacheHitRate in struct literal of type PredictiveCache :: vm/vm.go
+unknown field Clocks in struct literal of type StateConflict :: vm/vm_state_sharding.go
+unknown field Confidence in struct literal of type AccessPredictions :: vm/predictive_prefetching.go
+unknown field Data in struct literal of type ShardUpdateMessage :: vm/vm_state_sharding.go
+unknown field Destination in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Destination in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Destination in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Destination in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Destination in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Destination in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Destination in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Destination in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding_helpers.go
+unknown field Destination in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding_helpers.go
+unknown field Destination in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding_helpers.go
+unknown field Enabled in struct literal of type PredictiveCache :: vm/vm.go
+unknown field LastMemorySync in struct literal of type MemoryDistributionMetrics :: vm/vm.go
+unknown field LastMigration in struct literal of type MigrationMetrics :: vm/vm.go
+unknown field LastModelUpdate in struct literal of type PredictiveCache :: vm/vm.go
+unknown field ModelVersion in struct literal of type PredictiveCache :: vm/vm.go
+unknown field PredictionAccuracy in struct literal of type PredictiveCache :: vm/vm.go
+unknown field PredictionsActive in struct literal of type PredictiveCache :: vm/vm.go
+unknown field PrefetchedPages in struct literal of type PredictiveCache :: vm/vm.go
+unknown field Source in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Source in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Source in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Source in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Source in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Source in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Source in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Source in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding_helpers.go
+unknown field Source in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding_helpers.go
+unknown field Source in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding_helpers.go
+unknown field States in struct literal of type StateConflict :: vm/vm_state_sharding.go
+unknown field Timestamp in struct literal of type AccessPredictions :: vm/predictive_prefetching.go
+unknown field Timestamp in struct literal of type AccessPredictions :: vm/predictive_prefetching.go
+unknown field Timestamp in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Timestamp in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Timestamp in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Timestamp in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Timestamp in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Timestamp in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Timestamp in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding.go
+unknown field Timestamp in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding_helpers.go
+unknown field Timestamp in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding_helpers.go
+unknown field Timestamp in struct literal of type federation.CrossClusterMessage :: vm/vm_state_sharding_helpers.go
+unknown field VMID in struct literal of type AccessPredictions :: vm/predictive_prefetching.go
+unknown field VMID in struct literal of type AccessPredictions :: vm/predictive_prefetching.go
+unknown field VMID in struct literal of type DistributedVMState :: vm/vm_state_sharding_helpers.go
+unknown field lastReset in struct literal of type BandwidthLimiter :: vm/wan_optimizer.go
+unknown field limit in struct literal of type BandwidthLimiter :: vm/wan_optimizer.go
+unknown field resetInterval in struct literal of type BandwidthLimiter :: vm/wan_optimizer.go
+update.Data undefined (type *ShardUpdateMessage has no field or method Data) :: vm/vm_state_sharding_helpers.go
+wo.bandwidthLimiter.Wait(ctx, int64(len(optimized))) (no value) used as value :: vm/wan_optimizer.go

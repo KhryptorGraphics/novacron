@@ -59,10 +59,13 @@ SUPPORTED_TAGS=(
 )
 
 # Feature cohorts with no build entry point. Each one has a section in the
-# baseline file holding its expected diagnostics.
+# baseline file holding its expected diagnostics. The third entry compiles
+# both cohorts together, which is a distinct invocation: a type that only
+# collides when both are present is invisible to the two single-cohort runs.
 KNOWN_BROKEN_TAGS=(
   novacron_vm_advanced_migration
   novacron_vm_distribution
+  "novacron_vm_advanced_migration,novacron_vm_distribution"
 )
 
 pass=0
@@ -100,14 +103,16 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 for tag in "${KNOWN_BROKEN_TAGS[@]}"; do
+  label="$tag"
+  case "$tag" in *,*) label="combined tags ($tag)";; esac
   out="$(go build -gcflags=-e -tags "$tag" ./... 2>&1)"
   rc=$?
   if [ "$rc" -eq 0 ]; then
-    bad "tag $tag now compiles - empty its baseline section in scripts/build-tag-baseline.txt and update backend/core/vm/README.md"
+    bad "tag $label now compiles - empty its baseline section in scripts/build-tag-baseline.txt and update backend/core/vm/README.md"
     continue
   fi
   if ! printf '%s' "$out" | grep -qE '\.go:[0-9]+'; then
-    bad "tag $tag failed without Go compile diagnostics (tool or dependency error, not the documented failure)"
+    bad "tag $label failed without Go compile diagnostics (tool or dependency error, not the documented failure)"
     printf '%s\n' "$out" | head -10 | sed 's/^/      /'
     continue
   fi
@@ -119,11 +124,11 @@ for tag in "${KNOWN_BROKEN_TAGS[@]}"; do
   missing_count=$(LC_ALL=C comm -13 "$tmp/actual.$tag" "$tmp/expected.$tag" | wc -l)
 
   if [ "$new_count" -ne 0 ] || [ "$missing_count" -ne 0 ]; then
-    bad "tag $tag diagnostics drifted from the baseline ($new_count new, $missing_count missing) - a new tag-specific regression or a changed documented failure; update scripts/build-tag-baseline.txt and backend/core/vm/README.md"
+    bad "tag $label diagnostics drifted from the baseline ($new_count new, $missing_count missing) - a new tag-specific regression or a changed documented failure; update scripts/build-tag-baseline.txt and backend/core/vm/README.md"
     LC_ALL=C comm -23 "$tmp/actual.$tag" "$tmp/expected.$tag" | head -8 | sed 's/^/      new:     /'
     LC_ALL=C comm -13 "$tmp/actual.$tag" "$tmp/expected.$tag" | head -8 | sed 's/^/      missing: /'
   else
-    ok "tag $tag is known-broken with exactly the $(wc -l < "$tmp/expected.$tag") documented diagnostics"
+    ok "tag $label is known-broken with exactly the $(wc -l < "$tmp/expected.$tag") documented diagnostics"
   fi
 done
 
