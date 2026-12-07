@@ -10,30 +10,41 @@
 #
 # A supported tag that stops compiling is a regression and fails here.
 #
-# The two feature cohorts are expected to FAIL. "Fails" alone is not enough:
-# a tool error, a missing module or an unrelated regression would also make
-# the build fail and would then be reported as the documented state. So the
-# gate matches the diagnostics that backend/core/vm/README.md records, and
-# fails when they change:
+# The two feature cohorts are expected to FAIL, and "fails" is not enough:
+# a tool error or a missing module would also make the build fail and would
+# then be reported as the documented state. So the gate compares the FULL
+# normalized diagnostic set of each cohort against the baseline recorded in
+# scripts/build-tag-baseline.txt:
 #
-#   - the cohort compiles            -> someone fixed it: update the README
-#                                       and drop the tag from this list
+#   - the cohort compiles            -> someone fixed it: empty its baseline
+#                                       section and update the README
 #   - it fails without Go compile
 #     diagnostics (.go:NN)           -> a tool or dependency problem, not the
 #                                       documented failure
-#   - it fails but a documented
-#     diagnostic is gone             -> the cohort drifted: update the README
-#                                       and the fingerprints below
+#   - it fails with a diagnostic the
+#     baseline does not have         -> a new tag-specific regression: drift
+#   - it fails without a diagnostic
+#     the baseline has              -> a documented failure was changed: drift
+#
+# Any drift fails the gate, so a new regression cannot hide behind the known
+# errors, and the known errors cannot silently disappear either.
+#
+# Usage: scripts/check-build-tags.sh [baseline-file]
 #
 # Exit codes: 0 every check passed; 1 a check failed; 2 the script could not
-# run at all (backend/core missing).
+# run at all (backend/core or the baseline missing).
 set -u
 
 cd "$(dirname "$0")/.." || exit 2
 ROOT="$(pwd)"
 CORE="$ROOT/backend/core"
+BASELINE="${1:-$ROOT/scripts/build-tag-baseline.txt}"
 
 [ -d "$CORE" ] || { echo "backend/core not found" >&2; exit 2; }
+[ -f "$BASELINE" ] || { echo "baseline not found: $BASELINE" >&2; exit 2; }
+
+NORMALIZER="$ROOT/scripts/normalize-build-errors.awk"
+[ -f "$NORMALIZER" ] || { echo "normalizer not found: $NORMALIZER" >&2; exit 2; }
 
 # Tags whose sources are meant to compile.
 SUPPORTED_TAGS=(
@@ -47,17 +58,24 @@ SUPPORTED_TAGS=(
   novacron_simple_api
 )
 
-# Feature cohorts with no build entry point. Each fingerprint below must
-# still appear in that cohort's compiler output, or the gate fails.
-declare -A KNOWN_BROKEN_FINGERPRINTS=(
-  [novacron_vm_advanced_migration]="MigrationMetrics redeclared|undefined: PredictivePrefetchingEngine|undefined: sync.Waitex|undefined: MigrationOptions|undefined: PrefetchPolicy"
-  [novacron_vm_distribution]="InvalidationMessage redeclared|UpdateMessage redeclared|AccessPredictions redeclared|MigrationStrategy redeclared|PredictiveCache redeclared|AccessPattern redeclared|StateConflict redeclared|MemoryDistributionMetrics redeclared"
+# Feature cohorts with no build entry point. Each one has a section in the
+# baseline file holding its expected diagnostics.
+KNOWN_BROKEN_TAGS=(
+  novacron_vm_advanced_migration
+  novacron_vm_distribution
 )
 
 pass=0
 fail=0
 ok()   { echo "PASS $*"; pass=$((pass + 1)); }
 bad()  { echo "FAIL $*"; fail=$((fail + 1)); }
+
+baseline_section() { # <tag> -> the expected signatures, one per line
+  awk -v want="## $1" '
+    /^## / { inside = ($0 == want); next }
+    inside && !/^#/ && NF { print }
+  ' "$BASELINE"
+}
 
 echo "== build matrix for backend/core"
 cd "$CORE" || exit 2
@@ -78,11 +96,14 @@ for tag in "${SUPPORTED_TAGS[@]}"; do
   fi
 done
 
-for tag in "${!KNOWN_BROKEN_FINGERPRINTS[@]}"; do
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+for tag in "${KNOWN_BROKEN_TAGS[@]}"; do
   out="$(go build -gcflags=-e -tags "$tag" ./... 2>&1)"
   rc=$?
   if [ "$rc" -eq 0 ]; then
-    bad "tag $tag now compiles - update backend/core/vm/README.md and drop it from KNOWN_BROKEN_TAGS"
+    bad "tag $tag now compiles - empty its baseline section in scripts/build-tag-baseline.txt and update backend/core/vm/README.md"
     continue
   fi
   if ! printf '%s' "$out" | grep -qE '\.go:[0-9]+'; then
@@ -90,16 +111,19 @@ for tag in "${!KNOWN_BROKEN_FINGERPRINTS[@]}"; do
     printf '%s\n' "$out" | head -10 | sed 's/^/      /'
     continue
   fi
-  missing=""
-  IFS='|' read -r -a fingerprints <<< "${KNOWN_BROKEN_FINGERPRINTS[$tag]}"
-  for fp in "${fingerprints[@]}"; do
-    printf '%s' "$out" | grep -qF "$fp" || missing="$missing '$fp'"
-  done
-  if [ -n "$missing" ]; then
-    bad "tag $tag still fails, but the documented diagnostics drifted (missing:$missing) - update backend/core/vm/README.md and the fingerprints in this script"
-    printf '%s\n' "$out" | grep -E '\.go:[0-9]+' | head -5 | sed 's/^/      /'
+
+  printf '%s\n' "$out" | awk -f "$NORMALIZER" | LC_ALL=C sort > "$tmp/actual.$tag"
+  baseline_section "$tag" | LC_ALL=C sort > "$tmp/expected.$tag"
+
+  new_count=$(LC_ALL=C comm -23 "$tmp/actual.$tag" "$tmp/expected.$tag" | wc -l)
+  missing_count=$(LC_ALL=C comm -13 "$tmp/actual.$tag" "$tmp/expected.$tag" | wc -l)
+
+  if [ "$new_count" -ne 0 ] || [ "$missing_count" -ne 0 ]; then
+    bad "tag $tag diagnostics drifted from the baseline ($new_count new, $missing_count missing) - a new tag-specific regression or a changed documented failure; update scripts/build-tag-baseline.txt and backend/core/vm/README.md"
+    LC_ALL=C comm -23 "$tmp/actual.$tag" "$tmp/expected.$tag" | head -8 | sed 's/^/      new:     /'
+    LC_ALL=C comm -13 "$tmp/actual.$tag" "$tmp/expected.$tag" | head -8 | sed 's/^/      missing: /'
   else
-    ok "tag $tag is known-broken with the documented diagnostics (${#fingerprints[@]} fingerprints matched)"
+    ok "tag $tag is known-broken with exactly the $(wc -l < "$tmp/expected.$tag") documented diagnostics"
   fi
 done
 
