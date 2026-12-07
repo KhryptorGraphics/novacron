@@ -82,7 +82,13 @@ the `backend-core` CI job) compiles every tag the repository claims to
 support. The default build and all eight legacy variant tags
 (`novacron_enhanced`, `novacron_improved`, `novacron_multicloud`,
 `novacron_production`, `novacron_real_backend`, `novacron_secure`,
-`novacron_working`, `novacron_simple_api`) compile. The two feature cohorts
+`novacron_working`, `novacron_simple_api`) compile. For the two broken
+cohorts the script does not merely require a failure: it requires the failure
+to still carry the documented diagnostics (5 fingerprints for
+`novacron_vm_advanced_migration`, 8 for `novacron_vm_distribution`), so a
+tool error, a dependency problem or a changed diagnostic is reported as drift
+instead of passing as the known state. Both drift and tool-error paths were
+exercised against the script before it was landed. The two feature cohorts
 behind `novacron_vm_advanced_migration` (9 files, 5080 lines) and
 `novacron_vm_distribution` (5 files, 6724 lines) **do not compile** — 247
 errors between them, not local typos: they redeclare types the untagged code

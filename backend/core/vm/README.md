@@ -69,4 +69,6 @@ are abandoned drafts, kept here only so the history is not lost; they are
 not a supported build configuration and must not be enabled without first
 rewriting them against the untagged types. The build matrix that proves
 this is `scripts/check-build-tags.sh`, which compiles every tag the project
-claims to support and asserts these two are known-broken.
+claims to support and, for these two, requires the failure to still carry
+the diagnostics recorded above — a tool error or a changed diagnostic is
+reported as drift, not as the documented state.
