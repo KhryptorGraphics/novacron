@@ -6,7 +6,8 @@
 # covers the *variant* builds: the legacy `novacron_*` tags that gate
 # alternate implementations, and the two feature cohorts behind
 # `novacron_vm_advanced_migration` / `novacron_vm_distribution` that no
-# Makefile target, CI job, Dockerfile or script sets.
+# product build or deployment target enables - only this script and its
+# baseline build them, deliberately, to prove they stay broken.
 #
 # A supported tag that stops compiling is a regression and fails here.
 #

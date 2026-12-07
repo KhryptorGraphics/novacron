@@ -31,10 +31,13 @@ block migration, and the guest-paused `qemu-img` disk copies behind
 
 ## Library code not wired into any binary
 
-Two feature cohorts are behind build tags that no Makefile target, CI job,
-Dockerfile or script sets (`grep -rn novacron_vm_advanced_migration
-Makefile .github docker deploy scripts` returns nothing), so they are not
-compiled into anything the project ships:
+Two feature cohorts are behind build tags that no **product** build or
+deployment target enables — no Makefile target, Dockerfile, compose file or
+deploy script passes them, and the only things that build them are the
+test-only gate `scripts/check-build-tags.sh` and its baseline
+`scripts/build-tag-baseline.txt` (`grep -rn novacron_vm_advanced_migration
+Makefile .github docker deploy scripts` returns exactly those two files).
+They are therefore not compiled into anything the project ships:
 
 - `novacron_vm_advanced_migration` — `live_migration.go`,
   `vm_migration_execution.go`, `wan_optimizer.go`,

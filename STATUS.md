@@ -111,8 +111,10 @@ already owns (`MigrationMetrics`, `MigrationStrategy`, `MigrationType`,
 (`federation`, `grpc`, `http`, a package-local `MigrationOptions`), depend on
 types from the *other* cohort, and call their own types inconsistently
 (`sync/atomic.Int64` used as a counter with `.Inc()`, a pointer to an
-interface). No Makefile target, CI job, Dockerfile or script sets either tag,
-and no test covers them. They are abandoned drafts, now pinned as
+interface). No **product** build or deployment target enables either tag — no
+Makefile target, Dockerfile, compose file or deploy script passes them; the
+only things that build them are the test-only gate and its baseline — and no
+test covers the cohorts themselves. They are abandoned drafts, now pinned as
 known-broken by the script and described in `backend/core/vm/README.md`, which
 states plainly which part of the package is the server path.
 
