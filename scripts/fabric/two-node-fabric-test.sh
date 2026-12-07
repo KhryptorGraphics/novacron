@@ -55,8 +55,11 @@ DB_B="novacron_fab_b_$RUN_ID"
 PORT_A="${FABRIC_PORT_A:-18190}"
 PORT_B="${FABRIC_PORT_B:-18191}"
 NS_B="fabtest-b-$RUN_ID"
-VETH_H="veth-fh-$RUN_ID"
-VETH_N="veth-fn-$RUN_ID"
+# veth ifname is capped at 15 chars (IFNAMSIZ); RUN_ID is the script PID and can
+# run longer, so bound the suffix: "veth-fh-"/"veth-fn-" (8) + 7 = 15 max. Netns
+# names are NOT ifnames and accept longer strings, so NS_B keeps the full RUN_ID.
+VETH_H="veth-fh-${RUN_ID:0:7}"
+VETH_N="veth-fn-${RUN_ID:0:7}"
 ADDR_A="10.96.0.1"
 ADDR_B="10.96.0.2"
 SHAPE_MBIT="${FABRIC_SHAPE_MBIT:-50}"
