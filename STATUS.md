@@ -24,6 +24,94 @@ which overstate completion and should not be trusted.
   (one file per worker; `Main.txt` holds the joins and final runs) and, for
   the dependency updates, `docs/evidence/dependabot-2026-12-06/`.
 
+## Completion sweep — 2026-12-07
+
+A second pass over the same "find incomplete development and test everything"
+scope, after the finish plan (phases 1-10) landed. What it found, and what it
+did:
+
+**Frontend production build [ran].** `frontend/node_modules` was stale:
+`package.json` and `package-lock.json` both pin `@tanstack/react-query` and
+`@tanstack/react-query-devtools` at **5.108.4**, while the installed tree held
+**4.44.0**, so `next build` failed on `isPending` (a v5-only alias) with a
+v4 tree. `npm ci` reconciled the tree with the lockfile and the build passed
+with **no source change** — the `isPending` error was the stale install, not a
+regression. Render check against the production server (`next start`, not
+`next build` alone): `/`, `/admin/marketplace`, `/billing` and
+`/marketplace/orders` all answer **200** with the app shell and the title
+`NovaCron - Distributed Cloud Hypervisor`.
+
+**Backups create/restore/delete [ran].** The two-node harness had covered
+backup create and cross-node restore; delete was untested. A single-node
+functional test (own database `novacron_bk_*`, own storage tree, api-server on
+:18090 because **8090 is Strata's model-switcher on this host**, not
+novacron) passed **11/11**: source guest running under QEMU; `POST
+/api/vms/{id}/backups` reaching `completed` (23330816 bytes) with the guest
+resumed and the sidecar written; `qemu-img check` clean on the backup file;
+`POST /api/backups/{id}/restore` on the same node producing a VM that boots;
+`DELETE /api/backups/{id}` returning `deleted`, the row answering 404
+afterwards and both the `.qcow2` and the sidecar gone from disk. The scratch
+database and storage tree were dropped afterwards. One diagnostic worth
+recording: QEMU 10.2 refuses QMP commands before the capabilities handshake,
+so a naive `query-status` probe reports a *running* guest as `error` —
+`{"error":{"class":"CommandNotFound","desc":"Expecting capabilities
+negotiation with 'qmp_capabilities'"}}`.
+
+**Dead code removed [ran].** `backend/core/vm/vm_storage_integration.go` (376
+lines): the VM↔volume adapter had **zero callers repo-wide**, was built
+against `BaseStorageService` (which is production code in
+`backend/core/storage/storage.go` but has no production call site of its own),
+and its `CreateVMSnapshot` was an always-failing stub. Guest disks are handled
+by the KVM driver and the shipped `vm_backups` path instead, so the adapter was
+superseded weight. GitNexus impact: LOW, all affected flows internal to the
+deleted file; `backend/core` build + vet + `go test -short ./vm/` and the
+api-server build pass.
+
+**Documentation corrected [ran].** `backend/core/storage/README.md` claimed
+that "`vm` and the hypervisor agent use `StorageManager`, `BaseStorageService`
+and the local volume driver" and that "the api-server links the package
+through `vm`". None of that is true: the api-server imports `core/storage`
+directly and the GraphQL volume API (`volumes`, `createVolume`,
+`changeVolumeTier`) is the only product surface over it; the node agent
+constructs a `StorageManager` and discards it (`_ = storageManager`); the
+local driver is registered but never instantiated outside tests; and `vm` no
+longer references the package at all.
+
+**Build-tag variants [ran].** `scripts/check-build-tags.sh` (new, wired into
+the `backend-core` CI job) compiles every tag the repository claims to
+support. The default build and all eight legacy variant tags
+(`novacron_enhanced`, `novacron_improved`, `novacron_multicloud`,
+`novacron_production`, `novacron_real_backend`, `novacron_secure`,
+`novacron_working`, `novacron_simple_api`) compile. The two feature cohorts
+behind `novacron_vm_advanced_migration` (9 files, 5080 lines) and
+`novacron_vm_distribution` (5 files, 6724 lines) **do not compile** — 247
+errors between them, not local typos: they redeclare types the untagged code
+already owns (`MigrationMetrics`, `MigrationStrategy`, `MigrationType`,
+`PredictiveCache`, `AccessPattern`, `StateConflict`,
+`MemoryDistributionMetrics`, `AccessPredictions`, `InvalidationMessage`,
+`UpdateMessage`), reference identifiers that exist nowhere in the repository
+(`federation`, `grpc`, `http`, a package-local `MigrationOptions`), depend on
+types from the *other* cohort, and call their own types inconsistently
+(`sync/atomic.Int64` used as a counter with `.Inc()`, a pointer to an
+interface). No Makefile target, CI job, Dockerfile or script sets either tag,
+and no test covers them. They are abandoned drafts, now pinned as
+known-broken by the script and described in `backend/core/vm/README.md`, which
+states plainly which part of the package is the server path.
+
+**Deferred, on purpose.** `AGENTS.md`'s Phase-10 edits stay uncommitted: its
+"Repository Guidelines" base content is pre-existing uncommitted work and the
+Phase-10 lines are interleaved inside it, so a selective commit cannot land
+them alone. `WATCHDOG.yml`, `.plur.yaml`, the PLUR backup file and the
+untracked `docs/architecture/novacron-architecture.html` remain untouched
+tooling/provenance items.
+
+**Still open, not code.** Federation and multi-cloud need a paid cloud account
+(the owner's free-services-only rule); the Stripe path is exercised against
+stripe-mock and a fake server, never live keys; SonarCloud hotspots that are
+safe by design can only be closed in the SonarCloud UI, which needs the
+owner's login; the two build-tag cohorts above need a rewrite before they can
+be enabled at all.
+
 ## Dependabot review - 2026-12-06 (24 pull requests: 20 landed, 4 declined)
 
 Each PR was read (commit author, diff, lockfile `resolved` hosts, new install

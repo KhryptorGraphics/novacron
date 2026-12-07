@@ -147,6 +147,12 @@ jobs:
         working-directory: backend/core
         run: go vet ./...
 
+      # Every build-tag variant the repo claims to support must compile, and
+      # the two known-broken feature cohorts must stay broken (until someone
+      # rewrites them and updates backend/core/vm/README.md).
+      - name: Build every supported build-tag variant
+        run: bash scripts/check-build-tags.sh
+
       # The race gate for the driver factory, auth stores and client-IP code
       # (see novacron-t72), kept separate so a race fails loudly by name.
       - name: Race-test vm/auth/netutil/audit
