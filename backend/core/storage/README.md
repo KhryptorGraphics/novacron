@@ -12,6 +12,14 @@ The api-server imports this package directly and constructs a `StorageManager`
 the volume files itself — it does not go through the `StorageDriver` registry,
 so the local driver (`driver_local.go`) is not on the api-server path.
 
+`StorageManager` implements more than the product exposes. `DeleteVolume` is
+called only from this package's own unwired `distributed_storage.go`;
+`AttachVolume` and `DetachVolume` have no caller at all. None of the three is
+reachable from a route. That omission is deliberate, not unfinished work: the
+routed storage screen states it — "Routed storage supports only volume
+listing, creation, and tier changes. Pools, snapshots, backups, deletion, and
+performance charts are intentionally out of scope"
+(`frontend/src/components/storage/StorageManagementUI.tsx`).
 The node agent (`backend/core/cmd/novacron`) constructs a `StorageManager`
 too, but its runtime API exposes no volume routes and the manager is
 discarded (`_ = storageManager` in `initializeAPI`).
