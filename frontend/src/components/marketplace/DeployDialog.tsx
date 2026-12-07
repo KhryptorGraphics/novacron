@@ -179,8 +179,8 @@ export function DeployDialog({ offer, open, onOpenChange }: DeployDialogProps) {
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" disabled={createOrder.isLoading}>
-              {createOrder.isLoading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" /> : null}
+            <Button type="submit" disabled={createOrder.isPending}>
+              {createOrder.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" /> : null}
               Place order
             </Button>
           </DialogFooter>

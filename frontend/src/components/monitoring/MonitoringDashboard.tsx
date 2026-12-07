@@ -416,7 +416,7 @@ const MonitoringDashboard: React.FC = () => {
   // API Queries
   const { 
     data: systemMetrics,
-    isLoading: _isLoadingMetrics,
+    isPending: _isLoadingMetrics,
     refetch: refetchMetrics,
   } = useQuery({
     queryKey: ['systemMetrics', timeRange],
@@ -435,7 +435,7 @@ const MonitoringDashboard: React.FC = () => {
 
   const { 
     data: alerts,
-    isLoading: isLoadingAlerts,
+    isPending: isLoadingAlerts,
     refetch: refetchAlerts,
   } = useQuery({
     queryKey: ['alerts'],
@@ -452,7 +452,7 @@ const MonitoringDashboard: React.FC = () => {
 
   const { 
     data: vms,
-    isLoading: isLoadingVMs,
+    isPending: isLoadingVMs,
     refetch: refetchVMs,
   } = useQuery({
     queryKey: ['vms'],

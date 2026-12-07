@@ -146,11 +146,11 @@ function OrdersTable({ side, enabled, onCancel, onReview }: OrdersTableProps) {
                   <div className="flex justify-end gap-2">
                     {order.status === 'active' && order.vm_state !== 'unreachable' ? (
                       order.vm_state === 'running' ? (
-                        <Button size="sm" variant="outline" disabled={action.isLoading} onClick={() => void run(order, 'stop')}>
+                        <Button size="sm" variant="outline" disabled={action.isPending} onClick={() => void run(order, 'stop')}>
                           Stop
                         </Button>
                       ) : (
-                        <Button size="sm" variant="outline" disabled={action.isLoading} onClick={() => void run(order, 'start')}>
+                        <Button size="sm" variant="outline" disabled={action.isPending} onClick={() => void run(order, 'start')}>
                           Start
                         </Button>
                       )
@@ -294,8 +294,8 @@ function OrdersBody() {
             <Button variant="outline" onClick={() => setCancelling(null)}>
               Keep order
             </Button>
-            <Button variant="destructive" disabled={action.isLoading} onClick={() => void confirmCancel()}>
-              {action.isLoading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" /> : null}
+            <Button variant="destructive" disabled={action.isPending} onClick={() => void confirmCancel()}>
+              {action.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" /> : null}
               Cancel order
             </Button>
           </DialogFooter>
@@ -334,8 +334,8 @@ function OrdersBody() {
             <Button variant="outline" onClick={() => setReviewing(null)}>
               Close
             </Button>
-            <Button disabled={review.isLoading} onClick={() => void submitReview()}>
-              {review.isLoading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" /> : null}
+            <Button disabled={review.isPending} onClick={() => void submitReview()}>
+              {review.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" /> : null}
               Post review
             </Button>
           </DialogFooter>

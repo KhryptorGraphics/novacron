@@ -45,18 +45,26 @@ function parsePage(payload: unknown, offset: number): ParsedPage {
   return { items: [], offset, hasMore: false, error: null };
 }
 
+export type VMList = {
+  items: VM[];
+  hasMore: boolean;
+  loadMore: () => Promise<unknown>;
+  isLoadingMore: boolean;
+  isLoading: boolean;
+  error: Error | null;
+};
+
 /**
  * Pages through GET /vms. `items` holds every page loaded so far; while
  * `hasMore` is true, `loadMore()` fetches the next `limit` VMs.
  */
-export function useVMs(params: ListVMsParams = {}) {
+export function useVMs(params: ListVMsParams = {}): VMList {
   const { limit, state, q } = params;
   const query = useInfiniteQuery({
     queryKey: ['vms', { limit, state, q }],
-    queryFn: async ({ pageParam }) => {
-      const offset = typeof pageParam === 'number' ? pageParam : 0;
-      return parsePage(await listVMs({ limit, state, q, offset }), offset);
-    },
+    initialPageParam: 0,
+    queryFn: async ({ pageParam: offset }) =>
+      parsePage(await listVMs({ limit, state, q, offset }), offset),
     getNextPageParam: (last: ParsedPage) =>
       last.hasMore && !last.error ? last.offset + last.items.length : undefined,
     staleTime: 5_000,
@@ -71,7 +79,7 @@ export function useVMs(params: ListVMsParams = {}) {
     hasMore: Boolean(query.hasNextPage),
     loadMore: () => query.fetchNextPage(),
     isLoadingMore: query.isFetchingNextPage,
-    isLoading: query.isLoading,
+    isLoading: query.isPending,
     error: (query.error as Error | null) ?? pageError,
   };
 }

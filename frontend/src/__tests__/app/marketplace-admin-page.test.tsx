@@ -153,7 +153,6 @@ function adminFetch(calls: Call[]) {
 function renderPage() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
-    logger: { log: () => undefined, warn: () => undefined, error: () => undefined },
   });
   return render(
     <QueryClientProvider client={client}>

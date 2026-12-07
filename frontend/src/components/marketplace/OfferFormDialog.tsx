@@ -112,7 +112,7 @@ export function OfferFormDialog({ open, onOpenChange, offer, nodes }: OfferFormD
   const [form, setForm] = useState<FormState>(() => initial(offer, nodes));
   const [error, setError] = useState<string | null>(null);
   const editing = Boolean(offer);
-  const busy = createOffer.isLoading || updateOffer.isLoading;
+  const busy = createOffer.isPending || updateOffer.isPending;
 
   useEffect(() => {
     if (open) {

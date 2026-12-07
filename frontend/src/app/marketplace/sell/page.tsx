@@ -309,7 +309,7 @@ function OperatorDashboard({ profile }: { profile: MarketplaceOperator }) {
                       <TableCell>
                         <Switch
                           checked={offer.status === 'active'}
-                          disabled={offer.status === 'retired' || setStatus.isLoading}
+                          disabled={offer.status === 'retired' || setStatus.isPending}
                           aria-label={`List ${offer.title}`}
                           onCheckedChange={(on) => void changeStatus(offer, on ? 'active' : 'paused')}
                         />
@@ -444,7 +444,7 @@ function OperatorDashboard({ profile }: { profile: MarketplaceOperator }) {
           <ProfileForm
             initial={profile}
             submitLabel="Save profile"
-            busy={updateProfile.isLoading}
+            busy={updateProfile.isPending}
             onSubmit={async (body) => {
               await updateProfile.mutateAsync(body);
               toast({ title: 'Profile saved' });
@@ -511,7 +511,7 @@ function OperatorSellBody() {
 
   return (
     <div className="space-y-6 p-4 sm:p-6">
-      {profile.isLoading ? (
+      {profile.isPending ? (
         <div className="flex items-center text-sm text-muted-foreground">
           <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
           Loading operator profile…
@@ -542,7 +542,7 @@ function OperatorSellBody() {
             <CardContent>
               <ProfileForm
                 submitLabel="Register as operator"
-                busy={register.isLoading}
+                busy={register.isPending}
                 onSubmit={async (body) => {
                   await register.mutateAsync(body);
                   toast({ title: 'Registered as operator', description: body.display_name });

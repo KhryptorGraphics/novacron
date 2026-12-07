@@ -101,7 +101,7 @@ function NodesCard({ operators }: { operators: MarketplaceOperator[] }) {
             <AlertDescription>{errorText(nodes.error)}</AlertDescription>
           </Alert>
         ) : null}
-        {nodes.isLoading ? <p className="text-sm text-muted-foreground">Loading nodes…</p> : null}
+        {nodes.isPending ? <p className="text-sm text-muted-foreground">Loading nodes…</p> : null}
         {nodes.isSuccess && nodes.data.length === 0 ? (
           <p className="text-sm text-muted-foreground">No fabric nodes are known.</p>
         ) : null}
@@ -133,7 +133,7 @@ function NodesCard({ operators }: { operators: MarketplaceOperator[] }) {
                       <Select
                         value={node.operator_organization_id ?? UNASSIGNED}
                         onValueChange={(value) => void change(node, value)}
-                        disabled={assign.isLoading}
+                        disabled={assign.isPending}
                       >
                         <SelectTrigger aria-label={`Operator for ${node.node_id}`}>
                           <SelectValue />
@@ -218,7 +218,7 @@ function OperatorsCard() {
                     <TableCell>
                       <Switch
                         checked={operator.status === 'active'}
-                        disabled={setStatus.isLoading}
+                        disabled={setStatus.isPending}
                         aria-label={`${operator.display_name} active`}
                         onCheckedChange={(on) => void toggle(operator, on)}
                       />
@@ -287,8 +287,8 @@ function PayoutsCard({ operators }: { operators: MarketplaceOperator[] }) {
           <CardTitle>Payouts</CardTitle>
           <CardDescription>Operator earnings from paid invoices, less the platform fee.</CardDescription>
         </div>
-        <Button variant="outline" onClick={() => void runGenerate()} disabled={generate.isLoading}>
-          {generate.isLoading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" /> : null}
+        <Button variant="outline" onClick={() => void runGenerate()} disabled={generate.isPending}>
+          {generate.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" /> : null}
           Generate payouts
         </Button>
       </CardHeader>
@@ -391,8 +391,8 @@ function PayoutsCard({ operators }: { operators: MarketplaceOperator[] }) {
             <Button variant="outline" onClick={() => setPaying(null)}>
               Close
             </Button>
-            <Button onClick={() => void confirmPay()} disabled={pay.isLoading}>
-              {pay.isLoading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" /> : null}
+            <Button onClick={() => void confirmPay()} disabled={pay.isPending}>
+              {pay.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" /> : null}
               {stripeAccount ? 'Send transfer' : 'Mark paid'}
             </Button>
           </DialogFooter>

@@ -22,7 +22,7 @@ function envelopeErrorMessage(value: unknown): string | null {
 }
 
 export function useVM(id: string) {
-  const { data, isLoading, error } = useQuery({
+  const { data, isPending, error } = useQuery({
     queryKey: ['vm', id],
     queryFn: () => getVM(id),
     enabled: Boolean(id),
@@ -45,7 +45,7 @@ export function useVM(id: string) {
 
   return {
     vm,
-    isLoading,
+    isLoading: isPending,
     error: error ?? (envelopeMessage ? new Error(envelopeMessage) : null),
   };
 }

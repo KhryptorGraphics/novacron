@@ -233,7 +233,7 @@ function OfferPageBody() {
           All offers
         </Link>
       </Button>
-      {offer.isLoading ? (
+      {offer.isPending ? (
         <div className="flex items-center text-sm text-muted-foreground">
           <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
           Loading offer…

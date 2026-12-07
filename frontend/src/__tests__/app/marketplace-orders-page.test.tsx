@@ -115,7 +115,6 @@ function ordersFetch(calls: Call[], options: { cancelStatus?: number } = {}) {
 function renderPage(retry: QueryRetry = false) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry, retryDelay: 0 } },
-    logger: { log: () => undefined, warn: () => undefined, error: () => undefined },
   });
   return {
     client,

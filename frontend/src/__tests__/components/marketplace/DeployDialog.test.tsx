@@ -63,7 +63,6 @@ function mockFetch(calls: Call[], images: { status: number; payload: unknown }, 
 function renderDialog() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
-    logger: { log: () => undefined, warn: () => undefined, error: () => undefined },
   });
   return render(
     <QueryClientProvider client={client}>

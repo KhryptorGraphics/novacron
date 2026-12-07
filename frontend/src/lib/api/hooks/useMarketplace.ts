@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import {
   marketplaceApi,
@@ -58,17 +58,18 @@ function usePagedList<T>(
 ): PagedList<T> {
   const query = useInfiniteQuery({
     queryKey,
-    queryFn: ({ pageParam }) => fetchPage(typeof pageParam === 'number' ? pageParam : 0),
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => fetchPage(pageParam),
     getNextPageParam: (last: ListPage<T>) =>
       last.hasMore && last.items.length > 0 ? last.offset + last.items.length : undefined,
     staleTime: STALE_TIME,
     enabled: options.enabled ?? true,
-    keepPreviousData: options.keepPreviousData ?? false,
+    ...(options.keepPreviousData ? { placeholderData: keepPreviousData } : {}),
   });
 
   return {
     data: query.data ? query.data.pages.flatMap((page) => page.items) : undefined,
-    isLoading: query.isLoading,
+    isLoading: query.isPending,
     isSuccess: query.isSuccess,
     isError: query.isError,
     error: query.error,

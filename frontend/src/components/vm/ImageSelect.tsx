@@ -21,7 +21,7 @@ export interface ImageSelectProps {
 // ImageSelect lists the disk images in one node's image directory. A VM's
 // image is the bare file name; the empty choice creates a blank disk.
 export function ImageSelect({ id, nodeId, value, onChange, enabled = true }: ImageSelectProps) {
-  const { data: images = [], isLoading, error } = useNodeImages(nodeId, enabled);
+  const { data: images = [], isPending: isLoading, error } = useNodeImages(nodeId, enabled);
   const helpId = `${id}-help`;
 
   let help: string;
