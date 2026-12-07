@@ -1,7 +1,7 @@
 import { TextDecoder, TextEncoder } from 'util';
 import type { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { hydrateRoot, Root } from 'react-dom/client';
-import type { act } from 'react-dom/test-utils';
+import type { act } from 'react';
 
 // The server render has no signed-in user (it lives in browser storage); the
 // browser has one. Each case renders HTML as the server would, then hydrates
@@ -52,7 +52,9 @@ type Isolated = {
 // Each case loads React, both renderers and the pages in a fresh module
 // registry, which is why these are dynamic imports: a second server render in
 // one registry after a hydration trips React's dispatcher ("Invalid hook
-// call"), which says nothing about the pages. react-dom/server also needs
+// call"), which says nothing about the pages. The server render uses
+// react-dom's Node build, as Next's server does (jest-environment-jsdom would
+// otherwise pick the browser build, which needs MessageChannel); it also needs
 // TextEncoder, which jsdom lacks, before it loads.
 async function loadIsolated(): Promise<Isolated> {
   Object.assign(globalThis, { TextEncoder, TextDecoder });
@@ -60,9 +62,9 @@ async function loadIsolated(): Promise<Isolated> {
   await jest.isolateModulesAsync(async () => {
     const rq = await import('@tanstack/react-query');
     loaded = {
-      renderToString: (await import('react-dom/server')).renderToString,
+      renderToString: (await import('react-dom/server.node')).renderToString,
       hydrateRoot: (await import('react-dom/client')).hydrateRoot,
-      act: (await import('react-dom/test-utils')).act,
+      act: (await import('react')).act,
       QueryClient: rq.QueryClient,
       QueryClientProvider: rq.QueryClientProvider,
       SecurityComplianceDashboard: (await import('@/components/security/SecurityComplianceDashboard')).default,

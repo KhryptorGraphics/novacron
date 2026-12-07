@@ -21,7 +21,7 @@ export function useSecurityEvents(autoRefresh = true, refreshInterval = 30000) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const { toast } = useToast();
-  const intervalRef = useRef<NodeJS.Timeout>();
+  const intervalRef = useRef<NodeJS.Timeout | undefined>(undefined);
 
   const fetchEvents = useCallback(async (
     limit = 100,
@@ -221,7 +221,7 @@ export function useSecurityMetrics(autoRefresh = true, refreshInterval = 60000) 
   const restricted = allowed === false;
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const intervalRef = useRef<NodeJS.Timeout>();
+  const intervalRef = useRef<NodeJS.Timeout | undefined>(undefined);
 
   const fetchMetrics = useCallback(async () => {
     if (!allowed) return;

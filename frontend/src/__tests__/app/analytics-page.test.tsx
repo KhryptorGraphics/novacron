@@ -89,6 +89,8 @@ describe('AnalyticsPage', () => {
       expect(screen.getByText('Virtual machines')).toBeInTheDocument();
     });
 
-    expect(screen.getAllByText('N/A').length).toBeGreaterThan(0);
+    // "Virtual machines" is static text; the metric cards read "…" until the
+    // metrics request resolves, so wait for the values themselves.
+    expect((await screen.findAllByText('N/A')).length).toBeGreaterThan(0);
   });
 });

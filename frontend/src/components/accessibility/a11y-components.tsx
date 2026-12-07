@@ -214,7 +214,7 @@ interface AccessibleFieldProps {
   error?: string;
   description?: string;
   required?: boolean;
-  children: React.ReactElement;
+  children: React.ReactElement<React.HTMLAttributes<HTMLElement>>;
 }
 
 export function AccessibleField({
