@@ -24,7 +24,7 @@ pyod>=2.0.5,<3.0.0          # FIX: was >=1.1.0,<2.0.0 — the 1.x line publishes
 feature-engine>=1.5.0,<2.0.0
 tsfresh>=0.20.0,<1.0.0
 tslearn>=0.6.0,<1.0.0
-statsmodels>=0.14.3,<1.0.0  # FIX: was >=0.14.0 — 0.14.3 is the lowest release with cp313/aarch64 wheels
+statsmodels>=0.15.0,<1.0.0  # FIX: was >=0.14.0 — 0.14.3 is the lowest release with cp313/aarch64 wheels
 
 # --- Model monitoring & drift detection ---
 evidently>=0.4.0,<1.0.0
