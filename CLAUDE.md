@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-NovaCron is a distributed virtual machine management platform with live migration, real-time monitoring, intelligent scheduling, multi-cloud orchestration, and enterprise security. Built on Go 1.24+ backend and Next.js 13.5 frontend.
+NovaCron is a KVM hypervisor manager with a peer-to-peer fabric: signed cluster join, measured-link placement and job dispatch, live and block VM migration, usage metering, invoices with Stripe checkout, and an operator marketplace. Go backend (every `go.mod` declares `go 1.26.0`; CI builds with 1.27.4) and a Next.js 15.5 / React 19.3 frontend (Node 26 in CI and the image; frontend TypeScript stays 5.x, the root e2e type check uses TypeScript 7). `STATUS.md` is the dated state record.
 
 ## Build & Development Commands
 
@@ -30,18 +30,17 @@ go test -short -race ./backend/cmd/api-server/ ./backend/api/graphql/ ./backend/
 make core-build         # cd backend/core/orchestration && go build ./...
 make core-test          # cd backend/core/orchestration && go test -v ./...
 
-# Docker-based targets (leaf targets run golang:1.25 in Docker)
-make test               # test-unit test-integration test-benchmarks test-multicloud test-cache test-sdk test-chaos; needs make test-env-up
-make test-unit          # only -run "Test.*Fixed" under backend/core ./vm/... (not a full suite)
-make test-unit-coverage # coverage over backend/core
-make test-cache         # Redis cache tests
-make test-multicloud
-make test-chaos
+# Docker-based targets (GO_IMAGE=golang:1.27-bookworm)
+make test               # test-unit + test-benchmarks
+make test-unit          # backend/core ./vm/ ./auth/..., -short (test-unit-race adds -race)
+make test-unit-coverage # same, with coverage.out/coverage.html
+make test-benchmarks    # backend/tests/benchmarks
+make test-local         # test-unit with the local Go toolchain
 
 # Quality checks
 make lint-backend       # golangci-lint via Docker (default ruleset, no config file)
 make security-scan      # gosec via Docker
-make ci-quality         # lint-backend + security-scan + vulnerability-check
+make ci-quality         # lint-backend + security-scan + vulnerability-check (govulncheck)
 ```
 
 ### Frontend (Next.js)
@@ -53,7 +52,9 @@ npm run lint            # ESLint
 npm run test            # Jest unit tests
 npm run test:watch      # Jest watch mode
 npm run test:coverage   # With coverage report
-npm run test:e2e        # Puppeteer E2E tests
+# E2E (Playwright) runs from the repo root, not frontend/:
+#   npm run test:e2e:smoke   # mocked-API smoke spec
+#   npm run test:e2e:live    # against a live api-server + frontend
 npm run test:unit       # Unit tests only
 npm run test:components # Component tests only
 ```
@@ -70,15 +71,15 @@ make db-migrate-create  # Create new migration (interactive)
 
 ### Docker
 ```bash
-docker-compose up -d                    # Start all services
-docker-compose -f docker-compose.test.yml up -d  # Test environment
-make test-env-up        # Start test env (postgres + redis)
-make test-env-down      # Stop test env
+make prod-config / prod-up / prod-down   # docker-compose.yml with PROD_ENV_FILE=.env.production
+                                         # (template: .env.production.example; never commit the filled file)
+make test-env-up / test-env-down         # docker-compose.test.yml (postgres :11432, redis :16379, loopback only)
+docker compose -f docker-compose.dev.yml up -d   # dev stack on loopback ports
 ```
 
 ## Go Module Structure
 
-The repo has 21 `go.mod` files. `backend/cmd/*`, `backend/api/*` (except `api/backup`) and `backend/pkg/*` (except `pkg/logger`) belong to the root module `github.com/khryptorgraphics/novacron` (go 1.25.0). `backend/core` (go 1.24.0, toolchain go1.24.6) and `backend/core/orchestration` are separate modules; `backend/core/network/dwcp/v3` is a package of `backend/core`, not its own module. `cli/`, `database/` and `sdk/go` have their own modules. The root `go.mod` reaches `backend/core`, `backend/core/orchestration` and `backend/pkg/logger` through `replace` directives. Run `go test`/`go get` with cwd inside the owning module.
+The repo has 8 `go.mod` files: the root module `github.com/khryptorgraphics/novacron` (`backend/cmd/*`, `backend/api/*`, `backend/pkg/*` except `pkg/logger`, `adapters/`), `backend/core`, `backend/core/orchestration`, `backend/pkg/logger`, `backend/examples`, `cli/`, `database/` and `sdk/go`. All declare `go 1.26.0`. `backend/core/network/dwcp/v3` is a package of `backend/core`, not its own module. The root `go.mod` reaches `backend/core`, `backend/core/orchestration`, `backend/pkg/logger` and `sdk/go` through `replace` directives. Run `go test`/`go get` with cwd inside the owning module.
 
 **Note:** The parked `*.disabled` files were deleted (commit `ba8002c3`); none remain. Files ending in `.go.backup` are excluded from compilation.
 
@@ -88,31 +89,25 @@ The repo has 21 `go.mod` files. `backend/cmd/*`, `backend/api/*` (except `api/ba
 ```
 backend/
 ├── api/                  # handlers outside the server binary's main package
-│   ├── auth/            # Authentication routes
-│   ├── backup/          # Backup handlers (own module)
 │   ├── graphql/         # Hand-rolled GraphQL dispatch (no gqlgen codegen)
-│   ├── monitoring/      # Monitoring handlers
 │   ├── orchestration/   # Orchestration engine API
-│   ├── security/        # Postgres-backed RBAC
-│   └── websocket/       # Real-time WebSocket handlers
-├── core/                 # Business logic (primary Go module)
-│   ├── vm/              # VM types, state machine, driver abstraction, scheduler,
-│   │                    #   live migration, predictive prefetching
-│   ├── auth/            # JWT, OAuth2, 2FA, zero-trust, RBAC, tenant management
-│   ├── backup/          # CBT-based incremental backup library (not on the server path)
-│   ├── consensus/       # Raft implementation, distributed locks, split-brain detection
-│   ├── federation/      # Multi-cluster federation, multicloud orchestration
-│   ├── hypervisor/      # KVM/libvirt integration
-│   ├── migration/       # Live migration orchestrator, WAN optimizer, rollback
-│   ├── monitoring/      # Telemetry, Prometheus, OpenTelemetry tracing, dashboards
-│   ├── network/         # SDN, load balancing, DWCP WAN protocol, QoS
-│   ├── scheduler/       # Multi-policy resource scheduling (LARS, NILAS, LAVA, GBDT)
-│   └── orchestration/   # Event-driven orchestration engine (NATS-backed)
-├── pkg/                  # Shared utilities (root module; pkg/logger is its own module)
-│   ├── config/          # Environment-variable-based config
-│   ├── logger/          # Structured logging (logrus-based)
-│   ├── middleware/       # Auth/RBAC middleware
-│   └── database/        # DB helpers
+│   ├── security/        # Postgres-backed RBAC, 2FA routes
+│   ├── websocket/       # Real-time WebSocket handlers (org-scoped delivery)
+│   └── openapi.yaml     # REST contract (with docs/CANONICAL_CONTRACT_MATRIX.md)
+├── core/                 # Library module; only part of it is linked into the server
+│   ├── vm/              # VM types, KVM/process drivers, migration, sandbox (server path)
+│   ├── auth/            # SimpleAuthManager, sessions, TOTP 2FA, RBAC/tenant stores (server path)
+│   ├── netutil/         # Peer HTTP client, client-IP, fixed exec paths (server path)
+│   ├── scheduler/       # Placement policies; calls the AI engine on :8093
+│   ├── orchestration/   # Event-driven engine (own module; the server uses an in-process bus)
+│   ├── migration/, consensus/, federation/, multicloud/, network/dwcp/, templates/, shared/
+│   │                    # Libraries NOT wired into the server; each README says what is real
+│   └── cmd/novacron/    # Hypervisor node agent
+├── pkg/                  # Root module (pkg/logger is its own module)
+│   ├── config/          # Environment-variable config and validation
+│   ├── logger/          # Structured logging
+│   └── services/        # Metrics persistence (node_metrics, vm_metrics, retention)
+├── tests/                # Root-module benchmarks and comprehensive tests
 └── cmd/
     └── api-server/      # Canonical server: VM routes, fabric, billing, marketplace, backups
 ```
@@ -143,31 +138,32 @@ frontend/src/
 
 **RBAC Pattern:** `backend/cmd/api-server/main.go` gates routes with `requireAnyRole(...)` / `requireAnyRoleMiddleware(...)` (gorilla/mux) and checks roles inside handlers with `hasAnyRole(ctx, ...)`; `requireAuth` puts `user_id`/`tenant_id`/`token_claims` in the context. Roles: `viewer | operator | admin | super-admin | readonly | user`. Node-to-node `/internal/*` routes are off the JWT router behind the shared-secret gate. There is no `require(role, handler)` wrapper.
 
-**Config:** All configuration via environment variables, loaded in `backend/pkg/config/config.go`. Key vars: `API_PORT` (8090), `WS_PORT` (8091), `DB_URL`, `AUTH_SECRET`, `STORAGE_PATH`, `HYPERVISOR_ADDRS`.
+**Config:** Configuration comes from environment variables, loaded and validated in `backend/pkg/config/config.go` (invalid values refuse startup, naming the variable). Key vars: `API_PORT` (8090; REST and WebSocket share it), `DB_URL`, `AUTH_SECRET`, `NOVACRON_MIGRATION_SECRET`, `STORAGE_PATH`, `NOVACRON_METRICS_ADDR` (private metrics listener), `AUTH_MAX_SESSIONS_PER_USER`, `NOVACRON_2FA_ENCRYPTION_KEY`. `.env.example` (development) and `.env.production.example` (compose) document them.
 
-**Orchestration Engine:** Event-driven, NATS-backed, in `backend/core/orchestration/`. Orchestrates VM placement, evacuation, and healing. Injected into servers via `OrchestrationAdapters`.
+**Orchestration Engine:** `backend/core/orchestration/` (own module) is event-driven; the api-server wires it with an in-process event bus (`events.NewInProcessEventBus`), not NATS.
 
-**Migration:** `LiveMigrationOrchestrator` in `backend/core/migration/` handles pre-copy/post-copy live migration with WAN optimization, AI-assisted scheduling, and automatic rollback.
+**Migration:** the server migrates through `VMManager.MigrateVM` (`backend/core/vm`) plus the arch gate; only `tcp:` migration URIs are accepted and the target must be a registered peer. `backend/core/migration`'s `LiveMigrationOrchestrator` is a library the server does not use.
 
-**Monitoring:** `NovaCronMonitoringSystem` integrates Prometheus exporters, OpenTelemetry tracing, ML-based anomaly detection, and dashboard widgets.
+**Monitoring:** `backend/pkg/services` persists node and VM metrics (pruned after `NOVACRON_METRICS_RETENTION`); Prometheus metrics are served on `NOVACRON_METRICS_ADDR`.
 
 ## Service Ports
 | Service | Port |
 |---------|------|
-| API (REST) | 8090 |
-| API (WebSocket) | 8091 |
-| Frontend | 8092 |
+| API (REST + WebSocket) | 8090 |
+| Frontend | 8092 (dev; 3000 inside the container) |
 | AI Engine | 8093 |
-| PostgreSQL | 11432 (external) / 5432 (internal) |
-| Redis | 6379 |
-| Prometheus | 9090 |
-| Grafana | 3001 |
+| PostgreSQL | 11432 (dev/test compose, loopback) / 5432 (internal; not published in production) |
+| Redis | 16379 (test compose, loopback); production `ai` profile only, unpublished |
+| Prometheus | 9090 (loopback) |
+| Grafana | 3001 (loopback) |
+| nginx (production entry) | 80 / 443 |
 
 ## Testing Patterns
 - Go unit tests: `cd backend/core && go test -v -run "TestName" ./package/...`
-- Integration tests require Docker: `make test-integration-setup` first, then `make test-integration`
-- Cache tests require running Redis: `make test-cache-performance`
-- Frontend tests use Jest + Testing Library; E2E uses Puppeteer
+- Real-Postgres tests run when `FABRIC_PGHOST/PORT/USER/PASSWORD`, `NOVACRON_TEST_DATABASE_URL` and `DB_TEST_URL` point at a Postgres server (they create throwaway databases and apply `database/migrations`); Stripe tests need `STRIPE_MOCK_URL` (stripe-mock). CI sets all of them (`.github/workflows/ci.yml`).
+- Real-QEMU tests in `backend/core/vm` need `qemu-system-*` and a cirros image; privileged ones (tmpfs, cgroup delegation, CAP_NET_ADMIN) skip with the reason when not root.
+- Frontend tests use Jest + Testing Library; E2E uses Playwright from the repo root.
+- `scripts/fabric/two-node-fabric-test.sh` is the two-node acceptance harness (needs root); `scripts/perf/` holds the load and resilience drills.
 
 ## File Organization Rules
 - Source code → `backend/`, `frontend/src/`
