@@ -11,6 +11,8 @@ import (
 
 	"github.com/fatih/color"
 	"github.com/olekukonko/tablewriter"
+	"github.com/olekukonko/tablewriter/renderer"
+	"github.com/olekukonko/tablewriter/tw"
 	"github.com/spf13/viper"
 	"gopkg.in/yaml.v3"
 )
@@ -129,42 +131,22 @@ func (p *Printer) printSliceTable(v reflect.Value) error {
 		return nil
 	}
 
-	// Create table
-	table := tablewriter.NewWriter(p.writer)
+	table := newPlainTable(p.writer, tw.AlignLeft)
+	table.Header(p.getStructHeaders(first.Type()))
 
-	// Configure table style
-	table.SetBorder(false)
-	table.SetHeaderLine(false)
-	table.SetColumnSeparator("")
-	table.SetHeaderAlignment(tablewriter.ALIGN_LEFT)
-	table.SetAlignment(tablewriter.ALIGN_LEFT)
-
-	// Get headers
-	headers := p.getStructHeaders(first.Type())
-	table.SetHeader(headers)
-
-	// Add rows
 	for i := 0; i < v.Len(); i++ {
-		row := p.getStructValues(v.Index(i))
-		table.Append(row)
+		if err := table.Append(p.getStructValues(v.Index(i))); err != nil {
+			return err
+		}
 	}
 
-	table.Render()
-	return nil
+	return table.Render()
 }
 
 // printStructTable prints a struct as a table
 func (p *Printer) printStructTable(v reflect.Value) error {
-	table := tablewriter.NewWriter(p.writer)
-
-	// Configure table style
-	table.SetBorder(false)
-	table.SetHeaderLine(false)
-	table.SetColumnSeparator("")
-	table.SetAlignment(tablewriter.ALIGN_LEFT)
-
-	// Set headers
-	table.SetHeader([]string{"FIELD", "VALUE"})
+	table := newPlainTable(p.writer, tw.AlignCenter)
+	table.Header("FIELD", "VALUE")
 
 	// Add fields
 	t := v.Type()
@@ -189,36 +171,55 @@ func (p *Printer) printStructTable(v reflect.Value) error {
 		// Format value
 		valueStr := p.formatValue(value.Interface())
 
-		table.Append([]string{name, valueStr})
+		if err := table.Append(name, valueStr); err != nil {
+			return err
+		}
 	}
 
-	table.Render()
-	return nil
+	return table.Render()
 }
 
 // printMapTable prints a map as a table
 func (p *Printer) printMapTable(v reflect.Value) error {
-	table := tablewriter.NewWriter(p.writer)
-
-	// Configure table style
-	table.SetBorder(false)
-	table.SetHeaderLine(false)
-	table.SetColumnSeparator("")
-	table.SetAlignment(tablewriter.ALIGN_LEFT)
-
-	// Set headers
-	table.SetHeader([]string{"KEY", "VALUE"})
+	table := newPlainTable(p.writer, tw.AlignCenter)
+	table.Header("KEY", "VALUE")
 
 	// Add entries
 	for _, key := range v.MapKeys() {
 		value := v.MapIndex(key)
 		keyStr := p.formatValue(key.Interface())
 		valueStr := p.formatValue(value.Interface())
-		table.Append([]string{keyStr, valueStr})
+		if err := table.Append(keyStr, valueStr); err != nil {
+			return err
+		}
 	}
 
-	table.Render()
-	return nil
+	return table.Render()
+}
+
+// tableCellMaxWidth is the text width at which long cells wrap onto more
+// lines; words longer than it stay whole.
+const tableCellMaxWidth = 30
+
+// newPlainTable returns a borderless table without column separators or a
+// header rule: each cell is padded by one space and the line is framed by one
+// space on either side.
+func newPlainTable(w io.Writer, headerAlign tw.Align) *tablewriter.Table {
+	frame := tw.NewSymbolCustom("plain").WithColumn(" ")
+	return tablewriter.NewTable(w,
+		tablewriter.WithRenderer(renderer.NewBlueprint(tw.Rendition{
+			Borders: tw.Border{Left: tw.On, Right: tw.On, Top: tw.Off, Bottom: tw.Off},
+			Symbols: frame,
+			Settings: tw.Settings{
+				Separators: tw.SeparatorsNone,
+				Lines:      tw.LinesNone,
+			},
+		})),
+		tablewriter.WithHeaderAlignment(headerAlign),
+		tablewriter.WithRowAlignment(tw.AlignLeft),
+		// The row maximum counts the one-space padding on each side.
+		tablewriter.WithRowMaxWidth(tableCellMaxWidth+2),
+	)
 }
 
 // getStructHeaders gets headers from a struct type
