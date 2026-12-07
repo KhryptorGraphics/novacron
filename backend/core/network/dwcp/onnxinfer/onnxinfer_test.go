@@ -8,12 +8,12 @@ import (
 )
 
 // loadOrSkip loads a fixture model, skipping when this process cannot use
-// ONNX Runtime (no cgo, or no libonnxruntime 1.22 at LibraryPath()).
+// ONNX Runtime (no cgo, or no libonnxruntime 1.31 or newer at LibraryPath()).
 func loadOrSkip(t *testing.T, name string) *Model {
 	t.Helper()
 	m, err := Load(filepath.Join("testdata", name))
 	if errors.Is(err, ErrUnavailable) {
-		t.Skipf("ONNX Runtime not usable here (set %s to libonnxruntime.so.1.22.x): %v", LibraryEnv, err)
+		t.Skipf("ONNX Runtime not usable here (set %s to libonnxruntime.so.1.31.x): %v", LibraryEnv, err)
 	}
 	if err != nil {
 		t.Fatalf("Load(%s): %v", name, err)

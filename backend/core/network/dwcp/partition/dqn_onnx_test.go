@@ -14,7 +14,7 @@ import (
 var fixtureQNetwork = filepath.Join("..", "onnxinfer", "testdata", "dqn_bias_20x15.onnx")
 
 // requireONNX skips when ONNX Runtime is not usable in this process (no cgo,
-// or no libonnxruntime 1.22 at onnxinfer.LibraryPath(); set
+// or no libonnxruntime 1.31 or newer at onnxinfer.LibraryPath(); set
 // NOVACRON_ONNXRUNTIME_LIB).
 func requireONNX(t testing.TB) {
 	t.Helper()

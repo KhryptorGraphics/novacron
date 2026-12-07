@@ -14,7 +14,8 @@ import (
 )
 
 // LibraryEnv names the environment variable that points at libonnxruntime.
-// The bindings are built against the ONNX Runtime 1.22 C API.
+// The bindings are built against the ONNX Runtime 1.31 C API (API version 31);
+// an older library fails to load and Load reports ErrUnavailable.
 const LibraryEnv = "NOVACRON_ONNXRUNTIME_LIB"
 
 // ErrUnavailable reports that ONNX Runtime cannot be used in this process:

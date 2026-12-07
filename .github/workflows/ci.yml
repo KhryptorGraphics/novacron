@@ -125,11 +125,11 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-      - name: Install ONNX Runtime 1.22.1
+      - name: Install ONNX Runtime 1.31.1
         run: |
           set -euo pipefail
-          python -m pip install --only-binary :all: onnxruntime==1.22.1
-          lib="$(python -c 'import onnxruntime, os; print(os.path.join(os.path.dirname(onnxruntime.__file__), "capi"))')/libonnxruntime.so.1.22.1"
+          python -m pip install --only-binary :all: onnxruntime==1.31.1
+          lib="$(python -c 'import onnxruntime, os; print(os.path.join(os.path.dirname(onnxruntime.__file__), "capi"))')/libonnxruntime.so.1.31.1"
           test -f "$lib"
           echo "NOVACRON_ONNXRUNTIME_LIB=$lib" >> "$GITHUB_ENV"
 
