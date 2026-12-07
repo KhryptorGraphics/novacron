@@ -51,7 +51,7 @@
     "recharts": "^3.11.3",
     "tailwind-merge": "^1.13.2",
     "tailwindcss-animate": "^1.0.6",
-    "typescript": "5.1.6"
+    "typescript": "7.0.2"
   },
   "devDependencies": {
     "@testing-library/jest-dom": "^5.16.5",
