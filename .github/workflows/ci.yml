@@ -17,7 +17,8 @@ env:
   # Go 1.25 left security support when 1.27 shipped; build and test with the
   # current release. The go.mod files declare the minimum (1.26.0).
   GO_VERSION: "1.27.4"
-  NODE_VERSION: "24"
+  # Node 26 LTS, the major docker/frontend.Dockerfile ships.
+  NODE_VERSION: "26"
   PYTHON_VERSION: "3.13"
 
 jobs:

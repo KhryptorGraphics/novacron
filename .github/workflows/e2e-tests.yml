@@ -41,7 +41,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  NODE_VERSION: "20"
+  # Same Node major as ci.yml and docker/frontend.Dockerfile.
+  NODE_VERSION: "26"
   MIGRATE_VERSION: "v4.20.1"
   MIGRATE_SHA256: "b1e13121d4178b7804a9fb29dca62d57b732390f7e5ae33f2cd65e9b192e1bd4" # migrate.linux-amd64.tar.gz
   API_URL: "http://127.0.0.1:8090"
