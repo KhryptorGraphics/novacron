@@ -36,7 +36,8 @@ describe('TwoFactorSettings step-up', () => {
     render(<TwoFactorSettings />);
 
     await user.click(await screen.findByRole('button', { name: /disable 2fa/i }));
-    const submit = screen.getAllByRole('button', { name: /disable 2fa/i }).at(-1)!;
+    const disableButtons = screen.getAllByRole('button', { name: /disable 2fa/i });
+    const submit = disableButtons[disableButtons.length - 1];
     expect(submit).toBeDisabled();
     await user.type(screen.getByLabelText('Password'), 'Password123!');
     await user.type(screen.getByLabelText('Authenticator code'), '123456');
