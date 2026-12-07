@@ -22,7 +22,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
     -o /out/novacron-api ./backend/cmd/api-server
 
-FROM alpine:3.24.4
+FROM alpine:3.25.0
 
 RUN apk add --no-cache ca-certificates qemu-img tzdata && \
     addgroup -g 1000 -S novacron && \
