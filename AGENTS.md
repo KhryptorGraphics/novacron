@@ -38,6 +38,33 @@ bd sync               # Sync with git
 - NEVER say "ready to push when you are" - YOU must push
 - If push fails, resolve and retry until it succeeds
 
+## Phase 10 Additions (2026-12)
+
+Self-contained quick reference for the directories, environment variables and gates that the
+finish-plan (phases 1-10) introduced. The narrative and dated record live in `STATUS.md`;
+shipped route truth is `docs/CANONICAL_CONTRACT_MATRIX.md`.
+
+### New directories
+
+| Path | Purpose |
+|---|---|
+| `frontend/src/app/marketplace/` | marketplace pages: browse, `offers/[id]`, `orders`, `sell`; admin at `frontend/src/app/admin/marketplace/` |
+| `frontend/src/components/marketplace/` | `OfferCard`, `RatingStars`, `DeployDialog`, `OfferFormDialog`, `EarningsChart`, `LabeledSlider` |
+| `backend/core/netutil/` | `peer.go` (`PeerScheme`/`PeerURL`/`PeerHTTPClient`), `execpath.go` (`FixedPath`), `clientip.go` |
+
+### New environment variables
+
+- Sandbox: `NOVACRON_PROCESS_SANDBOX` (`bwrap`, or unset/`none`).
+- TLS: server `TLS_ENABLED`/`TLS_CERT_FILE`/`TLS_KEY_FILE`; peers `NOVACRON_PEER_SCHEME`, `NOVACRON_PEER_CA_FILE`.
+- Billing: `NOVACRON_VCPU_METER_INTERVAL` (default 60s, floor 10s); `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_API_BASE`.
+- Marketplace: `NOVACRON_MARKETPLACE_TAKE_RATE` (default 0.12).
+- Backups: `NOVACRON_BACKUP_PATH`.
+
+### New gates
+
+- Build-tag gate: `scripts/check-build-tags.sh` compiles every claimed tag and pins the two known-broken `novacron_vm_*` cohorts against `scripts/build-tag-baseline.txt`; drift in either direction fails the gate.
+- Real-Postgres gate: every new api-server SQL statement gets a real-Postgres test (`openTestDB`) besides its sqlmock test.
+
 <!-- gitnexus:start -->
 # GitNexus — Code Intelligence
 
