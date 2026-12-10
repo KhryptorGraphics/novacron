@@ -539,7 +539,12 @@ else
       *)             CIRROS_URL="https://download.cirros-cloud.net/0.6.2/cirros-0.6.2-x86_64-disk.img";;
     esac
   fi
-  if curl -sSL --proto-redir '=https' --max-time 300 -o "$IMG" "$CIRROS_URL" && [ -s "$IMG" ] \
+  # The cirros host is a small community mirror: bound the retries for a
+  # connection flake (curl 28) instead of failing the assertion on one bad
+  # attempt; --retry-max-time keeps the worst case near the per-attempt cap.
+  if curl -sSL --proto-redir '=https' --max-time 300 \
+     --retry 3 --retry-delay 5 --retry-all-errors --retry-max-time 600 \
+     -o "$IMG" "$CIRROS_URL" && [ -s "$IMG" ] \
      && stage_image a "$IMG" && stage_image b "$IMG"; then
     IMG_NAME="$(basename "$IMG")"
     vm_json="$(api a POST /api/vms "{\"name\":\"queue-vm-$RUN_ID\",\"image\":\"$IMG_NAME\",\"memory_mb\":256,\"vcpus\":1,\"disk_size_gb\":1,\"node_id\":\"fab-a\"}")"

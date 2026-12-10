@@ -244,9 +244,14 @@ jobs:
 
       - name: Fetch small cirros x86 image
         # The download host redirects to GitHub releases; refuse anything but
-        # HTTPS on the first request and on every redirect.
+        # HTTPS on the first request and on every redirect. The host is a
+        # small community mirror: one connection flake (curl 28) failed this
+        # job once, so retry bounded — the total stays inside the job's
+        # 15-minute budget with room for the boot step.
         run: |
-          curl -fsSL --proto '=https' --proto-redir '=https' -o /tmp/cirros-x86.img \
+          curl -fsSL --proto '=https' --proto-redir '=https' \
+            --retry 3 --retry-delay 5 --retry-all-errors --retry-max-time 240 \
+            -o /tmp/cirros-x86.img \
             https://download.cirros-cloud.net/0.6.2/cirros-0.6.2-x86_64-disk.img
           qemu-img info /tmp/cirros-x86.img
 
