@@ -66,27 +66,31 @@ export function buildWebSocketUrls(path: string): string[] {
   }
 
   const normalized = normalizePath(path);
+
+  // Deferred channels (canonical contract matrix, "Deferred channels"): the
+  // server does not serve them. Return no candidates so callers fail closed
+  // instead of opening a speculative connection to a dead path.
+  if (
+    normalized === '/api/ws/admin' ||
+    normalized === '/admin/ws' ||
+    normalized === '/ws/events/v1' ||
+    normalized.startsWith('/api/ws/vms') ||
+    normalized.startsWith('/api/ws/network') ||
+    normalized.startsWith('/api/ws/storage') ||
+    normalized.startsWith('/api/ws/jobs') ||
+    normalized.startsWith('/api/ws/ai')
+  ) {
+    return [];
+  }
+
   const candidates = new Set<string>([normalized]);
 
   switch (true) {
-    case normalized === '/api/ws/monitoring':
-      candidates.add('/api/ws/metrics');
-      candidates.add('/ws/metrics');
-      break;
-    case normalized === '/api/ws/security':
-      candidates.add('/api/ws/alerts');
-      candidates.add('/ws/alerts');
-      break;
     case normalized === '/api/ws/security/events':
       candidates.add('/api/security/events/stream');
       break;
     case normalized === '/api/security/events/stream':
       candidates.add('/api/ws/security/events');
-      break;
-    case normalized === '/api/ws/admin':
-    case normalized === '/admin/ws':
-      candidates.add('/api/ws/alerts');
-      candidates.add('/ws/alerts');
       break;
     case normalized.startsWith('/api/ws/alerts'):
       candidates.add(normalized.replace('/api/ws/alerts', '/ws/alerts'));

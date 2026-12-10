@@ -166,12 +166,12 @@ type MetricsMessage struct {
 	Labels    map[string]string      `json:"labels,omitempty"`
 }
 
-// AlertMessage represents an alert notification message. Shape matches
-// frontend/src/lib/ws/useAdminWebSocket.ts's AdminWebSocketMessage contract:
-// {type, data, timestamp}. Type is one of useAdminWebSocket's union; Data
-// carries the type-specific payload it reads (e.g. data.severity/data.title
-// for "security_alert", data.id/data.status/data.previous_status for
-// "vm_status").
+// AlertMessage represents an alert notification message. The shape
+// {type, data, timestamp} is consumed by the monitoring dashboard over
+// /api/ws/alerts: Type is one of the dashboard's message union (currently
+// "security_alert" and "vm_status"); Data carries the type-specific payload
+// it reads (e.g. data.severity/data.title for "security_alert",
+// data.id/data.status/data.previous_status for "vm_status").
 //
 // TenantScoped and OrganizationID decide who receives the message: a tenant
 // message goes to admins and to clients of that organization ("" = the

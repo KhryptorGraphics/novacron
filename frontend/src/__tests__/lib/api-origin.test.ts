@@ -45,4 +45,18 @@ describe('API origin helpers', () => {
     expect(API_V1_BASE).toBe('http://localhost:8090/api/v1');
     expect(buildApiV1Url('/vms')).toBe('http://localhost:8090/api/v1/vms');
   });
+
+  it('returns no candidates for deferred websocket channels', () => {
+    process.env.NEXT_PUBLIC_API_URL = 'http://localhost:8090/api';
+    delete process.env.NEXT_PUBLIC_WS_URL;
+
+    // eslint-disable-next-line @typescript-eslint/no-var-requires -- require-after-env-mutation is the point of this test
+    const { buildWebSocketUrls } = require('../../lib/api/origin');
+
+    expect(buildWebSocketUrls('/api/ws/admin')).toEqual([]);
+    expect(buildWebSocketUrls('/admin/ws')).toEqual([]);
+    expect(buildWebSocketUrls('/ws/events/v1')).toEqual([]);
+    expect(buildWebSocketUrls('/api/ws/vms/vm-1')).toEqual([]);
+    expect(buildWebSocketUrls('/api/ws/storage')).toEqual([]);
+  });
 });

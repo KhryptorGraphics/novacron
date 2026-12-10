@@ -1,6 +1,5 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { buildWebSocketUrls } from '@/lib/api/origin';
-import type { PerformanceUpdatePayload } from '@/lib/api/types';
 
 interface WebSocketOptions {
   enabled?: boolean;
@@ -222,12 +221,6 @@ function unavailableRealtimeChannel<T = any>(message: string): WebSocketState<T>
 }
 
 // Specialized hooks for different WebSocket endpoints
-export function useMonitoringWebSocket() {
-  return useWebSocket('/api/ws/metrics', {
-    heartbeatInterval: 20000,
-  });
-}
-
 export function useVMWebSocket(vmId?: string) {
   return unavailableRealtimeChannel(
     `VM realtime updates are not available on the canonical websocket contract${vmId ? ` for ${vmId}` : ''}.`
@@ -246,55 +239,11 @@ export function useStorageWebSocket() {
   );
 }
 
-export function useSecurityWebSocket() {
-  return useWebSocket('/api/ws/security/events', {
-    heartbeatInterval: 10000,
-    reconnectAttempts: 10, // More attempts for security monitoring
-  });
-}
-
 // Enhanced WebSocket hooks for distributed system updates
 export function useDistributedTopologyWebSocket() {
   return unavailableRealtimeChannel(
     'Distributed topology updates are not available on the canonical websocket contract.'
   );
-}
-
-export function useBandwidthMonitoringWebSocket() {
-  return useWebSocket('/api/ws/metrics?sources=bandwidth,network_io,qos&interval=5', {
-    heartbeatInterval: 5000, // High frequency for bandwidth data
-    reconnectAttempts: 12,
-  });
-}
-
-export function usePerformancePredictionWebSocket() {
-  return useWebSocket<PerformanceUpdatePayload>('/api/ws/metrics?sources=cpu_usage,memory_usage,disk_usage,predictions&interval=30', {
-    heartbeatInterval: 30000,
-    reconnectAttempts: 6,
-  });
-}
-
-export function useFederationWebSocket() {
-  return useWebSocket('/api/ws/alerts?sources=federation', {
-    heartbeatInterval: 25000,
-    reconnectAttempts: 8,
-  });
-}
-
-export function useCrossClusterWebSocket() {
-  return useWebSocket('/api/ws/metrics?sources=cluster,cross_cluster,replication&interval=15', {
-    heartbeatInterval: 15000,
-    reconnectAttempts: 10,
-  });
-}
-
-// Specialized hooks for different data streams
-export function useMetricsStreamWebSocket(endpoint: string, options?: Partial<WebSocketOptions>) {
-  return useWebSocket(`/api/ws/metrics/${endpoint}`, {
-    heartbeatInterval: 10000,
-    reconnectAttempts: 8,
-    ...options,
-  });
 }
 
 export function useAIModelWebSocket(modelId: string) {
@@ -308,51 +257,6 @@ export function useJobMonitoringWebSocket(jobId?: string) {
     `Job monitoring updates are not available on the canonical websocket contract${jobId ? ` for ${jobId}` : ''}.`
   );
 }
-
-// Connection pool manager for multiple WebSocket connections
-class WebSocketConnectionPool {
-  private connections: Map<string, WebSocket> = new Map();
-  private maxConnections = 10;
-
-  getConnection(url: string): WebSocket | null {
-    if (this.connections.has(url)) {
-      return this.connections.get(url) || null;
-    }
-
-    if (this.connections.size >= this.maxConnections) {
-      // Close oldest connection
-      const firstKey = this.connections.keys().next().value;
-      const oldConnection = this.connections.get(firstKey);
-      if (oldConnection) {
-        oldConnection.close();
-        this.connections.delete(firstKey);
-      }
-    }
-
-    try {
-      const ws = new WebSocket(url);
-      this.connections.set(url, ws);
-      return ws;
-    } catch {
-      return null;
-    }
-  }
-
-  closeConnection(url: string) {
-    const connection = this.connections.get(url);
-    if (connection) {
-      connection.close();
-      this.connections.delete(url);
-    }
-  }
-
-  closeAllConnections() {
-    this.connections.forEach((ws) => ws.close());
-    this.connections.clear();
-  }
-}
-
-export const wsConnectionPool = new WebSocketConnectionPool();
 
 // WebSocket message queue for handling high-frequency updates
 class WebSocketMessageQueue {
@@ -425,6 +329,5 @@ export const wsMessageQueue = new WebSocketMessageQueue();
 if (typeof window !== 'undefined') {
   window.addEventListener('beforeunload', () => {
     wsMessageQueue.stop();
-    wsConnectionPool.closeAllConnections();
   });
 }
