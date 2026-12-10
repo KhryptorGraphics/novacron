@@ -4,7 +4,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestConsoleChardevSpec(t *testing.T) {
@@ -20,17 +19,10 @@ func TestConsoleChardevSpec(t *testing.T) {
 }
 
 func TestConsoleSocketPath(t *testing.T) {
-	driver, err := newKVMDriverEnhanced("qemu-system-x86_64", t.TempDir(), time.Second)
-	if err != nil {
-		t.Fatalf("newKVMDriverEnhanced: %v", err)
-	}
-	kd, ok := driver.(*KVMDriverEnhanced)
-	if !ok {
-		t.Fatalf("driver type %T", driver)
-	}
-	if kd.vms == nil {
-		kd.vms = make(map[string]*KVMVMInfo)
-	}
+	// Construct the driver directly: newKVMDriverEnhanced probes PATH for the
+	// qemu binary, which the CI runners do not install, and the path logic
+	// under test never touches qemu.
+	kd := &KVMDriverEnhanced{vms: make(map[string]*KVMVMInfo)}
 
 	if _, err := kd.ConsoleSocketPath("missing"); err == nil {
 		t.Fatal("missing VM: want error")
