@@ -24,6 +24,37 @@ which overstate completion and should not be trusted.
   (one file per worker; `Main.txt` holds the joins and final runs) and, for
   the dependency updates, `docs/evidence/dependabot-2026-12-06/`.
 
+## Phase 11 — GUI build-out to the contract surface — 2026-12-10
+
+The three 2026-12-10 audits (WS channel, 34-page, route-coverage) drove a full
+build-out of the frontend to the routes in `docs/CANONICAL_CONTRACT_MATRIX.md`,
+plus the one backend gap they exposed (the VM serial console).
+
+- **VM console [shipped + live-verified] (`63bc3f54`).** The KVM driver launches
+  the guest serial as a unix-socket chardev (`server=on,wait=off`) that also
+  logs to `<vmDir>/console.log`; `ConsoleSocketPath` exposes it for running
+  guests and the api-server's `vmConsoleService` bridges `/api/ws/console/{id}`
+  to it (one session per VM; a second concurrent client is refused; a
+  disconnect releases the session so reconnects attach). Live: a cirros guest
+  streamed ~4 MB of boot output and echoed input over the channel, and
+  `console.log` captured boot with no client attached.
+- **Frontend [built + tested] (`af19bfc8`, `bd6bebb2`).** VM lifecycle
+  (create/delete/migration via `POST /api/transfers`, metrics card, console
+  card), billing/marketplace actions and order detail, admin tabs (alerts
+  bell, real refresh, work units, node maintenance, backups inventory, live
+  logs, and orchestration — all 28 `/api/orchestration` routes), 2FA step-up +
+  sessions + admissions refresh, and the security dashboard rewritten to
+  derive posture only from live data (no fabricated axes or trends) with
+  events, incidents, audit and role-editor panels.
+- **Verification [ran].** `tsc --noEmit` clean; `next build` exit 0; Jest
+  **64/64 suites, 297/297 tests**; Go console tests (driver + service) and the
+  live smoke; CI runs the full suite (`npm test -- --ci --coverage=false`) and
+  the production build.
+- **Honest limits kept.** Panels state what the server actually exposes: the
+  sessions API records no device/IP and has no per-session revoke; the
+  placement lookup answers 501; per-VM metrics history is session-local
+  because the endpoint returns only the newest sample.
+
 ## Re-verification — 2026-12-09
 
 The last two open verification items re-run on the current tree, plus the
