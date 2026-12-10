@@ -24,6 +24,32 @@ which overstate completion and should not be trusted.
   (one file per worker; `Main.txt` holds the joins and final runs) and, for
   the dependency updates, `docs/evidence/dependabot-2026-12-06/`.
 
+## Re-verification — 2026-12-09
+
+The last two open verification items re-run on the current tree, plus the
+two-node harness re-run after its veth-name fix.
+
+- **Two-node harness after the veth fix [ran].** The harness baked the pty
+  shell's 10-digit PID into `veth-fn-<pid>` (18 chars, over the 15-char
+  IFNAMSIZ cap) and died in network setup before any assertion. `8e02a94c`
+  bounds the suffix (`${RUN_ID:0:7}`; netns names stay full — they are not
+  ifnames). Re-run with `FABRIC_REQUIRE_ALL=1 FABRIC_DRILL=1`: **28 pass,
+  0 fail, 0 skip** in 175 s.
+- **Frontend production build + render [ran].** Clean `next build` after
+  `npm ci` (react-query 5.108.4 per the lockfile); `next start` answered 200
+  with the app shell on `/`, `/marketplace`, `/billing` and
+  `/admin/marketplace`, and the standalone server (`.next/standalone/server.js`,
+  the production entry) served the same pages and their `_next/static` chunks.
+- **Backups create/restore/delete [ran].** Single node: api-server on :18090
+  (8090 is Strata's model-switcher on this host), scratch database
+  `novacron_bktest`, cirros KVM guest — **21 pass, 0 fail**: backup
+  `completed` (23330816 bytes, sha256 recorded, sidecar written,
+  `qemu-img check` clean, guest resumed), local restore boots and runs
+  (`restored_from` set), delete removed file and sidecar (200; later GET and
+  DELETE answer 404), and the viewer role was refused create and delete (403).
+  A second backup request during the sub-second copy answered 202, not 409:
+  the running-guard only covers a genuinely overlapping copy.
+
 ## Completion sweep — 2026-12-07
 
 A second pass over the same "find incomplete development and test everything"
