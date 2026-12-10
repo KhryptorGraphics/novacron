@@ -93,9 +93,14 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
   const unhandledRoutes = new Set<string>();
   const browserErrors: string[] = [];
   page.on('console', (message) => {
-    if (message.type() === 'error') {
-      browserErrors.push(`console: ${message.text()}`);
-    }
+    if (message.type() !== 'error') return;
+    const text = message.text();
+    // This spec mocks HTTP only; the app's own WebSocket channels have no
+    // server to connect to here, and the browser logs the refused connection
+    // as a console error. Transport noise for /api/ws/ is expected; every
+    // other console error (and every pageerror) still fails the test.
+    if (text.includes('WebSocket connection to') && text.includes('/api/ws/')) return;
+    browserErrors.push(`console: ${text}`);
   });
   page.on('pageerror', (error) => browserErrors.push(`pageerror: ${error.message}`));
 
