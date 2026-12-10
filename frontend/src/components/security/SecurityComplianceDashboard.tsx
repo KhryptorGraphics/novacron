@@ -1,44 +1,92 @@
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import useWebSocket from 'react-use-websocket';
 import {
-  Shield, AlertTriangle, XCircle,
-  Eye, RefreshCw, Download, Filter,
-  FileText, Activity, TrendingUp,
-  AlertCircle, CheckCircle2, Info, Ban, Zap,
+  Activity,
+  AlertCircle,
+  AlertTriangle,
+  Download,
+  FileText,
+  RefreshCw,
+  Shield,
+  Zap,
 } from 'lucide-react';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
-import { Progress } from '@/components/ui/progress';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Input } from '@/components/ui/input';
-import { Label } from '@/components/ui/label';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Legend,
+  Pie,
+  PieChart,
+  PolarAngleAxis,
+  PolarGrid,
+  PolarRadiusAxis,
+  Radar,
+  RadarChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
-import { Switch } from '@/components/ui/switch';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Label } from '@/components/ui/label';
+import { Progress } from '@/components/ui/progress';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { Switch } from '@/components/ui/switch';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useToast } from '@/components/ui/use-toast';
-import { PieChart, Pie, Cell, BarChart, Bar, RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, Area, AreaChart } from 'recharts';
-import { useSecurityEvents, useCompliance, useVulnerabilityScans, useSecurityMetrics } from '@/hooks/useSecurity';
+import {
+  useCompliance,
+  useSecurityEvents,
+  useSecurityMetrics,
+  useVulnerabilityScans,
+} from '@/hooks/useSecurity';
+import { buildWebSocketUrls } from '@/lib/api/origin';
+import {
+  SECURITY_ADMIN_ONLY,
+  deriveSecurityPosture,
+  normalizeStreamEvent,
+  securityAPI,
+  securityCapabilities,
+  type ComplianceRequirement,
+  type SecurityEvent,
+  type VulnerabilityFinding,
+} from '@/lib/api/security';
 import { isAdminRole, useRole } from '@/lib/roles';
 
-// Import types from the API service
-import { SECURITY_ADMIN_ONLY, securityAPI, securityCapabilities, type VulnerabilityFinding } from '@/lib/api/security';
+import AuditLogsPanel from './AuditLogsPanel';
+import IncidentsPanel from './IncidentsPanel';
+import RoleEditorPanel from './RoleEditorPanel';
+import SecurityEventsPanel from './SecurityEventsPanel';
+import { formatTimestamp, severityClass } from './securityPresentation';
 
 const SecurityComplianceContent: React.FC = () => {
   const { toast } = useToast();
-  const [selectedTimeRange, setSelectedTimeRange] = useState('24h');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [filterSeverity, setFilterSeverity] = useState<string>('all');
   const [autoRefresh, setAutoRefresh] = useState(true);
+  const [detailRequirement, setDetailRequirement] = useState<ComplianceRequirement | null>(null);
   const refreshInterval = 30;
 
-  // Use real API hooks instead of mock data
   const {
     events: securityEvents,
     loading: eventsLoading,
     error: eventsError,
+    ingestEvents,
+    acknowledgeEvent,
   } = useSecurityEvents(autoRefresh, refreshInterval * 1000);
 
   const {
@@ -46,37 +94,59 @@ const SecurityComplianceContent: React.FC = () => {
     categoryBreakdown: complianceByCategory,
     loading: complianceLoading,
     error: complianceError,
-    triggerComplianceCheck
+    triggerComplianceCheck,
   } = useCompliance();
 
   const {
     scans: vulnerabilityScans,
+    activeScan,
     loading: scansLoading,
     error: scansError,
-    startScan
+    startScan,
   } = useVulnerabilityScans();
 
   const {
     metrics,
     threatTrends,
     loading: metricsLoading,
-    error: metricsError
+    error: metricsError,
   } = useSecurityMetrics(autoRefresh, 60000);
 
-  // Transform API data for charts
-  const getChartData = () => {
-    if (!metrics || !threatTrends) return {
-      securityScore: 0,
-      complianceScore: 0,
-      vulnerabilityDistribution: [
-        { name: 'Critical', value: 0, color: '#dc2626' },
-        { name: 'High', value: 0, color: '#ea580c' },
-        { name: 'Medium', value: 0, color: '#ca8a04' },
-        { name: 'Low', value: 0, color: '#65a30d' },
-        { name: 'Info', value: 0, color: '#0891b2' }
-      ],
-      threatTrends: []
-    };
+  const streamUrl = useMemo(() => buildWebSocketUrls('/api/ws/security/events')[0] ?? null, []);
+  const { lastMessage } = useWebSocket(streamUrl, { shouldReconnect: () => true });
+
+  // The server pushes {timestamp, events:[...], threats:[...]} every few
+  // seconds on the live channel; merge the events into the same list the REST
+  // endpoint feeds. Non-event payloads are ignored.
+  useEffect(() => {
+    if (!lastMessage || typeof lastMessage.data !== 'string') return;
+    try {
+      const payload = JSON.parse(lastMessage.data) as { events?: unknown };
+      if (!Array.isArray(payload.events)) return;
+      const incoming = payload.events
+        .map((event) => normalizeStreamEvent(event))
+        .filter((event): event is SecurityEvent => event !== null);
+      ingestEvents(incoming);
+    } catch {
+      // A non-JSON frame carries nothing the events feed can render.
+    }
+  }, [lastMessage, ingestEvents]);
+
+  const chartData = useMemo(() => {
+    if (!metrics) {
+      return {
+        securityScore: 0,
+        complianceScore: 0,
+        vulnerabilityDistribution: [
+          { name: 'Critical', value: 0, color: '#dc2626' },
+          { name: 'High', value: 0, color: '#ea580c' },
+          { name: 'Medium', value: 0, color: '#ca8a04' },
+          { name: 'Low', value: 0, color: '#65a30d' },
+          { name: 'Info', value: 0, color: '#0891b2' },
+        ],
+        threatTrends: [] as Array<{ time: string; threats: number; blocked: number }>,
+      };
+    }
 
     return {
       securityScore: metrics.securityScore,
@@ -86,115 +156,78 @@ const SecurityComplianceContent: React.FC = () => {
         { name: 'High', value: metrics.vulnerabilityCount.high, color: '#ea580c' },
         { name: 'Medium', value: metrics.vulnerabilityCount.medium, color: '#ca8a04' },
         { name: 'Low', value: metrics.vulnerabilityCount.low, color: '#65a30d' },
-        { name: 'Info', value: metrics.vulnerabilityCount.info, color: '#0891b2' }
+        { name: 'Info', value: metrics.vulnerabilityCount.info, color: '#0891b2' },
       ],
-      threatTrends: threatTrends.map(trend => ({
-        time: new Date(trend.timestamp).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
+      threatTrends: threatTrends.map((trend) => ({
+        time: new Date(trend.timestamp).toLocaleTimeString('en-US', {
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
         threats: trend.threats,
-        blocked: trend.blocked
-      }))
+        blocked: trend.blocked,
+      })),
     };
-  };
+  }, [metrics, threatTrends]);
 
-  const chartData = getChartData();
+  const securityPosture = useMemo(
+    () => deriveSecurityPosture(metrics, securityEvents),
+    [metrics, securityEvents],
+  );
 
-  // Security posture data
-  const securityPosture = [
-    { metric: 'Authentication', score: chartData.securityScore, fullMark: 100 },
-    { metric: 'Authorization', score: chartData.securityScore - 5, fullMark: 100 },
-    { metric: 'Encryption', score: chartData.complianceScore, fullMark: 100 },
-    { metric: 'Monitoring', score: 85, fullMark: 100 },
-    { metric: 'Incident Response', score: 78, fullMark: 100 },
-    { metric: 'Compliance', score: chartData.complianceScore, fullMark: 100 }
-  ];
+  const vulnerabilityTotal = chartData.vulnerabilityDistribution.reduce(
+    (sum, entry) => sum + entry.value,
+    0,
+  );
 
-  // Format date helper
-  const formatDate = (dateString: string) => {
-    return new Date(dateString).toLocaleString();
-  };
+  const handleRunScan = useCallback(
+    async (type: string, target = 'production-cluster') => {
+      try {
+        await startScan(target, type);
+      } catch {
+        toast({
+          title: 'Error',
+          description: `Failed to start ${type} vulnerability scan`,
+          variant: 'destructive',
+        });
+      }
+    },
+    [startScan, toast],
+  );
 
-  // Functions
-  const handleRunScan = useCallback(async (type: string, target = 'production-cluster') => {
-    try {
-      await startScan(target, type);
-    } catch (error) {
+  const handleExportReport = useCallback(
+    async (type: string) => {
+      try {
+        await securityAPI.exportSecurityReport(type === 'audit' ? 'audit' : 'compliance', 'json');
+        toast({
+          title: 'Export started',
+          description: `${type} report download has started.`,
+        });
+      } catch (error) {
+        toast({
+          title: 'Export failed',
+          description: error instanceof Error ? error.message : `Failed to export ${type} report.`,
+          variant: 'destructive',
+        });
+      }
+    },
+    [toast],
+  );
+
+  const handleRemediateVulnerability = useCallback(
+    async (finding: VulnerabilityFinding) => {
       toast({
-        title: 'Error',
-        description: `Failed to start ${type} vulnerability scan`,
-        variant: 'destructive',
+        title: 'Unavailable',
+        description: `Remediation for ${finding.title} is not available on the canonical server yet.`,
       });
-    }
-  }, [startScan, toast]);
+    },
+    [toast],
+  );
 
-  const handleExportReport = useCallback(async (type: string) => {
-    try {
-      await securityAPI.exportSecurityReport(
-        type === 'audit' ? 'audit' : 'compliance',
-        'json',
-      );
-      toast({
-        title: 'Export started',
-        description: `${type} report download has started.`,
-      });
-    } catch (error) {
-      toast({
-        title: 'Export failed',
-        description: error instanceof Error ? error.message : `Failed to export ${type} report.`,
-        variant: 'destructive',
-      });
-    }
-  }, [toast]);
-
-  const handleRemediateVulnerability = useCallback(async (finding: VulnerabilityFinding) => {
-    toast({
-      title: 'Unavailable',
-      description: `Remediation for ${finding.title} is not available on the canonical server yet.`,
-    });
-  }, [toast]);
-
-  const getSeverityColor = (severity: string) => {
-    switch (severity) {
-      case 'critical': return 'text-red-600 bg-red-100';
-      case 'high': return 'text-orange-600 bg-orange-100';
-      case 'medium': return 'text-yellow-600 bg-yellow-100';
-      case 'low': return 'text-green-600 bg-green-100';
-      case 'info': return 'text-blue-600 bg-blue-100';
-      default: return 'text-gray-600 bg-gray-100';
-    }
-  };
-
-  const getStatusIcon = (status: string) => {
-    switch (status) {
-      case 'compliant':
-      case 'success':
-        return <CheckCircle2 className="h-4 w-4 text-green-500" />;
-      case 'non-compliant':
-      case 'failure':
-        return <XCircle className="h-4 w-4 text-red-500" />;
-      case 'partial':
-        return <AlertCircle className="h-4 w-4 text-yellow-500" />;
-      case 'blocked':
-        return <Ban className="h-4 w-4 text-orange-500" />;
-      default:
-        return <Info className="h-4 w-4 text-gray-500" />;
-    }
-  };
-
-  // Auto-refresh
-  useEffect(() => {
-    if (!autoRefresh) return;
-    const interval = setInterval(() => {
-      // Refresh data
-    }, refreshInterval * 1000);
-    return () => clearInterval(interval);
-  }, [autoRefresh, refreshInterval]);
-
-  // Loading state
   if (eventsLoading || complianceLoading || scansLoading || metricsLoading) {
     return (
-      <div className="flex items-center justify-center h-96">
+      <div className="flex h-96 items-center justify-center">
         <div className="text-center">
-          <div className="h-8 w-8 animate-spin rounded-full border-4 border-blue-500 border-t-transparent mx-auto mb-4" />
+          <div className="mx-auto mb-4 h-8 w-8 animate-spin rounded-full border-4 border-blue-500 border-t-transparent" />
           <p>Loading security dashboard...</p>
         </div>
       </div>
@@ -202,38 +235,22 @@ const SecurityComplianceContent: React.FC = () => {
   }
 
   return (
-      <div className="p-6 space-y-6">
-      {/* Header */}
+    <div className="space-y-6 p-6">
       <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
         <div>
-          <h1 className="text-3xl font-bold">Security & Compliance</h1>
+          <h1 className="text-3xl font-bold">Security &amp; Compliance</h1>
           <p className="text-muted-foreground">Monitor security posture and compliance status</p>
         </div>
         <div className="flex flex-wrap items-center gap-4">
           <div className="flex items-center gap-2">
-            <Switch
-              checked={autoRefresh}
-              onCheckedChange={setAutoRefresh}
-              id="auto-refresh"
-            />
+            <Switch checked={autoRefresh} onCheckedChange={setAutoRefresh} id="auto-refresh" />
             <Label htmlFor="auto-refresh">Auto-refresh</Label>
           </div>
-          <Select value={selectedTimeRange} onValueChange={setSelectedTimeRange}>
-            <SelectTrigger className="w-32">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="1h">Last Hour</SelectItem>
-              <SelectItem value="24h">Last 24 Hours</SelectItem>
-              <SelectItem value="7d">Last 7 Days</SelectItem>
-              <SelectItem value="30d">Last 30 Days</SelectItem>
-            </SelectContent>
-          </Select>
           <Button
             disabled={!securityCapabilities.exportSecurityReports}
             onClick={() => handleExportReport('security')}
           >
-            <Download className="h-4 w-4 mr-2" />
+            <Download className="mr-2 h-4 w-4" />
             {securityCapabilities.exportSecurityReports ? 'Export Report' : 'Export Unavailable'}
           </Button>
         </div>
@@ -256,13 +273,13 @@ const SecurityComplianceContent: React.FC = () => {
           <AlertCircle className="h-4 w-4" />
           <AlertTitle>Some actions are unavailable</AlertTitle>
           <AlertDescription>
-            Vulnerability remediation, security configuration, and security health checks remain deferred on the canonical server.
+            Vulnerability remediation, security configuration, and security health checks remain
+            deferred on the canonical server.
           </AlertDescription>
         </Alert>
       )}
 
-      {/* Security Score Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
         <Card>
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
             <CardTitle className="text-sm font-medium">Security Score</CardTitle>
@@ -270,10 +287,11 @@ const SecurityComplianceContent: React.FC = () => {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">{chartData.securityScore}%</div>
-            <Progress value={chartData.securityScore} className="mt-2" />
-            <p className="text-xs text-muted-foreground mt-2">
-              <TrendingUp className="h-3 w-3 inline mr-1 text-green-500" />
-              +5% from last week
+            <Progress value={chartData.securityScore} className="mt-2" aria-label="Security score" />
+            <p className="mt-2 text-xs text-muted-foreground">
+              {metrics
+                ? `Derived from ${vulnerabilityTotal} vulnerability findings and ${metrics.activeThreats} active threats.`
+                : 'The server has not reported security metrics yet.'}
             </p>
           </CardContent>
         </Card>
@@ -285,8 +303,8 @@ const SecurityComplianceContent: React.FC = () => {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">{chartData.complianceScore}%</div>
-            <Progress value={chartData.complianceScore} className="mt-2" />
-            <p className="text-xs text-muted-foreground mt-2">
+            <Progress value={chartData.complianceScore} className="mt-2" aria-label="Compliance score" />
+            <p className="mt-2 text-xs text-muted-foreground">
               {complianceRequirements.length > 0
                 ? `${complianceRequirements.filter((requirement) => requirement.status === 'compliant').length} of ${complianceRequirements.length} requirements met`
                 : 'No compliance requirements reported'}
@@ -301,8 +319,14 @@ const SecurityComplianceContent: React.FC = () => {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">{metrics?.activeThreats ?? 0}</div>
-            <div className="flex gap-2 mt-2">
-              <Badge variant={(metrics?.threatLevel === 'critical' || metrics?.threatLevel === 'high') ? 'destructive' : 'secondary'}>
+            <div className="mt-2 flex gap-2">
+              <Badge
+                variant={
+                  metrics?.threatLevel === 'critical' || metrics?.threatLevel === 'high'
+                    ? 'destructive'
+                    : 'secondary'
+                }
+              >
                 {(metrics?.threatLevel || 'low').toUpperCase()}
               </Badge>
               <Badge variant="secondary">{metrics?.blockedThreats ?? 0} Blocked</Badge>
@@ -317,227 +341,215 @@ const SecurityComplianceContent: React.FC = () => {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">
-              {vulnerabilityScans[0]?.endTime ? formatDate(vulnerabilityScans[0].endTime) : 'No scans'}
+              {vulnerabilityScans[0]?.endTime
+                ? formatTimestamp(vulnerabilityScans[0].endTime)
+                : 'No scans'}
             </div>
-            <p className="text-xs text-muted-foreground mt-2">
-              {vulnerabilityScans.length > 0 ? `${vulnerabilityScans.length} scan records available` : 'No completed scan history reported'}
+            <p className="mt-2 text-xs text-muted-foreground">
+              {vulnerabilityScans.length > 0
+                ? `${vulnerabilityScans.length} scan records available`
+                : 'No completed scan history reported'}
             </p>
-            <Button size="sm" variant="outline" className="mt-2 w-full" onClick={() => handleRunScan('full')}>
-              <RefreshCw className="h-3 w-3 mr-1" />
+            <Button
+              size="sm"
+              variant="outline"
+              className="mt-2 w-full"
+              onClick={() => handleRunScan('full')}
+            >
+              <RefreshCw className="mr-1 h-3 w-3" />
               Run Now
             </Button>
           </CardContent>
         </Card>
       </div>
 
-      {/* Main Tabs */}
       <Tabs defaultValue="overview" className="space-y-4">
-        <TabsList className="grid w-full grid-cols-6">
+        <TabsList className="grid w-full grid-cols-2 sm:grid-cols-4 lg:grid-cols-7">
           <TabsTrigger value="overview">Overview</TabsTrigger>
           <TabsTrigger value="events">Security Events</TabsTrigger>
           <TabsTrigger value="compliance">Compliance</TabsTrigger>
           <TabsTrigger value="vulnerabilities">Vulnerabilities</TabsTrigger>
+          <TabsTrigger value="incidents">Incidents</TabsTrigger>
           <TabsTrigger value="access">Access Control</TabsTrigger>
           <TabsTrigger value="audit">Audit Logs</TabsTrigger>
         </TabsList>
 
         <TabsContent value="overview" className="space-y-4">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {/* Security Posture Radar */}
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <Card>
               <CardHeader>
                 <CardTitle>Security Posture</CardTitle>
-                <CardDescription>Overall security metrics assessment</CardDescription>
+                <CardDescription>
+                  Axes derived from compliance, vulnerabilities and reported events
+                </CardDescription>
               </CardHeader>
               <CardContent>
-                <ResponsiveContainer width="100%" height={300}>
-                  <RadarChart data={securityPosture}>
-                    <PolarGrid />
-                    <PolarAngleAxis dataKey="metric" />
-                    <PolarRadiusAxis angle={90} domain={[0, 100]} />
-                    <Radar name="Score" dataKey="score" stroke="#8b5cf6" fill="#8b5cf6" fillOpacity={0.6} />
-                    <Tooltip />
-                  </RadarChart>
-                </ResponsiveContainer>
+                {securityPosture.length === 0 ? (
+                  <div className="flex h-[300px] items-center justify-center rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
+                    The server has not reported enough data to score any posture axis yet.
+                  </div>
+                ) : (
+                  <ResponsiveContainer width="100%" height={300}>
+                    <RadarChart data={securityPosture}>
+                      <PolarGrid />
+                      <PolarAngleAxis dataKey="metric" />
+                      <PolarRadiusAxis angle={90} domain={[0, 100]} />
+                      <Radar
+                        name="Score"
+                        dataKey="score"
+                        stroke="#8b5cf6"
+                        fill="#8b5cf6"
+                        fillOpacity={0.6}
+                      />
+                      <Tooltip />
+                    </RadarChart>
+                  </ResponsiveContainer>
+                )}
               </CardContent>
             </Card>
 
-            {/* Threat Trends */}
             <Card>
               <CardHeader>
                 <CardTitle>Threat Activity</CardTitle>
                 <CardDescription>Detected vs blocked threats over time</CardDescription>
               </CardHeader>
               <CardContent>
-                <ResponsiveContainer width="100%" height={300}>
-                  <AreaChart data={chartData.threatTrends}>
-                    <CartesianGrid strokeDasharray="3 3" />
-                    <XAxis dataKey="time" />
-                    <YAxis />
-                    <Tooltip />
-                    <Legend />
-                    <Area type="monotone" dataKey="threats" stackId="1" stroke="#ef4444" fill="#ef4444" fillOpacity={0.6} />
-                    <Area type="monotone" dataKey="blocked" stackId="2" stroke="#22c55e" fill="#22c55e" fillOpacity={0.6} />
-                  </AreaChart>
-                </ResponsiveContainer>
+                {chartData.threatTrends.length === 0 ? (
+                  <div className="flex h-[300px] items-center justify-center rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
+                    The server does not report threat trend samples yet.
+                  </div>
+                ) : (
+                  <ResponsiveContainer width="100%" height={300}>
+                    <AreaChart data={chartData.threatTrends}>
+                      <CartesianGrid strokeDasharray="3 3" />
+                      <XAxis dataKey="time" />
+                      <YAxis />
+                      <Tooltip />
+                      <Legend />
+                      <Area
+                        type="monotone"
+                        dataKey="threats"
+                        stackId="1"
+                        stroke="#ef4444"
+                        fill="#ef4444"
+                        fillOpacity={0.6}
+                      />
+                      <Area
+                        type="monotone"
+                        dataKey="blocked"
+                        stackId="2"
+                        stroke="#22c55e"
+                        fill="#22c55e"
+                        fillOpacity={0.6}
+                      />
+                    </AreaChart>
+                  </ResponsiveContainer>
+                )}
               </CardContent>
             </Card>
 
-            {/* Vulnerability Distribution */}
             <Card>
               <CardHeader>
                 <CardTitle>Vulnerability Distribution</CardTitle>
                 <CardDescription>Current vulnerability findings by severity</CardDescription>
               </CardHeader>
               <CardContent>
-                <ResponsiveContainer width="100%" height={300}>
-                  <PieChart>
-                    <Pie
-                      data={chartData.vulnerabilityDistribution}
-                      cx="50%"
-                      cy="50%"
-                      labelLine={false}
-                      label={(entry) => `${entry.name}: ${entry.value}`}
-                      outerRadius={80}
-                      fill="#8884d8"
-                      dataKey="value"
-                    >
-                      {chartData.vulnerabilityDistribution.map((entry, index) => (
-                        <Cell key={`cell-${index}`} fill={entry.color} />
-                      ))}
-                    </Pie>
-                    <Tooltip />
-                  </PieChart>
-                </ResponsiveContainer>
+                {vulnerabilityTotal === 0 ? (
+                  <div className="flex h-[300px] items-center justify-center rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
+                    The server reports no open vulnerability findings.
+                  </div>
+                ) : (
+                  <ResponsiveContainer width="100%" height={300}>
+                    <PieChart>
+                      <Pie
+                        data={chartData.vulnerabilityDistribution}
+                        cx="50%"
+                        cy="50%"
+                        labelLine={false}
+                        label={(entry) => `${entry.name}: ${entry.value}`}
+                        outerRadius={80}
+                        fill="#8884d8"
+                        dataKey="value"
+                      >
+                        {chartData.vulnerabilityDistribution.map((entry) => (
+                          <Cell key={entry.name} fill={entry.color} />
+                        ))}
+                      </Pie>
+                      <Tooltip />
+                    </PieChart>
+                  </ResponsiveContainer>
+                )}
               </CardContent>
             </Card>
 
-            {/* Compliance by Category */}
             <Card>
               <CardHeader>
                 <CardTitle>Compliance Status</CardTitle>
                 <CardDescription>Requirements met by category</CardDescription>
               </CardHeader>
               <CardContent>
-                <ResponsiveContainer width="100%" height={300}>
-                  <BarChart data={complianceByCategory}>
-                    <CartesianGrid strokeDasharray="3 3" />
-                    <XAxis dataKey="category" angle={-45} textAnchor="end" height={80} />
-                    <YAxis />
-                    <Tooltip />
-                    <Legend />
-                    <Bar dataKey="compliant" fill="#22c55e" />
-                    <Bar dataKey="total" fill="#e5e7eb" />
-                  </BarChart>
-                </ResponsiveContainer>
+                {complianceByCategory.length === 0 ? (
+                  <div className="flex h-[300px] items-center justify-center rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
+                    The server reports no compliance frameworks to chart.
+                  </div>
+                ) : (
+                  <ResponsiveContainer width="100%" height={300}>
+                    <BarChart data={complianceByCategory}>
+                      <CartesianGrid strokeDasharray="3 3" />
+                      <XAxis dataKey="category" angle={-45} textAnchor="end" height={80} />
+                      <YAxis />
+                      <Tooltip />
+                      <Legend />
+                      <Bar dataKey="compliant" fill="#22c55e" />
+                      <Bar dataKey="total" fill="#e5e7eb" />
+                    </BarChart>
+                  </ResponsiveContainer>
+                )}
               </CardContent>
             </Card>
           </div>
 
-          {/* Recent Security Events */}
           <Card>
             <CardHeader>
               <CardTitle>Recent Security Events</CardTitle>
               <CardDescription>Latest security-related activities</CardDescription>
             </CardHeader>
             <CardContent>
-              <ScrollArea className="h-[300px]">
-                <div className="space-y-4">
-                  {securityEvents.slice(0, 5).map((event) => (
-                    <div key={event.id} className="flex items-start space-x-4 p-4 rounded-lg border">
-                      <div className="mt-1">{getStatusIcon(event.result)}</div>
-                      <div className="flex-1 space-y-1">
-                        <div className="flex items-center justify-between">
-                          <p className="text-sm font-medium">{event.action}</p>
-                          <Badge className={getSeverityColor(event.severity)}>
-                            {event.severity}
-                          </Badge>
-                        </div>
-                        <p className="text-sm text-muted-foreground">{event.details}</p>
-                        <div className="flex items-center gap-4 text-xs text-muted-foreground">
-                          <span>{formatDate(event.timestamp)}</span>
-                          {event.user && <span>User: {event.user}</span>}
-                          {event.ip && <span>IP: {event.ip}</span>}
+              {securityEvents.length === 0 ? (
+                <div className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
+                  The server has not reported any security events yet.
+                </div>
+              ) : (
+                <ScrollArea className="h-[300px]">
+                  <div className="space-y-4">
+                    {securityEvents.slice(0, 5).map((event) => (
+                      <div key={event.id} className="flex items-start space-x-4 rounded-lg border p-4">
+                        <div className="flex-1 space-y-1">
+                          <div className="flex items-center justify-between">
+                            <p className="text-sm font-medium">{event.action}</p>
+                            <Badge className={severityClass(event.severity)}>{event.severity}</Badge>
+                          </div>
+                          <p className="text-sm text-muted-foreground">{event.details}</p>
+                          <div className="flex items-center gap-4 text-xs text-muted-foreground">
+                            <span>{formatTimestamp(event.timestamp)}</span>
+                            {event.user && <span>User: {event.user}</span>}
+                            {event.ip && <span>IP: {event.ip}</span>}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  ))}
-                </div>
-              </ScrollArea>
+                    ))}
+                  </div>
+                </ScrollArea>
+              )}
             </CardContent>
           </Card>
         </TabsContent>
 
         <TabsContent value="events" className="space-y-4">
-          {/* Security Events Filter */}
-          <Card>
-            <CardHeader>
-              <CardTitle>Security Events</CardTitle>
-              <CardDescription>Monitor and investigate security events</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <div className="flex gap-4 mb-4">
-                <div className="flex-1">
-                  <Input
-                    placeholder="Search events..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    className="w-full"
-                  />
-                </div>
-                <Select value={filterSeverity} onValueChange={setFilterSeverity}>
-                  <SelectTrigger className="w-40">
-                    <SelectValue placeholder="Severity" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="all">All Severities</SelectItem>
-                    <SelectItem value="critical">Critical</SelectItem>
-                    <SelectItem value="high">High</SelectItem>
-                    <SelectItem value="medium">Medium</SelectItem>
-                    <SelectItem value="low">Low</SelectItem>
-                    <SelectItem value="info">Info</SelectItem>
-                  </SelectContent>
-                </Select>
-                <Button variant="outline">
-                  <Filter className="h-4 w-4 mr-2" />
-                  More Filters
-                </Button>
-              </div>
-
-              <ScrollArea className="h-[500px]">
-                <div className="space-y-2">
-                  {securityEvents.map((event) => (
-                    <div key={event.id} className="p-4 border rounded-lg hover:bg-accent/50 transition-colors">
-                      <div className="flex items-start justify-between">
-                        <div className="space-y-1">
-                          <div className="flex items-center gap-2">
-                            {getStatusIcon(event.result)}
-                            <span className="font-medium">{event.action}</span>
-                            <Badge className={getSeverityColor(event.severity)}>
-                              {event.severity}
-                            </Badge>
-                            <Badge variant="outline">{event.type}</Badge>
-                          </div>
-                          <p className="text-sm text-muted-foreground">{event.details}</p>
-                          <div className="flex items-center gap-4 text-xs text-muted-foreground">
-                            <span>{formatDate(event.timestamp)}</span>
-                            <span>Source: {event.source}</span>
-                            {event.user && <span>User: {event.user}</span>}
-                            {event.resource && <span>Resource: {event.resource}</span>}
-                            {event.ip && <span>IP: {event.ip}</span>}
-                            {event.location && <span>Location: {event.location}</span>}
-                          </div>
-                        </div>
-                        <Button size="sm" variant="ghost">
-                          <Eye className="h-4 w-4" />
-                        </Button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </ScrollArea>
-            </CardContent>
-          </Card>
+          <SecurityEventsPanel
+            events={securityEvents}
+            onAcknowledge={acknowledgeEvent}
+          />
         </TabsContent>
 
         <TabsContent value="compliance" className="space-y-4">
@@ -547,176 +559,235 @@ const SecurityComplianceContent: React.FC = () => {
               <CardDescription>Track and manage compliance with security standards</CardDescription>
             </CardHeader>
             <CardContent>
-              <div className="space-y-4">
-                {complianceRequirements.map((req) => (
-                  <div key={req.id} className="p-4 border rounded-lg">
-                    <div className="flex items-start justify-between">
-                      <div className="space-y-1 flex-1">
-                        <div className="flex items-center gap-2">
-                          {getStatusIcon(req.status)}
-                          <span className="font-medium">{req.name}</span>
-                          <Badge className={getSeverityColor(req.severity)}>
-                            {req.severity}
-                          </Badge>
-                          <Badge variant={req.status === 'compliant' ? 'default' : 'destructive'}>
-                            {req.status}
-                          </Badge>
-                        </div>
-                        <p className="text-sm text-muted-foreground">{req.description}</p>
-                        <div className="text-xs text-muted-foreground">
-                          Category: {req.category} | Last checked: {formatDate(req.lastChecked)}
-                        </div>
-                        {req.remediationSteps && (
-                          <Alert className="mt-2">
-                            <AlertTriangle className="h-4 w-4" />
-                            <AlertTitle>Remediation Required</AlertTitle>
-                            <AlertDescription>
-                              <ul className="list-disc list-inside mt-2">
-                                {req.remediationSteps.map((step, idx) => (
-                                  <li key={idx}>{step}</li>
-                                ))}
-                              </ul>
-                            </AlertDescription>
-                          </Alert>
-                        )}
-                        {req.evidence && (
-                          <div className="flex gap-2 mt-2">
-                            {req.evidence.map((file, idx) => (
-                              <Badge key={idx} variant="secondary">
-                                <FileText className="h-3 w-3 mr-1" />
-                                {file}
-                              </Badge>
-                            ))}
+              {complianceRequirements.length === 0 ? (
+                <div className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
+                  The server reports no compliance requirements.
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {complianceRequirements.map((req) => (
+                    <div key={req.id} className="rounded-lg border p-4">
+                      <div className="flex items-start justify-between">
+                        <div className="flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-medium">{req.name}</span>
+                            <Badge className={severityClass(req.severity)}>{req.severity}</Badge>
+                            <Badge variant={req.status === 'compliant' ? 'default' : 'destructive'}>
+                              {req.status}
+                            </Badge>
                           </div>
-                        )}
-                      </div>
-                      <div className="flex gap-2">
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={!securityCapabilities.triggerComplianceChecks}
-                          onClick={() => triggerComplianceCheck(req.id)}
-                        >
-                          <RefreshCw className="h-4 w-4 mr-1" />
-                          {securityCapabilities.triggerComplianceChecks ? 'Recheck' : 'Recheck Unavailable'}
-                        </Button>
-                        <Button size="sm" variant="outline">
-                          <FileText className="h-4 w-4 mr-1" />
-                          View Details
-                        </Button>
+                          <p className="text-sm text-muted-foreground">{req.description}</p>
+                          <div className="text-xs text-muted-foreground">
+                            Category: {req.category} | Last checked: {formatTimestamp(req.lastChecked)}
+                          </div>
+                          {req.remediationSteps && (
+                            <Alert className="mt-2">
+                              <AlertTriangle className="h-4 w-4" />
+                              <AlertTitle>Remediation Required</AlertTitle>
+                              <AlertDescription>
+                                <ul className="mt-2 list-inside list-disc">
+                                  {req.remediationSteps.map((step, idx) => (
+                                    <li key={idx}>{step}</li>
+                                  ))}
+                                </ul>
+                              </AlertDescription>
+                            </Alert>
+                          )}
+                          {req.evidence && (
+                            <div className="mt-2 flex gap-2">
+                              {req.evidence.map((file, idx) => (
+                                <Badge key={idx} variant="secondary">
+                                  <FileText className="mr-1 h-3 w-3" />
+                                  {file}
+                                </Badge>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex gap-2">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={!securityCapabilities.triggerComplianceChecks}
+                            onClick={() => triggerComplianceCheck(req.id)}
+                          >
+                            <RefreshCw className="mr-1 h-4 w-4" />
+                            {securityCapabilities.triggerComplianceChecks
+                              ? 'Recheck'
+                              : 'Recheck Unavailable'}
+                          </Button>
+                          <Button size="sm" variant="outline" onClick={() => setDetailRequirement(req)}>
+                            <FileText className="mr-1 h-4 w-4" />
+                            View Details
+                          </Button>
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </CardContent>
           </Card>
         </TabsContent>
 
         <TabsContent value="vulnerabilities" className="space-y-4">
-          {/* Vulnerability Scan Controls */}
           <Card>
             <CardHeader>
               <CardTitle>Vulnerability Management</CardTitle>
-              <CardDescription>Scan and remediate security vulnerabilities</CardDescription>
+              <CardDescription>Scan and review security vulnerabilities</CardDescription>
             </CardHeader>
             <CardContent>
-              <div className="flex gap-4 mb-6">
+              <div className="mb-6 flex flex-wrap gap-4">
                 <Button onClick={() => handleRunScan('network')}>
-                  <Zap className="h-4 w-4 mr-2" />
+                  <Zap className="mr-2 h-4 w-4" />
                   Network Scan
                 </Button>
                 <Button onClick={() => handleRunScan('application')}>
-                  <Zap className="h-4 w-4 mr-2" />
+                  <Zap className="mr-2 h-4 w-4" />
                   Application Scan
                 </Button>
                 <Button onClick={() => handleRunScan('container')}>
-                  <Zap className="h-4 w-4 mr-2" />
+                  <Zap className="mr-2 h-4 w-4" />
                   Container Scan
                 </Button>
                 <Button onClick={() => handleRunScan('infrastructure')}>
-                  <Zap className="h-4 w-4 mr-2" />
+                  <Zap className="mr-2 h-4 w-4" />
                   Infrastructure Scan
                 </Button>
               </div>
 
-              {/* Scan Results */}
+              {activeScan && (
+                <div className="mb-4 rounded-lg border p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="font-medium">Scan {activeScan.scanId}</h4>
+                      <p className="text-sm text-muted-foreground">
+                        Live read-back of the scan the server started.
+                      </p>
+                    </div>
+                    <Badge variant={activeScan.status === 'completed' ? 'default' : 'secondary'}>
+                      {activeScan.status}
+                    </Badge>
+                  </div>
+                  {activeScan.error && (
+                    <Alert variant="destructive" className="mt-3">
+                      <AlertTriangle className="h-4 w-4" />
+                      <AlertTitle>Scan failed</AlertTitle>
+                      <AlertDescription>{activeScan.error}</AlertDescription>
+                    </Alert>
+                  )}
+                  {activeScan.status !== 'failed' && activeScan.findings.length === 0 && (
+                    <p className="mt-3 text-sm text-muted-foreground">
+                      {activeScan.status === 'completed'
+                        ? 'The scan completed with no findings.'
+                        : 'Waiting for the scan result...'}
+                    </p>
+                  )}
+                  {activeScan.findings.length > 0 && (
+                    <div className="mt-3 space-y-2">
+                      <p className="text-sm font-medium">Findings</p>
+                      {activeScan.findings.map((finding) => (
+                        <div key={finding.id} className="rounded-lg bg-accent/50 p-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-sm font-medium">{finding.title}</span>
+                            {finding.cve && <Badge variant="outline">{finding.cve}</Badge>}
+                            <Badge className={severityClass(finding.severity)}>
+                              {finding.severity}
+                            </Badge>
+                            {finding.exploitable && <Badge variant="destructive">Exploitable</Badge>}
+                          </div>
+                          <p className="text-xs text-muted-foreground">{finding.description}</p>
+                          <p className="text-xs">Component: {finding.component}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="space-y-4">
-                {vulnerabilityScans.map((scan) => (
-                  <div key={scan.id} className="border rounded-lg p-4">
-                    <div className="flex items-center justify-between mb-4">
-                      <div>
-                        <h4 className="font-medium">{scan.target}</h4>
-                        <p className="text-sm text-muted-foreground">
-                          Type: {scan.type} | Status: {scan.status} | Started: {formatDate(scan.startTime)}
-                        </p>
+                {vulnerabilityScans.length === 0 ? (
+                  <div className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
+                    The server has no completed vulnerability scans. Start one above to read its findings.
+                  </div>
+                ) : (
+                  vulnerabilityScans.map((scan) => (
+                    <div key={scan.id} className="rounded-lg border p-4">
+                      <div className="mb-4 flex items-center justify-between">
+                        <div>
+                          <h4 className="font-medium">{scan.target}</h4>
+                          <p className="text-sm text-muted-foreground">
+                            Type: {scan.type} | Status: {scan.status} | Started:{' '}
+                            {formatTimestamp(scan.startTime)}
+                          </p>
+                        </div>
+                        <Badge variant={scan.status === 'completed' ? 'default' : 'secondary'}>
+                          {scan.status}
+                        </Badge>
                       </div>
-                      <Badge variant={scan.status === 'completed' ? 'default' : 'secondary'}>
-                        {scan.status}
-                      </Badge>
-                    </div>
 
-                    <div className="grid grid-cols-5 gap-2 mb-4">
-                      <div className="text-center p-2 rounded bg-red-100">
-                        <div className="text-2xl font-bold text-red-600">{scan.vulnerabilities.critical}</div>
-                        <div className="text-xs text-red-600">Critical</div>
-                      </div>
-                      <div className="text-center p-2 rounded bg-orange-100">
-                        <div className="text-2xl font-bold text-orange-600">{scan.vulnerabilities.high}</div>
-                        <div className="text-xs text-orange-600">High</div>
-                      </div>
-                      <div className="text-center p-2 rounded bg-yellow-100">
-                        <div className="text-2xl font-bold text-yellow-600">{scan.vulnerabilities.medium}</div>
-                        <div className="text-xs text-yellow-600">Medium</div>
-                      </div>
-                      <div className="text-center p-2 rounded bg-green-100">
-                        <div className="text-2xl font-bold text-green-600">{scan.vulnerabilities.low}</div>
-                        <div className="text-xs text-green-600">Low</div>
-                      </div>
-                      <div className="text-center p-2 rounded bg-blue-100">
-                        <div className="text-2xl font-bold text-blue-600">{scan.vulnerabilities.info}</div>
-                        <div className="text-xs text-blue-600">Info</div>
-                      </div>
-                    </div>
-
-                    {scan.findings && scan.findings.length > 0 && (
-                      <div className="space-y-2">
-                        <h5 className="text-sm font-medium">Top Findings:</h5>
-                        {scan.findings.slice(0, 3).map((finding) => (
-                          <div key={finding.id} className="p-3 bg-accent/50 rounded-lg">
-                            <div className="flex items-start justify-between">
-                              <div className="space-y-1">
-                                <div className="flex items-center gap-2">
-                                  <span className="font-medium text-sm">{finding.title}</span>
-                                  {finding.cve && <Badge variant="outline">{finding.cve}</Badge>}
-                                  <Badge className={getSeverityColor(finding.severity)}>
-                                    {finding.severity}
-                                  </Badge>
-                                  {finding.exploitable && (
-                                    <Badge variant="destructive">Exploitable</Badge>
-                                  )}
-                                </div>
-                                <p className="text-xs text-muted-foreground">{finding.description}</p>
-                                <p className="text-xs">Component: {finding.component}</p>
-                              </div>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                disabled={!securityCapabilities.remediateFindings}
-                                onClick={() => handleRemediateVulnerability(finding)}
-                              >
-                                {securityCapabilities.remediateFindings ? 'Remediate' : 'Remediation Unavailable'}
-                              </Button>
-                            </div>
+                      <div className="mb-4 grid grid-cols-5 gap-2">
+                        {(
+                          [
+                            ['Critical', scan.vulnerabilities.critical, 'bg-red-100 text-red-600'],
+                            ['High', scan.vulnerabilities.high, 'bg-orange-100 text-orange-600'],
+                            ['Medium', scan.vulnerabilities.medium, 'bg-yellow-100 text-yellow-600'],
+                            ['Low', scan.vulnerabilities.low, 'bg-green-100 text-green-600'],
+                            ['Info', scan.vulnerabilities.info, 'bg-blue-100 text-blue-600'],
+                          ] as const
+                        ).map(([label, value, classes]) => (
+                          <div key={label} className={`rounded p-2 text-center ${classes}`}>
+                            <div className="text-2xl font-bold">{value}</div>
+                            <div className="text-xs">{label}</div>
                           </div>
                         ))}
                       </div>
-                    )}
-                  </div>
-                ))}
+
+                      {scan.findings && scan.findings.length > 0 && (
+                        <div className="space-y-2">
+                          <p className="text-sm font-medium">Top Findings:</p>
+                          {scan.findings.slice(0, 3).map((finding) => (
+                            <div key={finding.id} className="rounded-lg bg-accent/50 p-3">
+                              <div className="flex items-start justify-between">
+                                <div className="space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-sm font-medium">{finding.title}</span>
+                                    {finding.cve && <Badge variant="outline">{finding.cve}</Badge>}
+                                    <Badge className={severityClass(finding.severity)}>
+                                      {finding.severity}
+                                    </Badge>
+                                    {finding.exploitable && (
+                                      <Badge variant="destructive">Exploitable</Badge>
+                                    )}
+                                  </div>
+                                  <p className="text-xs text-muted-foreground">{finding.description}</p>
+                                  <p className="text-xs">Component: {finding.component}</p>
+                                </div>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={!securityCapabilities.remediateFindings}
+                                  onClick={() => handleRemediateVulnerability(finding)}
+                                >
+                                  {securityCapabilities.remediateFindings
+                                    ? 'Remediate'
+                                    : 'Remediation Unavailable'}
+                                </Button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
               </div>
             </CardContent>
           </Card>
+        </TabsContent>
+
+        <TabsContent value="incidents" className="space-y-4">
+          <IncidentsPanel />
         </TabsContent>
 
         <TabsContent value="access" className="space-y-4">
@@ -726,57 +797,104 @@ const SecurityComplianceContent: React.FC = () => {
               <CardDescription>Manage resource access and permissions</CardDescription>
             </CardHeader>
             <CardContent>
-              <div className="space-y-4">
-                <Alert>
-                  <AlertTriangle className="h-4 w-4" />
-                  <AlertTitle>Access-control management unavailable</AlertTitle>
-                  <AlertDescription>
-                    The current backend exposes RBAC metadata but does not provide the access-control policy management endpoints this view expects.
-                  </AlertDescription>
-                </Alert>
-              </div>
+              <Alert>
+                <AlertTriangle className="h-4 w-4" />
+                <AlertTitle>Access-control policy management unavailable</AlertTitle>
+                <AlertDescription>
+                  The current backend exposes RBAC metadata but does not provide the
+                  access-control policy management endpoints this view expects. Role and
+                  permission administration below uses the live RBAC routes.
+                </AlertDescription>
+              </Alert>
             </CardContent>
           </Card>
+          <RoleEditorPanel />
         </TabsContent>
 
         <TabsContent value="audit" className="space-y-4">
-          <Card>
-            <CardHeader>
-              <CardTitle>Audit Logs</CardTitle>
-              <CardDescription>Comprehensive audit trail of all system activities</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <div className="flex gap-4 mb-4">
-                <Input
-                  placeholder="Search audit logs..."
-                  className="flex-1"
-                />
-                <Button variant="outline">
-                  <Filter className="h-4 w-4 mr-2" />
-                  Advanced Search
-                </Button>
-                <Button
-                  variant="outline"
-                  disabled={!securityCapabilities.exportSecurityReports}
-                  onClick={() => handleExportReport('audit')}
-                >
-                  <Download className="h-4 w-4 mr-2" />
-                  {securityCapabilities.exportSecurityReports ? 'Export Logs' : 'Export Unavailable'}
-                </Button>
-              </div>
-
-              <ScrollArea className="h-[500px]">
-                <div className="space-y-2">
-                  {/* Audit log entries would be displayed here */}
-                  <div className="text-center text-muted-foreground py-8">
-                    Audit logs will be displayed here
-                  </div>
-                </div>
-              </ScrollArea>
-            </CardContent>
-          </Card>
+          <AuditLogsPanel
+            onExport={() => handleExportReport('audit')}
+            exportEnabled={securityCapabilities.exportSecurityReports}
+          />
         </TabsContent>
       </Tabs>
+
+      <Dialog
+        open={detailRequirement !== null}
+        onOpenChange={(open) => !open && setDetailRequirement(null)}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Compliance requirement detail</DialogTitle>
+            <DialogDescription>
+              {detailRequirement ? detailRequirement.name : ''}
+            </DialogDescription>
+          </DialogHeader>
+          {detailRequirement && (
+            <div className="space-y-4">
+              <dl className="grid grid-cols-1 gap-2 text-sm sm:grid-cols-2">
+                <div>
+                  <dt className="text-muted-foreground">Category</dt>
+                  <dd className="font-medium">{detailRequirement.category}</dd>
+                </div>
+                <div>
+                  <dt className="text-muted-foreground">Status</dt>
+                  <dd className="font-medium">{detailRequirement.status}</dd>
+                </div>
+                <div>
+                  <dt className="text-muted-foreground">Severity</dt>
+                  <dd>
+                    <Badge className={severityClass(detailRequirement.severity)}>
+                      {detailRequirement.severity}
+                    </Badge>
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-muted-foreground">Last checked</dt>
+                  <dd className="font-medium">{formatTimestamp(detailRequirement.lastChecked)}</dd>
+                </div>
+                {detailRequirement.nextCheck && (
+                  <div>
+                    <dt className="text-muted-foreground">Next check</dt>
+                    <dd className="font-medium">{formatTimestamp(detailRequirement.nextCheck)}</dd>
+                  </div>
+                )}
+              </dl>
+              <div>
+                <p className="text-sm text-muted-foreground">Description</p>
+                <p className="mt-1 text-sm">{detailRequirement.description}</p>
+              </div>
+              {detailRequirement.remediationSteps && (
+                <div>
+                  <p className="text-sm text-muted-foreground">Remediation steps</p>
+                  <ul className="mt-1 list-inside list-disc text-sm">
+                    {detailRequirement.remediationSteps.map((step, idx) => (
+                      <li key={idx}>{step}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {detailRequirement.evidence && detailRequirement.evidence.length > 0 && (
+                <div>
+                  <p className="text-sm text-muted-foreground">Evidence</p>
+                  <div className="mt-1 flex flex-wrap gap-2">
+                    {detailRequirement.evidence.map((file, idx) => (
+                      <Badge key={idx} variant="secondary">
+                        {file}
+                      </Badge>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div className="flex justify-end">
+                <Button variant="outline" onClick={() => setDetailRequirement(null)}>
+                  Close
+                </Button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 };
@@ -790,7 +908,7 @@ const SecurityComplianceDashboard: React.FC = () => {
 
   if (isAdmin === undefined) {
     return (
-      <div className="flex items-center justify-center h-96" role="status">
+      <div className="flex h-96 items-center justify-center" role="status">
         <p className="text-muted-foreground">Loading security dashboard...</p>
       </div>
     );
@@ -798,9 +916,9 @@ const SecurityComplianceDashboard: React.FC = () => {
 
   if (!isAdmin) {
     return (
-      <div className="p-6 space-y-6">
+      <div className="space-y-6 p-6">
         <div>
-          <h1 className="text-3xl font-bold">Security & Compliance</h1>
+          <h1 className="text-3xl font-bold">Security &amp; Compliance</h1>
           <p className="text-muted-foreground">Monitor security posture and compliance status</p>
         </div>
         <Card className="max-w-2xl">

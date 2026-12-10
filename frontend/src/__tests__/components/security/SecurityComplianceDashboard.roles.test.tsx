@@ -23,6 +23,12 @@ jest.mock('@/components/ui/use-toast', () => {
   return { useToast: () => ({ toast }) };
 });
 
+// No sockets in jsdom; the live security channel is not what these tests cover.
+jest.mock('react-use-websocket', () => ({
+  __esModule: true,
+  default: () => ({ lastMessage: null }),
+}));
+
 // Charts need a laid-out canvas that jsdom does not have; they are not what
 // these tests cover.
 jest.mock('recharts', () => {

@@ -212,7 +212,8 @@ export function RolePermissionManager() {
           <CardHeader>
             <CardTitle>Canonical Roles</CardTitle>
             <CardDescription>
-              The release candidate only supports assigning existing roles. Custom role CRUD stays out of scope.
+              Assign roles from the canonical catalog. Custom roles are managed in the Security
+              dashboard&apos;s role editor; built-in roles are protected from deletion.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">

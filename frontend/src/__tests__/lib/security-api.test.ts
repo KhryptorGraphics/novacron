@@ -71,4 +71,72 @@ describe('securityAPI auth token handling', () => {
       }),
     );
   });
+
+  it('unwraps the incident envelope and maps its snake_case fields', async () => {
+    window.localStorage.setItem('novacron_token', 'canonical-token');
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        incidents: [
+          {
+            id: 'manual-incident-1',
+            title: 'Manual escalation',
+            description: 'Operator opened an incident',
+            status: 'open',
+            severity: 'high',
+            createdAt: '2026-12-04T09:00:00Z',
+            source_ip: '192.0.2.10',
+          },
+        ],
+        total: 1,
+      }),
+    });
+
+    await expect(securityAPI.getSecurityIncidents()).resolves.toEqual([
+      expect.objectContaining({
+        id: 'manual-incident-1',
+        status: 'open',
+        severity: 'high',
+        sourceIp: '192.0.2.10',
+      }),
+    ]);
+  });
+
+  it('maps the audit statistics wire shape', async () => {
+    window.localStorage.setItem('novacron_token', 'canonical-token');
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        total_events: 7,
+        events_by_type: { AUTH: 3, ACCESS: 4 },
+        events_by_result: { SUCCESS: 6, DENIED: 1 },
+        events_by_action: { READ: 7 },
+        overallScore: 86,
+        period: 'last_30_days',
+      }),
+    });
+
+    await expect(securityAPI.getAuditStatistics()).resolves.toEqual({
+      totalEvents: 7,
+      eventsByType: { auth: 3, access: 4 },
+      eventsByResult: { success: 6, denied: 1 },
+      eventsByAction: { read: 7 },
+      overallScore: 86,
+      period: 'last_30_days',
+    });
+  });
+
+  it('deletes a role through the live RBAC route and accepts the empty reply', async () => {
+    window.localStorage.setItem('novacron_token', 'canonical-token');
+    mockFetch.mockResolvedValueOnce({ ok: true, status: 204 });
+
+    await expect(securityAPI.deleteRole('auditor')).resolves.toBeUndefined();
+
+    expect(mockFetch).toHaveBeenCalledWith(
+      expect.stringContaining('/api/security/rbac/roles/auditor'),
+      expect.objectContaining({ method: 'DELETE' }),
+    );
+  });
 });

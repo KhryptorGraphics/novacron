@@ -163,6 +163,147 @@ export interface ComplianceByCategory {
   percentage: number;
 }
 
+export interface SecurityIncident {
+  id: string;
+  title: string;
+  description: string;
+  status: string;
+  severity: 'critical' | 'high' | 'medium' | 'low';
+  createdAt: string;
+  source?: string;
+  sourceIp?: string;
+  user?: string;
+  target?: string;
+}
+
+export interface AuditStatistics {
+  totalEvents: number;
+  eventsByType: Record<string, number>;
+  eventsByResult: Record<string, number>;
+  eventsByAction: Record<string, number>;
+  overallScore: number;
+  period: string;
+}
+
+export interface ScanReadback {
+  scanId: string;
+  status: string;
+  findings: VulnerabilityFinding[];
+  error?: string;
+}
+
+export interface SecurityPostureAxis {
+  metric: string;
+  score: number;
+  fullMark: number;
+}
+
+// Every axis is computed from data the server actually returned. An axis with
+// no underlying samples is omitted rather than filled with a plausible number.
+export function deriveSecurityPosture(
+  metrics: SecurityMetrics | null,
+  events: SecurityEvent[],
+): SecurityPostureAxis[] {
+  const axes: SecurityPostureAxis[] = [];
+  const push = (metric: string, score: number) => {
+    axes.push({ metric, score: Math.max(0, Math.min(100, Math.round(score))), fullMark: 100 });
+  };
+
+  if (metrics) {
+    push('Compliance', metrics.complianceScore);
+
+    const counts = metrics.vulnerabilityCount;
+    const penalty = counts.critical * 25 + counts.high * 10 + counts.medium * 4 + counts.low;
+    push('Vulnerabilities', 100 - penalty);
+
+    const authEvents = events.filter((event) => event.type === 'auth');
+    if (authEvents.length > 0) {
+      const successes = authEvents.filter((event) => event.result === 'success').length;
+      push('Authentication', (successes / authEvents.length) * 100);
+    }
+
+    const accessEvents = events.filter((event) => event.type === 'access');
+    if (accessEvents.length > 0) {
+      const allowed = accessEvents.filter(
+        (event) => event.result !== 'failure' && event.result !== 'blocked',
+      ).length;
+      push('Authorization', (allowed / accessEvents.length) * 100);
+    }
+
+    const threatEvents = events.filter((event) => event.type === 'threat');
+    if (threatEvents.length > 0) {
+      const contained = threatEvents.filter((event) => event.result === 'blocked').length;
+      push('Threat containment', (contained / threatEvents.length) * 100);
+    }
+  }
+
+  return axes;
+}
+
+const STREAM_EVENT_TYPES: SecurityEvent['type'][] = [
+  'auth',
+  'access',
+  'modification',
+  'anomaly',
+  'threat',
+];
+
+function normalizeStreamType(value: unknown): SecurityEvent['type'] {
+  const type = String(value || '').toLowerCase();
+  if (STREAM_EVENT_TYPES.includes(type as SecurityEvent['type'])) {
+    return type as SecurityEvent['type'];
+  }
+  if (type.includes('auth')) return 'auth';
+  if (type.includes('access') || type.includes('rbac')) return 'access';
+  if (type.includes('threat') || type.includes('scan')) return 'threat';
+  if (/(write|update|delete|create|modif)/.test(type)) return 'modification';
+  return 'anomaly';
+}
+
+function normalizeStreamResult(value: unknown): SecurityEvent['result'] {
+  switch (String(value || '').toLowerCase()) {
+    case 'success':
+      return 'success';
+    case 'failure':
+    case 'failed':
+    case 'denied':
+      return 'failure';
+    case 'blocked':
+      return 'blocked';
+    default:
+      return 'success';
+  }
+}
+
+// The security WebSocket channel sends the server's own event shape
+// ({id,type,severity,message,source,timestamp,metadata}); map it onto the
+// SecurityEvent shape the dashboard renders. Returns null for a non-event.
+export function normalizeStreamEvent(raw: unknown): SecurityEvent | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const record = raw as RawRecord;
+  const id = String(record.id || '');
+  if (!id) return null;
+
+  const message = String(record.message || record.details || record.action || record.type || '');
+  const timestamp =
+    typeof record.timestamp === 'string' ? record.timestamp : new Date().toISOString();
+
+  return {
+    id,
+    timestamp,
+    type: normalizeStreamType(record.type),
+    severity: normalizeSeverity(record.severity),
+    source: String(record.source || 'security_stream'),
+    action: String(record.action || record.type || 'security event'),
+    result: normalizeStreamResult(record.result),
+    details: message,
+    ...(typeof record.user === 'string' && record.user ? { user: record.user } : {}),
+    ...(typeof record.resource === 'string' && record.resource ? { resource: record.resource } : {}),
+    ...(typeof record.ip === 'string' && record.ip ? { ip: record.ip } : {}),
+    ...(typeof record.location === 'string' && record.location ? { location: record.location } : {}),
+  };
+}
+
 function normalizeSeverity(value: unknown): SecurityEvent['severity'] {
   switch (String(value || '').toLowerCase()) {
     case 'critical':
@@ -328,6 +469,10 @@ class SecurityAPIService {
         throw new Error(`Security request failed with status ${response.status}`);
       }
 
+      if (response.status === 204) {
+        return undefined as T;
+      }
+
       const data = await response.json();
       return data;
     } catch (error) {
@@ -446,12 +591,26 @@ class SecurityAPIService {
     return { scanId: response.scan_id };
   }
 
-  async getScanFindings(scanId: string): Promise<VulnerabilityFinding[]> {
+  // getScanResult reads back a scan that was started through startVulnerabilityScan.
+  // The server answers {scan_id, status, error, results:{findings,summary}}.
+  async getScanResult(scanId: string): Promise<ScanReadback> {
     const response = await this.request<RawRecord>(`/api/security/scan/${scanId}`);
     const findings = response.results?.findings;
-    return Array.isArray(findings)
-      ? findings.map((finding: RawRecord, index: number) => normalizeVulnerabilityFinding(finding, index))
-      : [];
+    return {
+      scanId: String(response.scan_id || scanId),
+      status: String(response.status || 'unknown'),
+      findings: Array.isArray(findings)
+        ? findings.map((finding: RawRecord, index: number) =>
+            normalizeVulnerabilityFinding(finding, index),
+          )
+        : [],
+      ...(typeof response.error === 'string' && response.error ? { error: response.error } : {}),
+    };
+  }
+
+  async getScanFindings(scanId: string): Promise<VulnerabilityFinding[]> {
+    const result = await this.getScanResult(scanId);
+    return result.findings;
   }
 
   async markFindingResolved(findingId: string): Promise<void> {
@@ -538,6 +697,39 @@ class SecurityAPIService {
     return Array.isArray(response.permissions) ? response.permissions : [];
   }
 
+  async createRole(role: SecurityRoleDefinition): Promise<SecurityRoleDefinition> {
+    return this.request<SecurityRoleDefinition>('/api/security/rbac/roles', {
+      method: 'POST',
+      body: JSON.stringify(role),
+    });
+  }
+
+  async updateRole(
+    roleId: string,
+    updates: Partial<Pick<SecurityRoleDefinition, 'name' | 'description' | 'permissions'>>,
+  ): Promise<SecurityRoleDefinition> {
+    return this.request<SecurityRoleDefinition>(
+      `/api/security/rbac/roles/${encodeURIComponent(roleId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(updates),
+      },
+    );
+  }
+
+  async deleteRole(roleId: string): Promise<void> {
+    await this.request<void>(`/api/security/rbac/roles/${encodeURIComponent(roleId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async getUserPermissions(userId: string): Promise<string[]> {
+    const response = await this.request<{ permissions: string[] }>(
+      `/api/security/rbac/user/${encodeURIComponent(userId)}/permissions`,
+    );
+    return Array.isArray(response.permissions) ? response.permissions : [];
+  }
+
   async getUserRoleAssignments(userId: string): Promise<string[]> {
     const response = await this.request<{ roles: string[] }>(`/api/security/rbac/user/${userId}/roles`);
     return Array.isArray(response.roles) ? response.roles : [];
@@ -580,6 +772,31 @@ class SecurityAPIService {
     );
   }
 
+  async getAuditStatistics(period = 'last_30_days'): Promise<AuditStatistics> {
+    const response = await this.request<RawRecord>(
+      `/api/security/audit/statistics?period=${encodeURIComponent(period)}`,
+    );
+    const countMap = (value: unknown): Record<string, number> => {
+      if (!value || typeof value !== 'object') return {};
+      const counts: Record<string, number> = {};
+      for (const [key, count] of Object.entries(value as RawRecord)) {
+        // The server keys these maps with the audit constants (SUCCESS,
+        // FAILURE, DENIED); lower-case them to match the event shape.
+        counts[key.toLowerCase()] = Number(count) || 0;
+      }
+      return counts;
+    };
+
+    return {
+      totalEvents: Number(response.total_events || 0),
+      eventsByType: countMap(response.events_by_type),
+      eventsByResult: countMap(response.events_by_result),
+      eventsByAction: countMap(response.events_by_action),
+      overallScore: Number(response.overallScore || 0),
+      period: String(response.period || period),
+    };
+  }
+
   // Security Health Check
   async performHealthCheck(): Promise<{
     overall: 'healthy' | 'warning' | 'critical';
@@ -614,15 +831,32 @@ class SecurityAPIService {
     return { incidentId: response.incidentId };
   }
 
-  async getSecurityIncidents(): Promise<Array<{
-    id: string;
-    title: string;
-    status: 'open' | 'investigating' | 'resolved' | 'closed';
-    severity: 'critical' | 'high' | 'medium' | 'low';
-    createdAt: string;
-    resolvedAt?: string;
-  }>> {
-    return this.request<any>('/api/security/incidents');
+  async getSecurityIncidents(): Promise<SecurityIncident[]> {
+    const response = await this.request<RawRecord>('/api/security/incidents');
+    const incidents = Array.isArray(response.incidents) ? response.incidents : [];
+    return incidents.map((incident: RawRecord) => {
+      const severity = String(incident.severity || '').toLowerCase();
+      return {
+        id: String(incident.id || ''),
+        title: String(incident.title || 'Security incident'),
+        description: String(incident.description || ''),
+        status: String(incident.status || 'open').toLowerCase(),
+        severity: (severity === 'critical' || severity === 'high' || severity === 'medium'
+          ? severity
+          : 'low') as SecurityIncident['severity'],
+        createdAt: String(incident.createdAt || incident.timestamp || new Date().toISOString()),
+        ...(typeof incident.source === 'string' && incident.source
+          ? { source: incident.source }
+          : {}),
+        ...(typeof incident.source_ip === 'string' && incident.source_ip
+          ? { sourceIp: incident.source_ip }
+          : {}),
+        ...(typeof incident.user === 'string' && incident.user ? { user: incident.user } : {}),
+        ...(typeof incident.target === 'string' && incident.target
+          ? { target: incident.target }
+          : {}),
+      };
+    });
   }
 
   async exportSecurityReport(kind: 'compliance' | 'audit', format: 'json' | 'csv' = 'json'): Promise<void> {
