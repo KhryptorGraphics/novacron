@@ -614,6 +614,20 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
       return;
     }
 
+    // GET /api/auth/sessions: the settings page lists the caller's sessions.
+    // A bare array is the contract shape; empty is honest for this fixture.
+    if (path === '/api/auth/sessions' && method === 'GET') {
+      await fulfillJson([]);
+      return;
+    }
+
+    // GET /api/v1/monitoring/alerts: the admin header bell counts
+    // unacknowledged alerts. A bare array is the contract shape.
+    if (path === '/api/v1/monitoring/alerts' && method === 'GET') {
+      await fulfillJson([]);
+      return;
+    }
+
     unhandledRoutes.add(`${method} ${path}`);
     await fulfillJson({ error: `Unhandled route for ${method} ${path}` }, 500);
   });
