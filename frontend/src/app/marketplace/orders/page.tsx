@@ -8,6 +8,7 @@ import { Loader2, ShoppingBag } from 'lucide-react';
 
 import AuthGuard from '@/components/auth/AuthGuard';
 import { LoadMoreButton } from '@/components/marketplace/LoadMoreButton';
+import { OrderDetailDialog } from '@/components/marketplace/OrderDetailDialog';
 import { RatingStars } from '@/components/marketplace/RatingStars';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge, type BadgeProps } from '@/components/ui/badge';
@@ -53,11 +54,12 @@ function errorText(error: unknown): string {
 type OrdersTableProps = {
   side: OrderRole;
   enabled: boolean;
+  onDetails?: (order: Order) => void;
   onCancel?: (order: Order) => void;
   onReview?: (order: Order) => void;
 };
 
-function OrdersTable({ side, enabled, onCancel, onReview }: OrdersTableProps) {
+function OrdersTable({ side, enabled, onDetails, onCancel, onReview }: OrdersTableProps) {
   const orders = useOrders(side, enabled);
   const action = useOrderAction();
   const { toast } = useToast();
@@ -117,7 +119,7 @@ function OrdersTable({ side, enabled, onCancel, onReview }: OrdersTableProps) {
             <TableHead>Status</TableHead>
             <TableHead>VM state</TableHead>
             <TableHead>Started</TableHead>
-            {buyer ? <TableHead className="text-right">Actions</TableHead> : null}
+            <TableHead className="text-right">Actions</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -141,9 +143,13 @@ function OrdersTable({ side, enabled, onCancel, onReview }: OrdersTableProps) {
               </TableCell>
               <TableCell className="font-mono text-xs">{order.vm_state || '—'}</TableCell>
               <TableCell className="whitespace-nowrap text-sm">{formatDate(order.started_at)}</TableCell>
-              {buyer ? (
-                <TableCell className="text-right">
-                  <div className="flex justify-end gap-2">
+              <TableCell className="text-right">
+                <div className="flex justify-end gap-2">
+                  <Button size="sm" variant="outline" onClick={() => onDetails?.(order)}>
+                    Details
+                  </Button>
+                  {buyer ? (
+                    <>
                     {order.status === 'active' && order.vm_state !== 'unreachable' ? (
                       order.vm_state === 'running' ? (
                         <Button size="sm" variant="outline" disabled={action.isPending} onClick={() => void run(order, 'stop')}>
@@ -165,9 +171,10 @@ function OrdersTable({ side, enabled, onCancel, onReview }: OrdersTableProps) {
                         Review
                       </Button>
                     ) : null}
-                  </div>
-                </TableCell>
-              ) : null}
+                    </>
+                  ) : null}
+                </div>
+              </TableCell>
             </TableRow>
           ))}
         </TableBody>
@@ -195,6 +202,7 @@ function OrdersBody() {
   const [cancelling, setCancelling] = useState<Order | null>(null);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [reviewing, setReviewing] = useState<Order | null>(null);
+  const [detailOrder, setDetailOrder] = useState<Order | null>(null);
   const [rating, setRating] = useState(0);
   const [comment, setComment] = useState('');
   const [reviewError, setReviewError] = useState<string | null>(null);
@@ -257,7 +265,7 @@ function OrdersBody() {
               <CardDescription>Orders placed by your organization. Live VM state is read from the hosting node.</CardDescription>
             </CardHeader>
             <CardContent>
-              <OrdersTable side="buyer" enabled onCancel={openCancel} onReview={openReview} />
+              <OrdersTable side="buyer" enabled onDetails={setDetailOrder} onCancel={openCancel} onReview={openReview} />
             </CardContent>
           </Card>
         </TabsContent>
@@ -269,7 +277,7 @@ function OrdersBody() {
                 <CardDescription>Orders other organizations placed on your offers.</CardDescription>
               </CardHeader>
               <CardContent>
-                <OrdersTable side="operator" enabled={isOperator} />
+                <OrdersTable side="operator" enabled={isOperator} onDetails={setDetailOrder} />
               </CardContent>
             </Card>
           </TabsContent>
@@ -341,6 +349,8 @@ function OrdersBody() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <OrderDetailDialog order={detailOrder} onClose={() => setDetailOrder(null)} />
     </div>
   );
 }

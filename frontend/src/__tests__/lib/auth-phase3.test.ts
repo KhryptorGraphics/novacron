@@ -146,6 +146,7 @@ describe('authService canonical phase 3 auth flows', () => {
         body: JSON.stringify({
           user_id: 'user-7',
           code: '123456',
+          is_backup_code: false,
         }),
       }),
     );
@@ -175,15 +176,19 @@ describe('authService canonical phase 3 auth flows', () => {
     );
   });
 
-  it('reads the remaining backup-code count without receiving codes', async () => {
+  it('reads the remaining backup-code count from the status route', async () => {
     authenticateUser();
-    mockFetch
-      .mockResolvedValueOnce(okJson({ backup_codes_remaining: 7 }))
-      .mockResolvedValueOnce(okJson({ enabled: true, backup_codes_remaining: 3 }));
+    mockFetch.mockResolvedValueOnce(okJson({ enabled: true, backup_codes_remaining: 3 }));
 
-    await expect(authService.getBackupCodesRemaining()).resolves.toBe(7);
-    await expect(authService.get2FAStatus()).resolves.toMatchObject({ enabled: true, backup_codes_remaining: 3 });
-    expect(mockFetch).toHaveBeenNthCalledWith(1, expect.stringContaining('/api/auth/2fa/backup-codes'), expect.objectContaining({ method: 'GET' }));
+    await expect(authService.get2FAStatus()).resolves.toMatchObject({
+      enabled: true,
+      backup_codes_remaining: 3,
+    });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockFetch).toHaveBeenCalledWith(
+      expect.stringContaining('/api/auth/2fa/status'),
+      expect.objectContaining({ method: 'GET' }),
+    );
   });
 
   it('uses the canonical login verification route for 2FA challenge completion', async () => {
@@ -207,6 +212,77 @@ describe('authService canonical phase 3 auth flows', () => {
           temp_token: 'temp-session',
         }),
       }),
+    );
+  });
+
+  it('sends step-up proof with is_backup_code when replacing an enabled 2FA', async () => {
+    const token = authenticateUser();
+    mockFetch.mockResolvedValueOnce(okJson({
+      secret: 'new-secret',
+      qr_code_url: 'otpauth://totp/new',
+      backup_codes: ['NEW-CODE'],
+      manual_entry_key: 'NEW-SECRET',
+    }));
+
+    await authService.setup2FA({ password: 'Password123!', code: 'ABCD-EFGH', isBackupCode: true });
+
+    expect(mockFetch).toHaveBeenCalledWith(
+      expect.stringContaining('/api/auth/2fa/setup'),
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({ Authorization: `Bearer ${token}` }),
+        body: JSON.stringify({
+          user_id: 'user-7',
+          account_name: 'admin@novacron.io',
+          password: 'Password123!',
+          code: 'ABCD-EFGH',
+          is_backup_code: true,
+        }),
+      }),
+    );
+  });
+
+  it('surfaces the plain-text server message from a refused 2FA change', async () => {
+    authenticateUser();
+    mockFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 403,
+      text: async () => 'invalid password or 2FA code\n',
+    });
+
+    await expect(
+      authService.disable2FA({ password: 'wrong', code: '123456' }),
+    ).rejects.toThrow('invalid password or 2FA code');
+  });
+
+  it('lists the caller sessions and admissions from their canonical routes', async () => {
+    const token = authenticateUser();
+    const sessions = [{
+      id: 'session-1',
+      createdAt: '2026-12-01T10:00:00Z',
+      lastAccessedAt: '2026-12-02T10:00:00Z',
+      expiresAt: '2026-12-09T10:00:00Z',
+    }];
+    const admissions = [{ admitted: true, state: 'active', clusterId: 'node-a' }];
+    mockFetch
+      .mockResolvedValueOnce(okJson(sessions))
+      .mockResolvedValueOnce(okJson(admissions));
+
+    await expect(authService.listSessions()).resolves.toEqual(sessions);
+    await expect(authService.listAdmissions()).resolves.toEqual(admissions);
+
+    expect(mockFetch).toHaveBeenNthCalledWith(
+      1,
+      expect.stringContaining('/api/auth/sessions'),
+      expect.objectContaining({
+        method: 'GET',
+        headers: expect.objectContaining({ Authorization: `Bearer ${token}` }),
+      }),
+    );
+    expect(mockFetch).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining('/api/cluster/admissions'),
+      expect.objectContaining({ method: 'GET' }),
     );
   });
 });

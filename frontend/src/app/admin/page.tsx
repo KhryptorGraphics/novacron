@@ -1,22 +1,40 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { AlertTriangle, Bell, FileText, Loader2, Shield, UserCheck } from 'lucide-react';
+import Link from 'next/link';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  AlertTriangle,
+  Bell,
+  FileText,
+  HardDrive,
+  ListChecks,
+  Loader2,
+  ScrollText,
+  Server,
+  Shield,
+  UserCheck,
+} from 'lucide-react';
 
 import { ErrorBoundary } from '@/components/error-boundary';
 import { SkipToMain } from '@/components/accessibility/a11y-components';
+import BackupsInventoryPanel from '@/components/admin/BackupsInventoryPanel';
+import LogsViewerPanel from '@/components/admin/LogsViewerPanel';
+import NodeMaintenancePanel from '@/components/admin/NodeMaintenancePanel';
 import RolePermissionManager from '@/components/admin/RolePermissionManager';
+import WorkUnitsPanel from '@/components/admin/WorkUnitsPanel';
 import SecurityComplianceDashboard from '@/components/security/SecurityComplianceDashboard';
 import { MobileNavigation, DesktopSidebar } from '@/components/ui/mobile-navigation';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { LoadingStates, RefreshIndicator, DashboardSkeleton } from '@/components/ui/loading-states';
+import { RefreshIndicator } from '@/components/ui/loading-states';
 import { LazyTabs } from '@/components/ui/progressive-disclosure';
 import { ThemeToggle } from '@/components/theme/theme-toggle';
 import { useToast } from '@/components/ui/use-toast';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/hooks/useAuth';
+import { opsApi } from '@/lib/api/ops';
 import { securityAPI, type SecurityEvent } from '@/lib/api/security';
 
 function CanonicalAuditPanel() {
@@ -113,33 +131,30 @@ export default function AdminDashboard() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(new Date());
-  const [loadingState, setLoadingState] = useState({
-    isLoading: true,
-    isError: false,
-    isSuccess: false,
-    message: '',
-  });
   const { user, logout } = useAuth();
   const { toast } = useToast();
+  const queryClient = useQueryClient();
 
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setLoadingState({
-        isLoading: false,
-        isError: false,
-        isSuccess: true,
-        message: '',
-      });
-    }, 400);
-
-    return () => clearTimeout(timer);
-  }, []);
+  // Unacknowledged alerts in the caller's scope; admins see every
+  // organization's VM alerts plus host, node and autoscaler alerts.
+  const alertsQuery = useQuery({
+    queryKey: ['admin', 'alerts'],
+    queryFn: opsApi.listAlerts,
+    refetchInterval: 15000,
+    retry: false,
+  });
+  const unacknowledgedAlerts = (alertsQuery.data ?? []).filter((alert) => !alert.acknowledged).length;
 
   const handleRefresh = async () => {
     setRefreshing(true);
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    setLastUpdated(new Date());
-    setRefreshing(false);
+    try {
+      // Refetch the active tab's mounted queries; the lazy tabs keep the other
+      // panels unmounted, so only what the caller sees is refreshed.
+      await queryClient.refetchQueries({ type: 'active' });
+      setLastUpdated(new Date());
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const handleLogout = () => {
@@ -171,6 +186,30 @@ export default function AdminDashboard() {
       label: 'Audit',
       icon: <FileText className="h-4 w-4" />,
       content: <CanonicalAuditPanel />,
+    },
+    {
+      id: 'work-units',
+      label: 'Work Units',
+      icon: <ListChecks className="h-4 w-4" />,
+      content: <WorkUnitsPanel />,
+    },
+    {
+      id: 'nodes',
+      label: 'Nodes',
+      icon: <Server className="h-4 w-4" />,
+      content: <NodeMaintenancePanel />,
+    },
+    {
+      id: 'backups',
+      label: 'Backups',
+      icon: <HardDrive className="h-4 w-4" />,
+      content: <BackupsInventoryPanel />,
+    },
+    {
+      id: 'logs',
+      label: 'Logs',
+      icon: <ScrollText className="h-4 w-4" />,
+      content: <LogsViewerPanel />,
     },
   ];
 
@@ -205,12 +244,25 @@ export default function AdminDashboard() {
                     onRefresh={handleRefresh}
                     lastUpdated={lastUpdated}
                   />
-                  <Button variant="ghost" size="icon" className="relative">
+                  <Link
+                    href="/monitoring"
+                    aria-label={
+                      unacknowledgedAlerts > 0
+                        ? `${unacknowledgedAlerts} unacknowledged alerts`
+                        : 'Alerts'
+                    }
+                    className={cn(buttonVariants({ variant: 'ghost', size: 'icon' }), 'relative')}
+                  >
                     <Bell className="h-5 w-5" />
-                    <span className="absolute -top-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-red-500 text-xs text-white">
-                      1
-                    </span>
-                  </Button>
+                    {unacknowledgedAlerts > 0 ? (
+                      <span
+                        data-testid="alert-badge"
+                        className="absolute -top-1 -right-1 flex h-5 min-w-5 items-center justify-center rounded-full bg-red-500 px-1 text-xs text-white"
+                      >
+                        {unacknowledgedAlerts > 99 ? '99+' : unacknowledgedAlerts}
+                      </span>
+                    ) : null}
+                  </Link>
                   <ThemeToggle />
                 </div>
               </div>
@@ -218,9 +270,7 @@ export default function AdminDashboard() {
           </header>
 
           <div className="px-4 py-8 sm:px-6 lg:px-8">
-            <LoadingStates state={loadingState} loadingComponent={<DashboardSkeleton />}>
-              <LazyTabs tabs={adminTabs} defaultTab="security" className="w-full" />
-            </LoadingStates>
+            <LazyTabs tabs={adminTabs} defaultTab="security" className="w-full" />
           </div>
         </main>
       </div>

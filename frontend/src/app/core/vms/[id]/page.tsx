@@ -4,9 +4,10 @@
 export const dynamic = 'force-dynamic';
 
 import Link from 'next/link';
-import { useEffect } from 'react';
-import { useParams } from 'next/navigation';
+import { useEffect, useState } from 'react';
+import { useParams, useRouter } from 'next/navigation';
 import { useQueryClient } from '@tanstack/react-query';
+import { ArrowRightLeft, Trash2 } from 'lucide-react';
 
 import { useVM } from '@/lib/api/hooks/useVM';
 import { useVMAction } from '@/lib/api/hooks/useVMAction';
@@ -14,7 +15,11 @@ import { useToast } from '@/components/ui/use-toast';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { DeleteVMDialog } from '@/components/vm/DeleteVMDialog';
+import { MigrateVMDialog } from '@/components/vm/MigrateVMDialog';
 import { VMBackupsCard } from '@/components/vm/VMBackupsCard';
+import { VMMetricsCard } from '@/components/vm/VMMetricsCard';
+import { VMConsoleCard } from '@/components/vm/VMConsoleCard';
 import AuthGuard from '@/components/auth/AuthGuard';
 import { useAuth } from '@/hooks/useAuth';
 import { isOperatorRole } from '@/lib/roles';
@@ -33,6 +38,9 @@ function VMDetail() {
   const { vm, isLoading, error } = useVM(id);
   const { toast } = useToast();
   const qc = useQueryClient();
+  const router = useRouter();
+  const [migrateOpen, setMigrateOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
 
   const { user } = useAuth();
   // VM mutations need operator or above; the server answers 403 otherwise.
@@ -121,12 +129,46 @@ function VMDetail() {
                 <Button size="sm" variant="secondary" onClick={()=>restart.mutate()} disabled={disabled || restart.isPending}>Restart</Button>
                 <Button size="sm" variant="secondary" onClick={()=>pause.mutate()} disabled={disabled || pause.isPending}>Pause</Button>
                 <Button size="sm" variant="secondary" onClick={()=>resume.mutate()} disabled={disabled || resume.isPending}>Resume</Button>
+                {canOperate ? (
+                  <>
+                    <Button size="sm" variant="outline" onClick={() => setMigrateOpen(true)}>
+                      <ArrowRightLeft className="mr-2 h-4 w-4" aria-hidden="true" />
+                      Migrate
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => setDeleteOpen(true)}>
+                      <Trash2 className="mr-2 h-4 w-4" aria-hidden="true" />
+                      Delete
+                    </Button>
+                  </>
+                ) : null}
                 {disabled && <div className="text-xs text-muted-foreground self-center">View only: VM actions need the operator role.</div>}
               </div>
             </div>
           )}
         </CardContent>
       </Card>
+      {vm ? <VMMetricsCard vmId={vm.id} /> : null}
+      {vm ? (
+        <VMConsoleCard vmId={vm.id} vmState={vm.state} canOperate={canOperate} />
+      ) : null}
+      {vm && canOperate ? (
+        <>
+          <MigrateVMDialog
+            vmId={vm.id}
+            vmName={vm.name}
+            sourceNodeId={vm.node_id}
+            open={migrateOpen}
+            onOpenChange={setMigrateOpen}
+          />
+          <DeleteVMDialog
+            vmId={vm.id}
+            vmName={vm.name}
+            open={deleteOpen}
+            onOpenChange={setDeleteOpen}
+            onDeleted={() => router.push('/core/vms')}
+          />
+        </>
+      ) : null}
       {vm ? <VMBackupsCard vmId={vm.id} canOperate={!disabled} /> : null}
     </div>
   );

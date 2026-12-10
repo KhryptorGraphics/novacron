@@ -91,6 +91,9 @@ export type Order = {
   started_at: string | null;
   ended_at: string | null;
   vm_state?: string;
+  // Set when the guest's node was not asked (known down, or the refresh budget
+  // ran out): vm_state and status are the stored ones.
+  vm_state_stale?: boolean;
 };
 
 export type MarketplaceNode = {

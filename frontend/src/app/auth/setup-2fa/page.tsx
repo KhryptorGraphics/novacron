@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
@@ -8,9 +8,18 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { useToast } from '@/components/ui/use-toast';
-import { authService } from '@/lib/auth';
+import { authService, type TwoFactorStepUp } from '@/lib/auth';
 
+/**
+ * Starts (or, when 2FA is already enabled, replaces) the TOTP secret.
+ *
+ * The canonical contract makes POST /api/auth/2fa/setup require step-up proof
+ * `{password, code, is_backup_code?}` once 2FA is enabled (400 when missing,
+ * 403 when wrong, 429 after repeated failures), so the page asks for the
+ * current factor before calling it instead of surfacing a bare 400.
+ */
 export default function Setup2FAPage() {
+  const [gate, setGate] = useState<'checking' | 'step-up' | 'ready'>('checking');
   const [step, setStep] = useState<'setup' | 'verify' | 'complete'>('setup');
   const [isLoading, setIsLoading] = useState(false);
   const [loadingSetup, setLoadingSetup] = useState(true);
@@ -20,61 +29,98 @@ export default function Setup2FAPage() {
   const [secret, setSecret] = useState<string>('');
   const [backupCodes, setBackupCodes] = useState<string[]>([]);
   const [setupError, setSetupError] = useState<string | null>(null);
+  const [replacedExisting, setReplacedExisting] = useState(false);
+  const [stepUp, setStepUp] = useState<TwoFactorStepUp>({ password: '', code: '', isBackupCode: false });
   const router = useRouter();
   const { toast } = useToast();
+  const objectUrlRef = useRef<string | null>(null);
 
-  // Load 2FA setup data when component mounts
+  const runSetup = useCallback(async (proof?: TwoFactorStepUp): Promise<boolean> => {
+    setLoadingSetup(true);
+    setSetupError(null);
+    try {
+      const setupData = await authService.setup2FA(proof);
+      setSecret(setupData.manual_entry_key || setupData.secret);
+      setBackupCodes(setupData.backup_codes || []);
+      setReplacedExisting(Boolean(proof));
+      const qrCode = await authService.get2FAQRCode();
+      const objectUrl = URL.createObjectURL(qrCode);
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+      }
+      objectUrlRef.current = objectUrl;
+      setQrCodeUrl(objectUrl);
+      setGate('ready');
+      return true;
+    } catch (setupFailure) {
+      // The server's message is the contract's 400/403/429 explanation.
+      setSetupError(setupFailure instanceof Error ? setupFailure.message : 'Failed to initialize 2FA setup.');
+      return false;
+    } finally {
+      setLoadingSetup(false);
+    }
+  }, []);
+
+  // Load the current 2FA state first: an enabled account must confirm the
+  // current factor before the server will replace the secret.
   useEffect(() => {
     let cancelled = false;
-    let objectUrl: string | null = null;
     const initSetup = async () => {
-      try {
-        // Check if user is authenticated
-        if (!authService.isAuthenticated()) {
-          router.push('/auth/login');
-          return;
-        }
+      if (!authService.isAuthenticated()) {
+        router.push('/auth/login');
+        return;
+      }
 
-        setLoadingSetup(true);
-        const setupData = await authService.setup2FA();
+      setLoadingSetup(true);
+      try {
+        const status = await authService.get2FAStatus();
         if (cancelled) {
           return;
         }
-        setSecret(setupData.manual_entry_key || setupData.secret);
-        setBackupCodes(setupData.backup_codes || []);
-        const qrCode = await authService.get2FAQRCode();
+        setLoadingSetup(false);
+        if (status.enabled) {
+          setGate('step-up');
+          return;
+        }
+        await runSetup();
+      } catch (statusFailure) {
         if (cancelled) {
           return;
         }
-        objectUrl = URL.createObjectURL(qrCode);
-        setQrCodeUrl(objectUrl);
-      } catch (error) {
-        if (cancelled) {
-          return;
-        }
-        const message = error instanceof Error ? error.message : 'Failed to initialize 2FA setup.';
+        const message = statusFailure instanceof Error
+          ? statusFailure.message
+          : 'Failed to initialize 2FA setup.';
         setSetupError(message);
+        setLoadingSetup(false);
         toast({
           title: 'Error',
-          description: 'Failed to initialize 2FA setup. Please try again.',
+          description: 'Failed to load your 2FA state. Please try again.',
           variant: 'destructive',
         });
-      } finally {
-        setLoadingSetup(false);
       }
     };
 
     void initSetup();
     return () => {
       cancelled = true;
-      if (objectUrl) {
-        URL.revokeObjectURL(objectUrl);
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+        objectUrlRef.current = null;
       }
     };
-  }, [router, toast]);
+  }, [router, toast, runSetup]);
 
   const handleSkip = () => {
     router.push('/dashboard');
+  };
+
+  const handleStepUp = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!stepUp.password || !stepUp.code) {
+      setSetupError('Enter your password and a current 2FA code.');
+      return;
+    }
+    await runSetup(stepUp);
   };
 
   const handleVerifyCode = async (e: React.FormEvent) => {
@@ -131,7 +177,81 @@ export default function Setup2FAPage() {
           </Link>
         </div>
 
-        {step === 'setup' && (
+        {gate === 'checking' && (
+          <Card>
+            <CardContent className="pt-6">
+              <div className="flex justify-center py-8">
+                <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-gray-900" />
+              </div>
+            </CardContent>
+          </Card>
+        )}
+
+        {gate === 'step-up' && (
+          <Card>
+            <CardHeader>
+              <CardTitle>Confirm Your Current 2FA</CardTitle>
+              <CardDescription>
+                Two-factor authentication is already enabled for this account. Replacing its secret
+                requires your password and a current authenticator code (or one unused backup code).
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <form onSubmit={handleStepUp} className="space-y-4">
+                {setupError ? (
+                  <div role="alert" className="rounded-md border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
+                    {setupError}
+                  </div>
+                ) : null}
+                <div className="space-y-2">
+                  <Label htmlFor="stepup-password">Password</Label>
+                  <Input
+                    id="stepup-password"
+                    type="password"
+                    autoComplete="current-password"
+                    value={stepUp.password}
+                    onChange={(event) => setStepUp({ ...stepUp, password: event.target.value })}
+                    disabled={loadingSetup}
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="stepup-code">{stepUp.isBackupCode ? 'Backup code' : 'Authenticator code'}</Label>
+                  <Input
+                    id="stepup-code"
+                    autoComplete="one-time-code"
+                    inputMode={stepUp.isBackupCode ? 'text' : 'numeric'}
+                    value={stepUp.code}
+                    onChange={(event) => setStepUp({ ...stepUp, code: event.target.value.trim() })}
+                    disabled={loadingSetup}
+                  />
+                </div>
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(stepUp.isBackupCode)}
+                    onChange={(event) => setStepUp({ ...stepUp, isBackupCode: event.target.checked })}
+                    disabled={loadingSetup}
+                  />
+                  Use a backup code instead
+                </label>
+                <div className="flex gap-2">
+                  <Button
+                    type="submit"
+                    className="flex-1"
+                    disabled={loadingSetup || !stepUp.password || !stepUp.code}
+                  >
+                    {loadingSetup ? 'Confirming...' : 'Replace 2FA Secret'}
+                  </Button>
+                  <Button type="button" onClick={handleSkip} variant="outline" disabled={loadingSetup}>
+                    Skip
+                  </Button>
+                </div>
+              </form>
+            </CardContent>
+          </Card>
+        )}
+
+        {gate === 'ready' && step === 'setup' && (
           <Card>
             <CardHeader>
               <CardTitle>Set Up Two-Factor Authentication</CardTitle>
@@ -140,6 +260,12 @@ export default function Setup2FAPage() {
               </CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
+              {replacedExisting && (
+                <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-4 text-sm">
+                  Your previous 2FA secret and backup codes are no longer valid once you verify a code
+                  from the new secret below.
+                </div>
+              )}
               {loadingSetup ? (
                 <div className="flex justify-center py-8">
                   <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-gray-900" />
@@ -184,7 +310,7 @@ export default function Setup2FAPage() {
           </Card>
         )}
 
-        {step === 'verify' && (
+        {gate === 'ready' && step === 'verify' && (
           <Card>
             <CardHeader>
               <CardTitle>Verify Your Setup</CardTitle>
@@ -215,7 +341,7 @@ export default function Setup2FAPage() {
           </Card>
         )}
 
-        {step === 'complete' && (
+        {gate === 'ready' && step === 'complete' && (
           <Card>
             <CardHeader>
               <CardTitle>Setup Complete!</CardTitle>
@@ -238,4 +364,3 @@ export default function Setup2FAPage() {
     </div>
   );
 }
-

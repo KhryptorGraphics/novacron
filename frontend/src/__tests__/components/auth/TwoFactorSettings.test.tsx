@@ -30,6 +30,23 @@ describe('TwoFactorSettings step-up', () => {
     expect(await screen.findByText('4 backup codes remaining')).toBeInTheDocument();
   });
 
+  it('renders a pending setup honestly instead of claiming 2FA is active', async () => {
+    (authService.get2FAStatus as jest.Mock).mockResolvedValue({
+      enabled: false,
+      backup_codes_remaining: 0,
+      setup: true,
+    });
+    render(<TwoFactorSettings />);
+
+    expect(await screen.findByText('Setup incomplete')).toBeInTheDocument();
+    expect(screen.getByText(/no code from it has been verified/i)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /finish 2fa setup/i })).toHaveAttribute(
+      'href',
+      '/auth/setup-2fa',
+    );
+    expect(screen.queryByText('Enabled')).not.toBeInTheDocument();
+  });
+
   it('asks for password and code before disabling and sends both', async () => {
     (authService.disable2FA as jest.Mock).mockResolvedValue({ success: true, message: 'disabled' });
     const user = userEvent.setup();

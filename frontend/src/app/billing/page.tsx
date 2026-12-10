@@ -4,7 +4,19 @@ export const dynamic = 'force-dynamic';
 
 import { useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
-import { Activity, ArrowLeftRight, DollarSign, Gauge, HardDrive, Loader2, Receipt, RefreshCw } from 'lucide-react';
+import {
+  Activity,
+  ArrowLeftRight,
+  ChevronDown,
+  ChevronUp,
+  DollarSign,
+  Gauge,
+  HardDrive,
+  Loader2,
+  Receipt,
+  RefreshCw,
+  ServerCog,
+} from 'lucide-react';
 
 import AuthGuard from '@/components/auth/AuthGuard';
 import { LoadMoreButton } from '@/components/marketplace/LoadMoreButton';
@@ -13,10 +25,20 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+import { useToast } from '@/components/ui/use-toast';
 import { buildApiUrl } from '@/lib/api/origin';
 import { authService } from '@/lib/auth';
-import { billingApi, type Invoice, type InvoiceLine } from '@/lib/api/billing';
+import {
+  BillingApiError,
+  billingApi,
+  type Invoice,
+  type InvoiceLine,
+  type PeerCollectResult,
+  type UsageEvent,
+} from '@/lib/api/billing';
 import { isAdminRole, useRole } from '@/lib/roles';
 
 const USAGE_SUMMARY_PATH = '/api/billing/usage/summary';
@@ -115,6 +137,25 @@ function usageTotal(summary: BillingUsageSummary | null): number {
   );
 }
 
+// formatEventTimestamp renders a usage event's occurrence time in UTC,
+// seconds precision, without depending on the browser's locale or timezone.
+function formatEventTimestamp(value: string | null | undefined): string {
+  if (!value) {
+    return '—';
+  }
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+  return date.toISOString().slice(0, 19).replace('T', ' ');
+}
+
+// isNotOpenConflict reports the 409 an invoice action answers when another
+// request already moved the invoice out of `open`.
+function isNotOpenConflict(error: unknown): boolean {
+  return error instanceof BillingApiError && error.status === 409;
+}
+
 function isUnpriced(card: BillingRateCard | null | undefined): boolean {
   if (!card) {
     return true;
@@ -210,6 +251,32 @@ export default function BillingPage() {
   const [generating, setGenerating] = useState(false);
   const [detail, setDetail] = useState<Invoice | null>(null);
   const paidNotice = searchParams.get('paid') === '1';
+
+  // Raw usage events are read lazily the first time the section is opened;
+  // the list is paged like invoices.
+  const [usageOpen, setUsageOpen] = useState(false);
+  const [usageLoaded, setUsageLoaded] = useState(false);
+  const [usageEvents, setUsageEvents] = useState<UsageEvent[]>([]);
+  const [usageLoading, setUsageLoading] = useState(false);
+  const [usageError, setUsageError] = useState<string | null>(null);
+  const [usageHasMore, setUsageHasMore] = useState(false);
+  const [loadingMoreUsage, setLoadingMoreUsage] = useState(false);
+
+  // Admin invoice actions: mark-paid needs a reference, void needs a confirm.
+  const [markPaidTarget, setMarkPaidTarget] = useState<Invoice | null>(null);
+  const [markPaidReference, setMarkPaidReference] = useState('');
+  const [markPaidError, setMarkPaidError] = useState<string | null>(null);
+  const [markPaidPending, setMarkPaidPending] = useState(false);
+  const [voidTarget, setVoidTarget] = useState<Invoice | null>(null);
+  const [voidError, setVoidError] = useState<string | null>(null);
+  const [voidPending, setVoidPending] = useState(false);
+
+  // Peer collection result: one row per peer, errors and refusals included.
+  const [collecting, setCollecting] = useState(false);
+  const [collectResult, setCollectResult] = useState<Record<string, PeerCollectResult> | null>(null);
+  const [collectError, setCollectError] = useState<string | null>(null);
+
+  const { toast } = useToast();
 
   // GET /api/billing/invoices is paged: the first page loads here and
   // "Load more invoices" appends the next one while the server has more.
@@ -319,6 +386,145 @@ export default function BillingPage() {
     }
   };
 
+  const loadUsageEvents = useCallback(async () => {
+    setUsageLoading(true);
+    try {
+      const page = await billingApi.listUsageEvents();
+      setUsageEvents(page.items);
+      setUsageHasMore(page.hasMore && page.items.length > 0);
+      setUsageError(null);
+    } catch (loadError) {
+      setUsageEvents([]);
+      setUsageHasMore(false);
+      setUsageError(
+        `Failed to load usage events: ${loadError instanceof Error ? loadError.message : 'unknown error'}`,
+      );
+    } finally {
+      setUsageLoading(false);
+    }
+  }, []);
+
+  const loadMoreUsage = async () => {
+    setLoadingMoreUsage(true);
+    try {
+      const page = await billingApi.listUsageEvents({ offset: usageEvents.length });
+      setUsageEvents((prev) => [...prev, ...page.items]);
+      setUsageHasMore(page.hasMore && page.items.length > 0);
+      setUsageError(null);
+    } catch (loadError) {
+      setUsageError(
+        `Failed to load more usage events: ${loadError instanceof Error ? loadError.message : 'unknown error'}`,
+      );
+    } finally {
+      setLoadingMoreUsage(false);
+    }
+  };
+
+  const toggleUsage = () => {
+    const next = !usageOpen;
+    setUsageOpen(next);
+    if (next && !usageLoaded) {
+      setUsageLoaded(true);
+      void loadUsageEvents();
+    }
+  };
+
+  const handleCollect = async () => {
+    setCollecting(true);
+    setCollectError(null);
+    // The per-peer outcome belongs in view, so open the section it lives in.
+    setUsageOpen(true);
+    if (!usageLoaded) {
+      setUsageLoaded(true);
+      void loadUsageEvents();
+    }
+    try {
+      const result = await billingApi.collectUsage();
+      setCollectResult(result);
+      const peerCount = Object.keys(result).length;
+      toast({
+        title: 'Peer usage collected',
+        description:
+          peerCount === 0
+            ? 'This node has no migration peers to collect from.'
+            : `${peerCount} peer${peerCount === 1 ? '' : 's'} answered; see the per-peer result.`,
+      });
+      if (usageLoaded) {
+        await loadUsageEvents();
+      }
+    } catch (collectErr) {
+      setCollectResult(null);
+      setCollectError(
+        `Collection failed: ${collectErr instanceof Error ? collectErr.message : 'unknown error'}`,
+      );
+    } finally {
+      setCollecting(false);
+    }
+  };
+
+  const openMarkPaid = (invoice: Invoice) => {
+    setMarkPaidReference('');
+    setMarkPaidError(null);
+    setMarkPaidTarget(invoice);
+  };
+
+  const handleMarkPaid = async () => {
+    if (!markPaidTarget) {
+      return;
+    }
+    const reference = markPaidReference.trim();
+    if (!reference) {
+      setMarkPaidError('Enter the payment reference the operator recorded.');
+      return;
+    }
+    setMarkPaidPending(true);
+    setMarkPaidError(null);
+    try {
+      await billingApi.markPaid(markPaidTarget.id, reference);
+      toast({ title: 'Invoice marked paid', description: markPaidTarget.number });
+      setMarkPaidTarget(null);
+      setMarkPaidReference('');
+      await loadInvoices();
+    } catch (markErr) {
+      const message = markErr instanceof Error ? markErr.message : 'mark paid failed';
+      setMarkPaidError(message);
+      if (isNotOpenConflict(markErr)) {
+        await loadInvoices();
+        toast({ title: 'Invoice is no longer open', description: 'The invoice list has been refreshed.' });
+      }
+    } finally {
+      setMarkPaidPending(false);
+    }
+  };
+
+  const openVoid = (invoice: Invoice) => {
+    setVoidError(null);
+    setVoidTarget(invoice);
+  };
+
+  const handleVoid = async () => {
+    if (!voidTarget) {
+      return;
+    }
+    setVoidPending(true);
+    setVoidError(null);
+    try {
+      await billingApi.voidInvoice(voidTarget.id);
+      toast({ title: 'Invoice voided', description: voidTarget.number });
+      setVoidTarget(null);
+      await loadInvoices();
+    } catch (voidErr) {
+      const message = voidErr instanceof Error ? voidErr.message : 'void failed';
+      setVoidError(message);
+      if (isNotOpenConflict(voidErr)) {
+        await loadInvoices();
+        toast({ title: 'Invoice is no longer open', description: 'The invoice list has been refreshed.' });
+      }
+    } finally {
+      setVoidPending(false);
+    }
+  };
+
   const totals = summary?.totals ?? null;
   const hasActivity = usageTotal(summary) > 0;
   const unpriced = isUnpriced(summary?.rate_card);
@@ -335,7 +541,6 @@ export default function BillingPage() {
             </p>
           </div>
           <div className="flex items-center gap-2">
-            <Badge variant="outline">Read Only</Badge>
             <Button variant="outline" onClick={refreshSummary} disabled={refreshing || loading}>
               {refreshing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <RefreshCw className="mr-2 h-4 w-4" />}
               Refresh
@@ -559,6 +764,16 @@ export default function BillingPage() {
                               Pay
                             </Button>
                           ) : null}
+                          {isAdmin && invoice.status === 'open' ? (
+                            <>
+                              <Button variant="outline" size="sm" onClick={() => openMarkPaid(invoice)}>
+                                Mark paid
+                              </Button>
+                              <Button variant="outline" size="sm" onClick={() => openVoid(invoice)}>
+                                Void
+                              </Button>
+                            </>
+                          ) : null}
                         </div>
                       </TableCell>
                     </TableRow>
@@ -576,6 +791,201 @@ export default function BillingPage() {
             ) : null}
           </CardContent>
         </Card>
+
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between space-y-0">
+            <div>
+              <CardTitle className="flex items-center gap-2">
+                <Activity className="h-4 w-4 text-muted-foreground" />
+                Raw usage events
+              </CardTitle>
+              <CardDescription>
+                The individual measured events behind the totals above, newest first. Paged like invoices.
+              </CardDescription>
+            </div>
+            <div className="flex items-center gap-2">
+              {isAdmin ? (
+                <Button variant="outline" onClick={handleCollect} disabled={collecting}>
+                  {collecting ? (
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  ) : (
+                    <ServerCog className="mr-2 h-4 w-4" />
+                  )}
+                  Collect peer usage
+                </Button>
+              ) : null}
+              <Button variant="ghost" onClick={toggleUsage} aria-expanded={usageOpen} aria-controls="raw-usage-events">
+                {usageOpen ? (
+                  <ChevronUp className="mr-2 h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="mr-2 h-4 w-4" aria-hidden="true" />
+                )}
+                {usageOpen ? 'Hide events' : 'Show events'}
+              </Button>
+            </div>
+          </CardHeader>
+          {usageOpen ? (
+            <CardContent id="raw-usage-events" className="space-y-4">
+              {collectError ? (
+                <Alert variant="destructive">
+                  <AlertTitle>Usage collection failed</AlertTitle>
+                  <AlertDescription>{collectError}</AlertDescription>
+                </Alert>
+              ) : null}
+              {collectResult ? (
+                Object.keys(collectResult).length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    No peers answered. This node has no migration peers configured.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Peer</TableHead>
+                          <TableHead className="text-right">Imported</TableHead>
+                          <TableHead className="text-right">Skipped</TableHead>
+                          <TableHead>Rejected</TableHead>
+                          <TableHead>Error</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {Object.entries(collectResult).map(([peer, result]) => (
+                          <TableRow key={peer}>
+                            <TableCell className="font-mono text-sm">{peer}</TableCell>
+                            <TableCell className="text-right font-mono text-sm">{result.imported}</TableCell>
+                            <TableCell className="text-right font-mono text-sm">{result.skipped ?? 0}</TableCell>
+                            <TableCell className="max-w-xs text-xs">
+                              {result.rejected && result.rejected.length > 0 ? result.rejected.join('; ') : '—'}
+                            </TableCell>
+                            <TableCell className={result.error ? 'text-xs text-destructive' : 'text-xs'}>
+                              {result.error || '—'}
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </div>
+                )
+              ) : null}
+              {usageError ? (
+                <Alert variant="destructive">
+                  <AlertTitle>Usage events load failed</AlertTitle>
+                  <AlertDescription>{usageError}</AlertDescription>
+                </Alert>
+              ) : null}
+              {usageLoading ? (
+                <div className="flex items-center py-4 text-sm text-muted-foreground">
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  Loading usage events…
+                </div>
+              ) : usageEvents.length === 0 ? (
+                <p className="py-4 text-sm text-muted-foreground">No usage events in this window.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Type</TableHead>
+                        <TableHead className="text-right">Quantity</TableHead>
+                        <TableHead>Unit</TableHead>
+                        <TableHead>VM / job</TableHead>
+                        <TableHead>Occurred at (UTC)</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {usageEvents.map((event, index) => (
+                        <TableRow key={`${event.event_type}-${event.occurred_at}-${index}`}>
+                          <TableCell className="font-medium">{event.event_type}</TableCell>
+                          <TableCell className="text-right font-mono text-sm">
+                            {formatNumber(event.quantity, 2)}
+                          </TableCell>
+                          <TableCell className="font-mono text-xs">{event.unit}</TableCell>
+                          <TableCell className="font-mono text-xs">{event.vm_id || event.job_id || '—'}</TableCell>
+                          <TableCell className="whitespace-nowrap font-mono text-xs">
+                            {formatEventTimestamp(event.occurred_at)}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              )}
+              <LoadMoreButton
+                hasMore={usageHasMore}
+                loading={loadingMoreUsage}
+                onLoadMore={loadMoreUsage}
+                label="Load more usage events"
+              />
+            </CardContent>
+          ) : null}
+        </Card>
+
+        <Dialog open={markPaidTarget !== null} onOpenChange={(open) => !open && setMarkPaidTarget(null)}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Mark invoice paid</DialogTitle>
+              <DialogDescription>
+                {markPaidTarget
+                  ? `${markPaidTarget.number} · ${formatCents(markPaidTarget.total_cents)}. Record the reference the payment arrived with.`
+                  : ''}
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-3">
+              {markPaidError ? (
+                <Alert variant="destructive">
+                  <AlertTitle>Invoice not marked paid</AlertTitle>
+                  <AlertDescription>{markPaidError}</AlertDescription>
+                </Alert>
+              ) : null}
+              <div className="space-y-2">
+                <Label htmlFor="mark-paid-reference">Payment reference</Label>
+                <Input
+                  id="mark-paid-reference"
+                  value={markPaidReference}
+                  onChange={(e) => setMarkPaidReference(e.target.value)}
+                  placeholder="bank transfer id, receipt number…"
+                  autoComplete="off"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setMarkPaidTarget(null)}>
+                Cancel
+              </Button>
+              <Button disabled={markPaidPending} onClick={() => void handleMarkPaid()}>
+                {markPaidPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+                Confirm payment
+              </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+
+        <Dialog open={voidTarget !== null} onOpenChange={(open) => !open && setVoidTarget(null)}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Void {voidTarget?.number}?</DialogTitle>
+              <DialogDescription>
+                A void invoice is never payable and keeps its number. Usage it covered is not re-billed by this action.
+              </DialogDescription>
+            </DialogHeader>
+            {voidError ? (
+              <Alert variant="destructive">
+                <AlertTitle>Invoice not voided</AlertTitle>
+                <AlertDescription>{voidError}</AlertDescription>
+              </Alert>
+            ) : null}
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setVoidTarget(null)}>
+                Keep invoice
+              </Button>
+              <Button variant="destructive" disabled={voidPending} onClick={() => void handleVoid()}>
+                {voidPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+                Void invoice
+              </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
 
         <Dialog open={detail !== null} onOpenChange={(open) => !open && setDetail(null)}>
           <DialogContent>

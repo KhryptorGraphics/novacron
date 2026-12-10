@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { axe, toHaveNoViolations } from 'jest-axe';
@@ -108,6 +108,7 @@ function ordersFetch(calls: Call[], options: { cancelStatus?: number } = {}) {
         : jsonResponse({ ...activeOrder, status: 'cancelled' });
     }
     if (url.endsWith('/order-ended/review')) return jsonResponse({ ok: true }, 201);
+    if (url.endsWith('/orders/order-active')) return jsonResponse({ ...activeOrder, vm_state_stale: false });
     return jsonResponse({});
   }) as unknown as typeof fetch;
 }
@@ -256,6 +257,34 @@ describe('MarketplaceOrdersPage', () => {
       method: 'POST',
       body: { rating: 4, comment: 'Fast and stable' },
     });
+  });
+
+  it('opens an order detail with its price snapshot and timeline', async () => {
+    const calls: Call[] = [];
+    global.fetch = ordersFetch(calls);
+
+    const { container } = renderPage();
+    await screen.findByText('web-1');
+
+    // The first row is the active order.
+    await userEvent.click(screen.getAllByRole('button', { name: 'Details' })[0]);
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByRole('heading', { name: 'web-1' })).toBeInTheDocument();
+    expect(within(dialog).getByText('Price snapshot')).toBeInTheDocument();
+    expect(within(dialog).getByText('$0.0270')).toBeInTheDocument();
+    expect(within(dialog).getByText('$0.0500')).toBeInTheDocument();
+    expect(within(dialog).getByText('12.00%')).toBeInTheDocument();
+    expect(within(dialog).getByText(/VM state:/)).toHaveTextContent('VM state: running');
+    // Created and started share the day; both rows render it.
+    expect(within(dialog).getAllByText('2026-11-01').length).toBeGreaterThanOrEqual(1);
+
+    expect(calls).toContainEqual({
+      url: 'http://localhost:8090/api/marketplace/orders/order-active',
+      method: 'GET',
+      body: undefined,
+    });
+    expect(await axe(container)).toHaveNoViolations();
   });
 
   it('has no detectable accessibility violations, including the review dialog', async () => {

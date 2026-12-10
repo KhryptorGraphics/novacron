@@ -16,23 +16,27 @@ export interface ImageSelectProps {
   value: string;
   onChange: (image: string) => void;
   enabled?: boolean;
+  // Human name for the node in the help text; the empty node id means "this
+  // node" (GET /api/images with no node_id).
+  nodeLabel?: string;
 }
 
 // ImageSelect lists the disk images in one node's image directory. A VM's
 // image is the bare file name; the empty choice creates a blank disk.
-export function ImageSelect({ id, nodeId, value, onChange, enabled = true }: ImageSelectProps) {
+export function ImageSelect({ id, nodeId, value, onChange, enabled = true, nodeLabel }: ImageSelectProps) {
   const { data: images = [], isPending: isLoading, error } = useNodeImages(nodeId, enabled);
   const helpId = `${id}-help`;
+  const where = nodeLabel ?? (nodeId || 'this node');
 
   let help: string;
   if (isLoading) {
-    help = `Loading images on ${nodeId}…`;
+    help = `Loading images on ${where}…`;
   } else if (error) {
-    help = `Images on ${nodeId} could not be listed: ${error instanceof Error ? error.message : String(error)}`;
+    help = `Images on ${where} could not be listed: ${error instanceof Error ? error.message : String(error)}`;
   } else if (images.length === 0) {
-    help = `No disk images on ${nodeId}; the guest gets a blank disk.`;
+    help = `No disk images on ${where}; the guest gets a blank disk.`;
   } else {
-    help = `${images.length} image${images.length === 1 ? '' : 's'} on ${nodeId}.`;
+    help = `${images.length} image${images.length === 1 ? '' : 's'} on ${where}.`;
   }
 
   return (

@@ -38,7 +38,45 @@ export type Invoice = {
 export type GenerateInvoicesResult = {
   invoices: { invoice_id: string; created: boolean }[];
   skipped: { organization_id: string; reason: string }[];
-  collected: Record<string, { imported: number; error?: string }>;
+  failed?: { organization_id: string; error: string }[];
+  collected: Record<string, PeerCollectResult>;
+};
+
+// BillingApiError keeps the HTTP status so callers can tell "not open" (409)
+// from a real failure and refresh instead of retrying.
+export class BillingApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'BillingApiError';
+    this.status = status;
+  }
+}
+
+// UsageEvent mirrors one persisted row served by GET /api/billing/usage
+// (backend/cmd/api-server/billing_usage.go usageEvent).
+export type UsageEvent = {
+  organization_id: string;
+  user_id?: string;
+  event_type: string;
+  vm_id?: string;
+  job_id?: string;
+  source_node_id?: string;
+  target_node_id?: string;
+  quantity: number;
+  unit: string;
+  metadata?: Record<string, unknown>;
+  occurred_at: string;
+};
+
+// PeerCollectResult mirrors peerCollectResult: one node's collection outcome.
+// Skipped events were refused by validation and named in rejected.
+export type PeerCollectResult = {
+  imported: number;
+  skipped?: number;
+  rejected?: string[];
+  error?: string;
 };
 
 // The billing routes answer failures with `{"error": "..."}`, so surface that
@@ -78,13 +116,20 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   });
 
   if (!response.ok) {
-    throw new Error(await describeFailure(response, path));
+    throw new BillingApiError(await describeFailure(response, path), response.status);
   }
 
   return response.json() as Promise<T>;
 }
 
 export const INVOICE_PAGE_SIZE = 50;
+export const USAGE_EVENT_PAGE_SIZE = 100;
+
+export type UsageEventPage = {
+  items: UsageEvent[];
+  offset: number;
+  hasMore: boolean;
+};
 
 export type InvoicePage = {
   items: Invoice[];
@@ -113,6 +158,29 @@ export const billingApi = {
       hasMore: payload?.has_more === true,
     };
   },
+
+  // GET /api/billing/usage is paged: ?limit= (1..1000, default 100) and
+  // ?offset=; the answer adds limit, offset and has_more.
+  listUsageEvents: async (options: { offset?: number; limit?: number } = {}): Promise<UsageEventPage> => {
+    const { offset = 0, limit = USAGE_EVENT_PAGE_SIZE } = options;
+    const params = new URLSearchParams();
+    params.set('limit', String(limit));
+    params.set('offset', String(offset));
+    const payload = await request<{ events?: UsageEvent[]; offset?: number; has_more?: boolean } | null>(
+      `/api/billing/usage?${params.toString()}`,
+    );
+    const events = payload?.events;
+    return {
+      items: Array.isArray(events) ? events : [],
+      offset: typeof payload?.offset === 'number' ? payload.offset : offset,
+      hasMore: payload?.has_more === true,
+    };
+  },
+
+  // POST /api/billing/usage/collect pulls every peer's locally produced events
+  // (admin only); one peer failing is reported per peer, never thrown as a
+  // whole-run failure.
+  collectUsage: () => request<Record<string, PeerCollectResult>>('/api/billing/usage/collect', { method: 'POST' }),
 
   getInvoice: (id: string) => request<Invoice>(`/api/billing/invoices/${encodeURIComponent(id)}`),
   payInvoice: (id: string) =>

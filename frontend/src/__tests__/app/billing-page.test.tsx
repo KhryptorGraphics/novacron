@@ -18,13 +18,13 @@ jest.mock('next/navigation', () => ({
 }));
 
 // The billing page asks the auth service for the caller's role (to gate the
-// admin-only "Generate last month" control) and the bearer token. Mock it so
-// the test controls both and does not depend on getCurrentUser's JWT-decode
-// side effects (a non-JWT token would otherwise be dropped mid-test).
+// admin-only invoice controls) and the bearer token. Plain functions keep the
+// mock working after afterEach's resetAllMocks; mockRole selects the role.
+let mockRole = 'operator';
 jest.mock('@/lib/auth', () => ({
   authService: {
-    getToken: jest.fn(() => 'test-token'),
-    getCurrentUser: jest.fn(() => ({ role: 'operator', roles: [] })),
+    getToken: () => 'test-token',
+    getCurrentUser: () => ({ role: mockRole, roles: [] }),
   },
 }));
 
@@ -128,6 +128,7 @@ function routingFetch(summary: unknown, invoices: unknown) {
 
 describe('BillingPage', () => {
   beforeEach(() => {
+    mockRole = 'operator';
     window.localStorage.setItem('novacron_token', 'test-token');
   });
 
@@ -313,5 +314,160 @@ describe('BillingPage', () => {
     await waitFor(() => {
       expect(screen.getByText('payment gateway not configured')).toBeInTheDocument();
     });
+  });
+
+  it('hides the admin invoice actions from non-admins', async () => {
+    global.fetch = routingFetch(summaryFixture, [invoiceFixture]);
+
+    render(<BillingPage />);
+    await screen.findByText('INV-202610-ABCDEF01');
+
+    expect(screen.queryByRole('button', { name: 'Mark paid' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Void' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Collect peer usage' })).not.toBeInTheDocument();
+  });
+
+  it('requires a reference before marking an invoice paid, then posts it', async () => {
+    mockRole = 'admin';
+    type Call = { url: string; method: string; body: unknown };
+    const calls: Call[] = [];
+    global.fetch = jest.fn(async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? 'GET';
+      calls.push({ url, method, body: init.body ? JSON.parse(String(init.body)) : undefined });
+      if (url.includes('/billing/usage/summary')) return jsonResponse(summaryFixture);
+      if (url.includes('/mark-paid')) return jsonResponse({ ...invoiceFixture, status: 'paid' });
+      if (url.includes('/billing/invoices')) return jsonResponse({ invoices: [invoiceFixture] });
+      return jsonResponse({});
+    }) as unknown as typeof fetch;
+
+    render(<BillingPage />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Mark paid' }));
+
+    // Confirm with no reference: refused locally, nothing posted.
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm payment' }));
+    expect(screen.getByText('Enter the payment reference the operator recorded.')).toBeInTheDocument();
+    expect(calls.filter((c) => c.url.includes('/mark-paid'))).toEqual([]);
+
+    await userEvent.type(screen.getByLabelText('Payment reference'), 'wire-2026-11');
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm payment' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('heading', { name: 'Mark invoice paid' })).not.toBeInTheDocument();
+    });
+    expect(calls).toContainEqual({
+      url: 'http://localhost:8090/api/billing/invoices/inv-1/mark-paid',
+      method: 'POST',
+      body: { reference: 'wire-2026-11' },
+    });
+  });
+
+  it('surfaces a 409 from mark-paid and refreshes the invoice list', async () => {
+    mockRole = 'admin';
+    let invoiceListCalls = 0;
+    global.fetch = jest.fn(async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? 'GET';
+      if (url.includes('/billing/usage/summary')) return jsonResponse(summaryFixture);
+      if (url.includes('/mark-paid') && method === 'POST') {
+        return jsonResponse({ error: 'invoice is not open' }, 409);
+      }
+      if (url.includes('/billing/invoices')) {
+        invoiceListCalls += 1;
+        return jsonResponse({ invoices: [invoiceFixture] });
+      }
+      return jsonResponse({});
+    }) as unknown as typeof fetch;
+
+    render(<BillingPage />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Mark paid' }));
+    await userEvent.type(screen.getByLabelText('Payment reference'), 'wire-1');
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm payment' }));
+
+    expect(await screen.findByText('invoice is not open')).toBeInTheDocument();
+    // The dialog stays open with the error, and the list was reloaded.
+    expect(screen.getByRole('heading', { name: 'Mark invoice paid' })).toBeInTheDocument();
+    await waitFor(() => expect(invoiceListCalls).toBeGreaterThanOrEqual(2));
+  });
+
+  it('voids an invoice only after confirmation', async () => {
+    mockRole = 'admin';
+    type Call = { url: string; method: string; body: unknown };
+    const calls: Call[] = [];
+    global.fetch = jest.fn(async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? 'GET';
+      calls.push({ url, method, body: init.body ? JSON.parse(String(init.body)) : undefined });
+      if (url.includes('/billing/usage/summary')) return jsonResponse(summaryFixture);
+      if (url.includes('/void')) return jsonResponse({ ...invoiceFixture, status: 'void' });
+      if (url.includes('/billing/invoices')) return jsonResponse({ invoices: [invoiceFixture] });
+      return jsonResponse({});
+    }) as unknown as typeof fetch;
+
+    render(<BillingPage />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Void' }));
+
+    expect(screen.getByRole('heading', { name: 'Void INV-202610-ABCDEF01?' })).toBeInTheDocument();
+    expect(calls.filter((c) => c.url.includes('/void'))).toEqual([]);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Void invoice' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('heading', { name: 'Void INV-202610-ABCDEF01?' })).not.toBeInTheDocument();
+    });
+    expect(calls).toContainEqual({
+      url: 'http://localhost:8090/api/billing/invoices/inv-1/void',
+      method: 'POST',
+      body: undefined,
+    });
+  });
+
+  it('renders raw usage events and the per-peer collection result', async () => {
+    mockRole = 'admin';
+    const events = [
+      {
+        organization_id: '00000000-0000-0000-0000-000000000001',
+        event_type: 'vcpu_seconds',
+        vm_id: 'vm-1',
+        quantity: 120,
+        unit: 'vcpu_seconds',
+        occurred_at: '2026-11-01T10:00:00Z',
+      },
+    ];
+    global.fetch = jest.fn(async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? 'GET';
+      if (url.includes('/billing/usage/summary')) return jsonResponse(summaryFixture);
+      if (url.includes('/billing/usage/collect') && method === 'POST') {
+        return jsonResponse({
+          'fab-b': {
+            imported: 3,
+            skipped: 1,
+            rejected: ['event 7: unknown event type "made_up"'],
+          },
+          'fab-c': { imported: 0, error: 'forbidden' },
+        });
+      }
+      if (url.includes('/billing/usage?')) {
+        return jsonResponse({ events, limit: 100, offset: 0, has_more: false });
+      }
+      if (url.includes('/billing/invoices')) return jsonResponse({ invoices: [] });
+      return jsonResponse({});
+    }) as unknown as typeof fetch;
+
+    render(<BillingPage />);
+    await screen.findByText('Invoices');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Show events' }));
+
+    // The event type and the unit are both rendered, so two matches exist.
+    expect(await screen.findAllByText('vcpu_seconds')).toHaveLength(2);
+    expect(screen.getByText('120.00')).toBeInTheDocument();
+    expect(screen.getByText('vm-1')).toBeInTheDocument();
+    expect(screen.getByText('2026-11-01 10:00:00')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Collect peer usage' }));
+
+    expect(await screen.findByText('fab-b')).toBeInTheDocument();
+    expect(screen.getByText('fab-c')).toBeInTheDocument();
+    expect(screen.getByText('3')).toBeInTheDocument();
+    expect(screen.getByText(/unknown event type "made_up"/)).toBeInTheDocument();
+    expect(screen.getByText('forbidden')).toBeInTheDocument();
   });
 });

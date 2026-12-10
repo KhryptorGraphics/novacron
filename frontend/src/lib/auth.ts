@@ -291,15 +291,21 @@ class AuthService {
     const response = await fetch(url, config);
     if (!response.ok) {
       let detail = `HTTP error! status: ${response.status}`;
-      try {
-        const body = await response.json();
-        if (body?.error) {
-          detail = body.error;
-        }
-      } catch {
-        const body = await response.text().catch(() => '');
-        if (body) {
-          detail = body;
+      // The body is read once: the canonical 2FA routes answer with plain text
+      // (http.Error), so a JSON-first read would consume the stream and lose
+      // the server's message for every non-JSON failure.
+      const raw = await response.text().catch(() => '');
+      const trimmed = raw.trim();
+      if (trimmed) {
+        try {
+          const body = JSON.parse(trimmed);
+          if (body && typeof body === 'object' && typeof body.error === 'string' && body.error) {
+            detail = body.error;
+          } else {
+            detail = trimmed;
+          }
+        } catch {
+          detail = trimmed;
         }
       }
       throw new Error(detail);
@@ -652,7 +658,9 @@ class AuthService {
       body: JSON.stringify({
         user_id: user.id,
         account_name: user.email,
-        ...(stepUp ? { password: stepUp.password, code: stepUp.code } : {}),
+        // Replacing an enabled 2FA needs the current factor as step-up proof
+        // (400 missing, 403 wrong, 429 rate limited); a first setup needs none.
+        ...(stepUp ? stepUpBody(stepUp) : {}),
       }),
     });
   }
@@ -706,12 +714,15 @@ class AuthService {
       body: JSON.stringify({
         user_id: user.id,
         code,
+        is_backup_code: false,
       }),
     });
   }
 
-  async disable2FA(stepUp: TwoFactorStepUp): Promise<{ success: boolean; message: string }> {
-    return this.request<{ success: boolean; message: string }>('/api/auth/2fa/disable', {
+  async disable2FA(
+    stepUp: TwoFactorStepUp,
+  ): Promise<{ success: boolean; message: string; revoked_sessions?: number }> {
+    return this.request<{ success: boolean; message: string; revoked_sessions?: number }>('/api/auth/2fa/disable', {
       method: 'POST',
       body: JSON.stringify(stepUpBody(stepUp)),
     });
@@ -740,14 +751,6 @@ class AuthService {
       method: 'POST',
       body: JSON.stringify(stepUpBody(stepUp)),
     });
-  }
-
-  /** How many unused backup codes remain; the codes themselves are never re-sent. */
-  async getBackupCodesRemaining(): Promise<number> {
-    const response = await this.request<{ backup_codes_remaining?: number }>('/api/auth/2fa/backup-codes', {
-      method: 'GET',
-    });
-    return response.backup_codes_remaining ?? 0;
   }
 
   setTempToken(tempToken: string) {

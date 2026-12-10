@@ -68,11 +68,13 @@ export default function TwoFactorSettings() {
     setIsDisabling(true);
 
     try {
-      await authService.disable2FA(stepUp);
+      const response = await authService.disable2FA(stepUp);
 
       toast({
         title: 'Two-Factor Authentication Disabled',
-        description: 'Your account is no longer protected by 2FA',
+        description: response.revoked_sessions
+          ? `Your account is no longer protected by 2FA. ${response.revoked_sessions} other session(s) were signed out.`
+          : 'Your account is no longer protected by 2FA',
       });
 
       setStatus({ enabled: false, backup_codes_remaining: 0 });
@@ -163,19 +165,28 @@ Keep these codes safe and secure!`;
               <Badge variant={status.enabled ? 'default' : 'secondary'}>
                 {status.enabled ? 'Enabled' : 'Disabled'}
               </Badge>
+              {!status.enabled && status.setup ? (
+                <Badge variant="outline">Setup incomplete</Badge>
+              ) : null}
             </div>
             {status.enabled && (
               <p className="text-sm text-gray-600">
                 {status.backup_codes_remaining} backup codes remaining
               </p>
             )}
+            {!status.enabled && status.setup ? (
+              <p className="text-sm text-gray-600">
+                A secret was generated but no code from it has been verified, so 2FA is not
+                protecting this account yet. Finish the setup to activate it.
+              </p>
+            ) : null}
           </div>
 
           {!status.enabled ? (
             <Button asChild>
               <a href="/auth/setup-2fa">
                 <Icons.plus className="mr-2 h-4 w-4" />
-                Enable 2FA
+                {status.setup ? 'Finish 2FA Setup' : 'Enable 2FA'}
               </a>
             </Button>
           ) : (

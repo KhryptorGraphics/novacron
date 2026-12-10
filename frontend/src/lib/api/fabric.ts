@@ -92,6 +92,10 @@ export type FabricTransfer = {
   measured_bps?: number | null;
   compression?: string | null;
   eta_seconds?: number | null;
+  // Set while a transfer waits behind another one on the same link.
+  queue_position?: number;
+  // Set when the migration failed.
+  error?: string | null;
 };
 
 export type FabricTransferDecisionInputs = {
@@ -189,4 +193,32 @@ export const fabricApi = {
   },
   getTransfer: (transferId: string) =>
     request<FabricTransferDetail>(`/api/transfers/${encodeURIComponent(transferId)}`),
+  // POST /api/transfers admits a migration against the measured link budget:
+  // 202 with the transfer (queued or running), 422 for a cross-architecture
+  // target, 404 when the VM is not on this node. The transfer is then polled
+  // through getTransfer until its status is completed or failed.
+  createTransfer: (body: CreateTransferInput) =>
+    request<CreatedTransfer>('/api/transfers', {
+      method: 'POST',
+      body: JSON.stringify({ kind: 'migration', ...body }),
+    }),
+};
+
+export type CreateTransferInput = {
+  vm_id: string;
+  target_node: string;
+  kind?: 'migration';
+  migration_type?: string;
+  bytes_estimated?: number;
+  compression_override?: string;
+};
+
+export type CreatedTransfer = {
+  transfer_id: string;
+  status: string;
+  eta_seconds?: number | null;
+  queue_position?: number;
+  compression?: string;
+  error?: string;
+  decision_inputs?: FabricTransferDecisionInputs;
 };

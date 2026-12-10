@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { Loader2, Power, Square } from 'lucide-react';
+import { ArrowRightLeft, Loader2, Plus, Power, Square, Trash2 } from 'lucide-react';
 
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -11,10 +11,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useToast } from '@/components/ui/use-toast';
 import AuthGuard from '@/components/auth/AuthGuard';
+import { CreateVMDialog } from '@/components/vm/CreateVMDialog';
+import { DeleteVMDialog } from '@/components/vm/DeleteVMDialog';
+import { MigrateVMDialog } from '@/components/vm/MigrateVMDialog';
 import { useAuth } from '@/hooks/useAuth';
 import { buildApiV1Url } from '@/lib/api/origin';
 import { useVMs } from '@/lib/api/hooks/useVMs';
 import { isOperatorRole } from '@/lib/roles';
+import type { VM } from '@/lib/api/types';
 import { useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 
@@ -77,6 +81,9 @@ function VMInventory() {
   const [debouncedQ, setDebouncedQ] = useState('');
   const [state, setState] = useState<string>('all');
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [migrateTarget, setMigrateTarget] = useState<VM | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<VM | null>(null);
   // The server filters by name; wait for typing to pause before asking.
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedQ(q.trim()), 300);
@@ -121,7 +128,13 @@ function VMInventory() {
             Canonical VM inventory backed by `/api/v1/vms*`.
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {canOperate ? (
+            <Button onClick={() => setCreateOpen(true)}>
+              <Plus className="mr-2 h-4 w-4" aria-hidden="true" />
+              New VM
+            </Button>
+          ) : null}
           <Badge variant="outline">{hasMore ? `${total} shown, more available` : `${total} total`}</Badge>
           <Badge variant="secondary">{running} running</Badge>
           <Badge variant="secondary">{stopped} stopped</Badge>
@@ -221,6 +234,26 @@ function VMInventory() {
                           {busyId === vm.id ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Square className="mr-2 h-4 w-4" />}
                           Stop
                         </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          aria-label={`Migrate ${vm.name}`}
+                          title="Migrate to another fabric node"
+                          disabled={busyId === vm.id}
+                          onClick={() => setMigrateTarget(vm)}
+                        >
+                          <ArrowRightLeft className="h-4 w-4" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          aria-label={`Delete ${vm.name}`}
+                          title="Delete this VM and its disk"
+                          disabled={busyId === vm.id}
+                          onClick={() => setDeleteTarget(vm)}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
                       </div>
                       ) : (
                         <span className="text-xs text-muted-foreground">View only</span>
@@ -241,6 +274,30 @@ function VMInventory() {
           ) : null}
         </CardContent>
       </Card>
+
+      {canOperate ? (
+        <>
+          <CreateVMDialog open={createOpen} onOpenChange={setCreateOpen} />
+          <MigrateVMDialog
+            vmId={migrateTarget?.id ?? ''}
+            vmName={migrateTarget?.name ?? ''}
+            sourceNodeId={migrateTarget?.node_id}
+            open={migrateTarget !== null}
+            onOpenChange={(open) => {
+              if (!open) setMigrateTarget(null);
+            }}
+          />
+          <DeleteVMDialog
+            vmId={deleteTarget?.id ?? ''}
+            vmName={deleteTarget?.name ?? ''}
+            open={deleteTarget !== null}
+            onOpenChange={(open) => {
+              if (!open) setDeleteTarget(null);
+            }}
+            onDeleted={() => setDeleteTarget(null)}
+          />
+        </>
+      ) : null}
     </div>
   );
 }

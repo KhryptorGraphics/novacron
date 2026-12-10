@@ -22,20 +22,36 @@ export type VMPage = {
 // The largest page GET /vms serves.
 export const VM_PAGE_MAX = 1000;
 
+// POST /vms body (docs/CANONICAL_CONTRACT_MATRIX.md, "POST /api/v1/vms").
+// `image` is the bare FILE NAME of a boot image in the creating node's images
+// directory (GET /api/images); empty means a blank disk. `node_id` empty/"auto"
+// best-fits across the fabric, a peer id dispatches there, and `network_id`
+// forces local placement because a catalog bridge exists on one node only.
 export type CreateVMBody = {
   name: string;
-  type?: string | undefined;      // VMType / driver, e.g. "kvm" (multi-arch selector)
-  cpu?: number | undefined;       // vCPU shares
-  memory?: number | undefined;    // MB (backend expects megabytes)
-  disk?: number | undefined;      // GB
+  vcpus?: number | undefined;        // 1..256
+  cpu_shares?: number | undefined;
+  memory_mb?: number | undefined;
+  disk_size_gb?: number | undefined;
   image?: string | undefined;
   tags?: Record<string, string> | undefined;
-  network_id?: string | undefined; // catalog network (GET /networks) to bridge the primary NIC onto
+  node_id?: string | undefined;
+  network_id?: string | undefined;
+};
+
+export type CreatedVM = VM & {
+  status?: string;
+  vcpus?: number;
+  memory_mb?: number;
+  disk_gb?: number;
+  placed_on?: string;
+  placed_by?: string;
 };
 
 export const listVMs = (params?: ListVMsParams) => apiGet<VMPage>('/vms', params);
 export const getVM = (id: string) => apiGet<VM>(`/vms/${id}`);
-export const createVM = (body: CreateVMBody) => apiPost<VM>('/vms', body, { role: 'operator' });
+export const createVM = (body: CreateVMBody) =>
+  bareRequest<CreatedVM>('/vms', { method: 'POST', body: JSON.stringify(body) });
 export const postVMAction = (id: string, action: 'start' | 'stop' | 'restart' | 'pause' | 'resume', opts?: { role?: 'viewer'|'operator' | undefined }) =>
   apiPost<VM>(`/vms/${id}/${action}`, undefined, opts);
 
@@ -74,9 +90,46 @@ export type RestoreTargetNode = {
   reachable: boolean;
 };
 
+// DELETE /vms/{id}: removes the guest, then its row; a driver failure keeps the
+// row and answers 500.
+export const deleteVM = (id: string) =>
+  bareRequest<{ id: string; status: string }>(`/vms/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+// GET /vms/{id}/metrics is the newest vm_metrics sample (percentages 0-100);
+// 204 when the VM has no sample yet.
+export type VMMetrics = {
+  id: string;
+  cpu_usage: number;
+  memory_usage: number;
+};
+
+export const getVMMetrics = (id: string) =>
+  bareRequest<VMMetrics | null>(`/vms/${encodeURIComponent(id)}/metrics`);
+
+// GET /networks returns a bare array of catalog networks (host bridges of this
+// node). Attaching one forces local placement.
+export type CatalogNetwork = {
+  id: string;
+  name: string;
+  bridge?: string;
+  cidr?: string;
+  shared?: boolean;
+  organization_id?: string;
+  vm_count?: number;
+};
+
+export const listNetworks = async (): Promise<CatalogNetwork[]> => {
+  const payload = await bareRequest<unknown>('/networks');
+  if (Array.isArray(payload)) {
+    return payload as CatalogNetwork[];
+  }
+  const networks = (payload as { networks?: unknown } | null)?.networks;
+  return Array.isArray(networks) ? (networks as CatalogNetwork[]) : [];
+};
+
 // These routes answer bare JSON and `{"error": "..."}` on failure, unlike the
 // enveloped apiGet/apiPost helpers above.
-async function backupRequest<T>(path: string, init: RequestInit = {}, url: string = buildApiV1Url(path)): Promise<T> {
+async function bareRequest<T>(path: string, init: RequestInit = {}, url: string = buildApiV1Url(path)): Promise<T> {
   const token = typeof window !== 'undefined' ? window.localStorage.getItem('novacron_token') : null;
   const response = await fetch(url, {
     ...init,
@@ -104,6 +157,9 @@ async function backupRequest<T>(path: string, init: RequestInit = {}, url: strin
   }
   return body as T;
 }
+
+// The backup routes use the same bare-JSON shape; keep the historical name.
+const backupRequest = bareRequest;
 
 export const listVMBackups = async (vmId: string): Promise<VMBackup[]> => {
   const payload = await backupRequest<{ backups?: VMBackup[] } | null>(`/vms/${encodeURIComponent(vmId)}/backups`);
