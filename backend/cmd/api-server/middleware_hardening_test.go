@@ -137,7 +137,7 @@ func TestBuildCanonicalServerWiring(t *testing.T) {
 	defer db.Close()
 
 	authManager := auth.NewSimpleAuthManager("test-secret", db)
-	services, err := initializeCanonicalServices(cfg, db, authManager)
+	services, err := initializeCanonicalServices(cfg, db, authManager, nil)
 	if err != nil {
 		t.Fatalf("initializeCanonicalServices: %v", err)
 	}

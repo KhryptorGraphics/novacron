@@ -135,7 +135,11 @@ func run() int {
 
 	maxSessionsPerUser = cfg.Auth.MaxSessionsPerUser
 	authManager := auth.NewSimpleAuthManager(cfg.Auth.Secret, db)
-	services, err := initializeCanonicalServices(cfg, db, authManager)
+	// The VM manager is constructed first so the websocket handler can carry
+	// it (VM lookups) and the guest console service (serial-console bridge);
+	// its loops start after reconcileNetworks below.
+	vmManager := newVMManager(cfg)
+	services, err := initializeCanonicalServices(cfg, db, authManager, vmManager)
 	if err != nil {
 		appLogger.Fatal("Failed to initialize canonical backend services", "error", err)
 	}
@@ -144,8 +148,6 @@ func run() int {
 	// Catalog networks are host bridges, which do not survive a reboot:
 	// re-provision them before any guest on them can be (re)started.
 	reconcileNetworks(db, services.networkProvisioner)
-
-	vmManager := newVMManager(cfg)
 
 	// Start the VM manager loops so updateLoop/cleanupLoop run
 	if vmManager != nil {
@@ -2413,7 +2415,7 @@ func pidFileAlive(path, vmID string) bool {
 	return strings.Contains(string(cmdline), "qemu") && strings.Contains(string(cmdline), vmID)
 }
 
-func initializeCanonicalServices(cfg *config.Config, db *sql.DB, authManager *auth.SimpleAuthManager) (*canonicalServices, error) {
+func initializeCanonicalServices(cfg *config.Config, db *sql.DB, authManager *auth.SimpleAuthManager, vmManager *core_vm.VMManager) (*canonicalServices, error) {
 	auditLogger := audit.NewSimpleAuditLogger()
 	twoFactorService := auth.NewTwoFactorService("NovaCron", twoFactorEncryptionKey(cfg, authManager), db)
 	securityHandlers := securityapi.NewSecurityHandlers(twoFactorService, auditLogger).WithRBACStore(securityapi.NewPostgresRBACStore(db))
@@ -2428,7 +2430,7 @@ func initializeCanonicalServices(cfg *config.Config, db *sql.DB, authManager *au
 	graphqlResolver := graphqlapi.NewResolverWithVolumeStore(volumeStore)
 	websocketLogger := logrus.New()
 	websocketLogger.SetLevel(logrus.InfoLevel)
-	websocketHandler := websocketapi.NewWebSocketHandler(nil, nil,
+	websocketHandler := websocketapi.NewWebSocketHandler(vmManager, newVMConsoleService(vmManager),
 		websocketapi.AllowedOrigins(cfg.CORS.AllowedOrigins),
 		websocketapi.MetricsProvider(func() map[string]interface{} { return hostMetrics(vmBasePath(cfg)) }),
 		websocketLogger)

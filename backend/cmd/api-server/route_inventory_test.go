@@ -80,7 +80,7 @@ func walkLiveRoutes(t *testing.T) []liveRoute {
 	cfg.Auth.AllowRegistration = true
 	t.Cleanup(func() { selfRegistration.Store(false) })
 	am := auth.NewSimpleAuthManager("route-inventory-jwt-secret", db)
-	services, err := initializeCanonicalServices(cfg, db, am)
+	services, err := initializeCanonicalServices(cfg, db, am, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

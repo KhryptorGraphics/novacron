@@ -27,7 +27,7 @@ func TestOrchestrationRoutesRequireAdmin(t *testing.T) {
 	}
 	defer db.Close()
 
-	services, err := initializeCanonicalServices(cfg, db, auth.NewSimpleAuthManager("test-secret", db))
+	services, err := initializeCanonicalServices(cfg, db, auth.NewSimpleAuthManager("test-secret", db), nil)
 	if err != nil {
 		t.Fatalf("initializeCanonicalServices: %v", err)
 	}

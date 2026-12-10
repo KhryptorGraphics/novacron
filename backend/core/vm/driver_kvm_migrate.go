@@ -43,6 +43,34 @@ func (d *KVMDriverEnhanced) runtimeDir(vmInfo *KVMVMInfo) string {
 	return filepath.Dir(vmInfo.DiskPath)
 }
 
+// consoleChardevSpec is the -chardev value for a guest's serial console: a
+// unix socket the api-server's console service bridges operator terminals to,
+// with guest output also written to console.log so boot stays observable when
+// no client is attached. server=on,wait=off lets qemu listen without blocking
+// startup. Verified on qemu that the logfile captures boot output with no
+// client attached and the listener accepts a fresh connection after a client
+// disconnects.
+func consoleChardevSpec(sockDir string) string {
+	return fmt.Sprintf("socket,id=ncserial,path=%s,server=on,wait=off,logfile=%s",
+		filepath.Join(sockDir, "console.sock"), filepath.Join(sockDir, "console.log"))
+}
+
+// ConsoleSocketPath returns the unix socket of a running VM's serial console
+// (see consoleChardevSpec). The api-server's console service dials it to
+// bridge operator terminals; a stopped or unknown VM has no console.
+func (d *KVMDriverEnhanced) ConsoleSocketPath(vmID string) (string, error) {
+	d.vmLock.RLock()
+	defer d.vmLock.RUnlock()
+	vmInfo, ok := d.vms[vmID]
+	if !ok {
+		return "", fmt.Errorf("VM %s not found", vmID)
+	}
+	if vmInfo.State != StateRunning {
+		return "", fmt.Errorf("VM %s is not running", vmID)
+	}
+	return filepath.Join(d.runtimeDir(vmInfo), "console.sock"), nil
+}
+
 // StartMigrationSource starts an already-created VM in shared-storage mode
 // (file.locking=off) so a migration destination can open the same disk/vars.
 // Caller = the source side of a migration. It is otherwise identical to Start.

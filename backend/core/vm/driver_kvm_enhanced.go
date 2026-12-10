@@ -987,8 +987,11 @@ func (d *KVMDriverEnhanced) buildQEMUArgs(vmInfo *KVMVMInfo) []string {
 		"-monitor", fmt.Sprintf("unix:%s,server,nowait", vmInfo.MonitorPath),
 		// Dedicated QMP socket for programmatic control (migration handshake).
 		"-qmp", fmt.Sprintf("unix:%s,server,nowait", filepath.Join(sockDir, "qmp.sock")),
-		// Capture the guest serial console so boot is observable.
-		"-serial", "file:"+filepath.Join(sockDir, "console.log"),
+		// Guest serial console: an interactive unix socket the api-server's
+		// console service bridges to, with guest output also logged so boot
+		// stays observable when no client is attached (see consoleChardevSpec).
+		"-chardev", consoleChardevSpec(sockDir),
+		"-serial", "chardev:ncserial",
 		"-pidfile", filepath.Join(sockDir, "qemu.pid"),
 	)
 

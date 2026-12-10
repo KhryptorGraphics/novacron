@@ -393,7 +393,7 @@ func TestCanonicalServerHardening(t *testing.T) {
 	}
 	defer db.Close()
 	authManager := auth.NewSimpleAuthManager(testJWTSecret, db)
-	services, err := initializeCanonicalServices(cfg, db, authManager)
+	services, err := initializeCanonicalServices(cfg, db, authManager, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -35,7 +35,7 @@ func TestCanonicalLogStreamDeliversGlobalLoggerEntries(t *testing.T) {
 	}
 	defer db.Close()
 	authManager := auth.NewSimpleAuthManager("test-secret", nil)
-	services, err := initializeCanonicalServices(cfg, db, authManager)
+	services, err := initializeCanonicalServices(cfg, db, authManager, nil)
 	if err != nil {
 		t.Fatalf("initializeCanonicalServices: %v", err)
 	}
