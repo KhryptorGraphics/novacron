@@ -39,7 +39,7 @@ httpx>=0.24.0,<1.0.0
 
 # --- Database & cache ---
 sqlalchemy>=2.0.0,<3.0.0
-alembic>=1.11.0,<2.0.0
+alembic>=1.20.1,<2.0.0
 redis>=4.5.0,<5.0.0
 # aioredis>=2.0.0,<3.0.0 was dropped (novacron-sdu): every aioredis release does
 # `from distutils.version import StrictVersion`, and distutils was removed from
