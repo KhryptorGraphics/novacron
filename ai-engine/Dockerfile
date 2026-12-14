@@ -1,7 +1,7 @@
 # AI Operations Engine Dockerfile
 # Python 3.13: requirements.txt cannot be satisfied on 3.12, where
 # alibi-detect is selected and needs numpy<2 while the core set needs >=2.1.
-FROM python:3.13-slim
+FROM python:3.15-slim
 
 # Set environment variables
 ENV PYTHONDONTWRITEBYTECODE=1 \
