@@ -9,7 +9,7 @@
 # Node 26 LTS, the major CI tests on (NODE_VERSION in .github/workflows): its
 # bundled npm 11 is the version package-lock.json is maintained with (npm 10
 # in Node 22 rejects the lock's `overrides`).
-FROM node:26.14.0-alpine AS deps
+FROM node:26.15.0-alpine AS deps
 
 WORKDIR /app
 
@@ -33,7 +33,7 @@ COPY frontend/ ./
 
 RUN npm run build
 
-FROM node:26.14.0-alpine AS runner
+FROM node:26.15.0-alpine AS runner
 
 WORKDIR /app
 
