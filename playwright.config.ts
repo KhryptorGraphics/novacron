@@ -1,4 +1,23 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { defineConfig, devices } from '@playwright/test';
+
+/**
+ * WSL hosts (WSLg) can leave Chromium with a compositor that never fires
+ * requestAnimationFrame, so Playwright's "visible, enabled and stable" waits
+ * time out on every click. These two flags restore animation frames there;
+ * CI runners are not WSL and launch unmodified.
+ *
+ * Override: NOVACRON_E2E_GPU_FLAGS=0 disables, =1 forces the flags anywhere.
+ */
+function wslGpuWorkaroundArgs(): string[] {
+  const mode = process.env.NOVACRON_E2E_GPU_FLAGS;
+  if (mode === '0') return [];
+  const isWsl =
+    process.platform === 'linux' &&
+    existsSync('/proc/version') &&
+    readFileSync('/proc/version', 'utf8').toLowerCase().includes('microsoft');
+  return mode === '1' || isWsl ? ['--disable-gpu-compositing', '--disable-software-rasterizer'] : [];
+}
 
 /**
  * Playwright configuration for the NovaCron browser suite (tests/e2e).
@@ -39,7 +58,10 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
-      use: { ...devices['Desktop Chrome'] },
+      use: {
+        ...devices['Desktop Chrome'],
+        launchOptions: { args: wslGpuWorkaroundArgs() },
+      },
     },
   ],
   outputDir: 'tests/e2e/reports/artifacts',
