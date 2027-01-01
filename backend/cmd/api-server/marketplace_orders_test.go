@@ -350,6 +350,7 @@ func TestMarketplaceOrderRefusesHostImagePaths(t *testing.T) {
 			t.Cleanup(func() { createOrderVM = prev })
 			if c.offerRead {
 				expectListedOffer(mock, "active", "active")
+				expectDrainState(mock, "node-1", "")
 			} else {
 				expectCaller(mock, mpUserA, mpOrgA)
 			}

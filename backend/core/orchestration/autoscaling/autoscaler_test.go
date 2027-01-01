@@ -260,7 +260,7 @@ func TestScalingDecisionEngine(t *testing.T) {
 			ActiveVMs:   3,
 		}
 
-		decision, err := engine.MakeDecision(prediction, current)
+		decision, err := engine.MakeDecision(prediction, current, nil)
 		require.NoError(t, err)
 		assert.Equal(t, "test-target", decision.TargetID)
 		assert.Equal(t, ScalingActionScaleUp, decision.Action)
@@ -300,7 +300,7 @@ func TestScalingDecisionEngine(t *testing.T) {
 			ActiveVMs:   5,
 		}
 
-		decision, err := freshEngine.MakeDecision(prediction, current)
+		decision, err := freshEngine.MakeDecision(prediction, current, nil)
 		require.NoError(t, err)
 		assert.Equal(t, ScalingActionScaleDown, decision.Action)
 		assert.True(t, decision.TargetScale < decision.CurrentScale)
@@ -322,7 +322,7 @@ func TestScalingDecisionEngine(t *testing.T) {
 			ActiveVMs:   3,
 		}
 
-		decision, err := engine.MakeDecision(prediction, current)
+		decision, err := engine.MakeDecision(prediction, current, nil)
 		require.NoError(t, err)
 		assert.Equal(t, ScalingActionNoAction, decision.Action)
 		assert.Equal(t, decision.CurrentScale, decision.TargetScale)
@@ -350,12 +350,12 @@ func TestScalingDecisionEngine(t *testing.T) {
 		}
 
 		// First decision should trigger scaling
-		decision1, err := engine.MakeDecision(prediction, current)
+		decision1, err := engine.MakeDecision(prediction, current, nil)
 		require.NoError(t, err)
 		assert.Equal(t, ScalingActionScaleUp, decision1.Action)
 
 		// Second decision immediately after should be in cooldown
-		decision2, err := engine.MakeDecision(prediction, current)
+		decision2, err := engine.MakeDecision(prediction, current, nil)
 		require.NoError(t, err)
 		assert.Equal(t, ScalingActionNoAction, decision2.Action)
 		assert.Contains(t, decision2.Reason, "cooldown")
@@ -364,7 +364,7 @@ func TestScalingDecisionEngine(t *testing.T) {
 		time.Sleep(150 * time.Millisecond)
 
 		// Third decision should work again
-		decision3, err := engine.MakeDecision(prediction, current)
+		decision3, err := engine.MakeDecision(prediction, current, nil)
 		require.NoError(t, err)
 		assert.Equal(t, ScalingActionScaleUp, decision3.Action)
 	})
@@ -383,7 +383,7 @@ func TestScalingDecisionEngine(t *testing.T) {
 			ActiveVMs: 2,
 		}
 
-		engine.MakeDecision(prediction, current)
+		engine.MakeDecision(prediction, current, nil)
 
 		state, exists := engine.GetScaleState("state-target")
 		assert.True(t, exists)
@@ -392,122 +392,241 @@ func TestScalingDecisionEngine(t *testing.T) {
 	})
 }
 
-func TestARIMAPredictor(t *testing.T) {
-	predictor := NewARIMAPredictor(ARIMAOrder{P: 2, D: 1, Q: 1})
-
-	// Generate test data
-	testData := generateTestMetrics(20)
-
-	t.Run("Train", func(t *testing.T) {
-		err := predictor.Train(testData)
-		require.NoError(t, err)
-		assert.True(t, predictor.GetAccuracy() >= 0)
-	})
-
-	t.Run("TrainInsufficientData", func(t *testing.T) {
-		shortData := generateTestMetrics(5)
-		err := predictor.Train(shortData)
-		assert.Error(t, err)
-	})
-
-	t.Run("Predict", func(t *testing.T) {
-		predictor.Train(testData)
-
-		current := testData[len(testData)-1]
-		prediction, err := predictor.Predict(current, 30)
-		require.NoError(t, err)
-
-		assert.Equal(t, current.TargetID, prediction.TargetID)
-		assert.Equal(t, 30, prediction.HorizonMinutes)
-		assert.True(t, prediction.PredictedCPU >= 0)
-		assert.True(t, prediction.Confidence >= 0)
-	})
-
-	t.Run("PredictWithoutTraining", func(t *testing.T) {
-		freshPredictor := NewARIMAPredictor(ARIMAOrder{P: 1, D: 1, Q: 1})
-		current := testData[0]
-
-		_, err := freshPredictor.Predict(current, 30)
-		assert.Error(t, err)
-	})
-
-	t.Run("GetModelInfo", func(t *testing.T) {
-		predictor.Train(testData)
-		info := predictor.GetModelInfo()
-
-		assert.Equal(t, "ARIMA", info.ModelType)
-		assert.NotZero(t, info.DataPoints)
-		assert.True(t, info.Accuracy >= 0 && info.Accuracy <= 1)
-	})
-}
-
-func TestNeuralNetworkPredictor(t *testing.T) {
-	predictor := NewNeuralNetworkPredictor(5)
-
-	// Generate test data
-	testData := generateTestMetrics(30)
-
-	t.Run("Train", func(t *testing.T) {
-		err := predictor.Train(testData)
-		require.NoError(t, err)
-		assert.True(t, predictor.GetAccuracy() >= 0)
-	})
-
-	t.Run("TrainInsufficientData", func(t *testing.T) {
-		shortData := generateTestMetrics(10)
-		err := predictor.Train(shortData)
-		assert.Error(t, err)
-	})
-
-	t.Run("Predict", func(t *testing.T) {
-		predictor.Train(testData)
-
-		current := testData[len(testData)-1]
-		prediction, err := predictor.Predict(current, 30)
-		require.NoError(t, err)
-
-		assert.Equal(t, current.TargetID, prediction.TargetID)
-		assert.Equal(t, 30, prediction.HorizonMinutes)
-		assert.True(t, prediction.PredictedCPU >= 0)
-		assert.True(t, prediction.Confidence >= 0)
-	})
-
-	t.Run("GetModelInfo", func(t *testing.T) {
-		predictor.Train(testData)
-		info := predictor.GetModelInfo()
-
-		assert.Equal(t, "NeuralNetwork", info.ModelType)
-		assert.NotZero(t, info.DataPoints)
-		assert.True(t, info.Accuracy >= 0 && info.Accuracy <= 1)
-	})
-}
-
-// Helper functions
-
-func generateTestMetrics(count int) []*MetricsData {
-	metrics := make([]*MetricsData, count)
-	baseTime := time.Now().Add(-time.Duration(count) * time.Minute)
-
-	for i := 0; i < count; i++ {
-		// Generate somewhat realistic CPU usage pattern
-		cpuUsage := 0.3 + 0.4*float64(i%10)/10.0 // Oscillating pattern
-		if i > count/2 {
-			cpuUsage += 0.2 // Trend upward
+// rampSamples are one sample every 30s ending at end. CPU starts at start and
+// grows by perMinute; memory stays at 0.4.
+func rampSamples(end time.Time, count int, start, perMinute float64) []*MetricsData {
+	first := end.Add(-time.Duration(count-1) * 30 * time.Second)
+	samples := make([]*MetricsData, count)
+	for i := range samples {
+		at := first.Add(time.Duration(i) * 30 * time.Second)
+		samples[i] = &MetricsData{
+			Timestamp: at, TargetID: "host",
+			CPUUsage: start + perMinute*at.Sub(first).Minutes(), MemoryUsage: 0.4,
 		}
+	}
+	return samples
+}
 
-		metrics[i] = &MetricsData{
-			Timestamp:   baseTime.Add(time.Duration(i) * time.Minute),
-			TargetID:    "test-target",
-			TargetType:  "vm",
-			CPUUsage:    cpuUsage,
-			MemoryUsage: cpuUsage * 0.8, // Memory correlates with CPU
-			NetworkIO:   10.0 + float64(i%5),
-			DiskIO:      100.0 + float64(i%10)*10,
-			ActiveVMs:   3 + i%3,
+func TestTrendPredictor(t *testing.T) {
+	end := time.Now()
+
+	t.Run("ExtendsTheTrendOfTheSamples", func(t *testing.T) {
+		predictor := NewTrendPredictor()
+		samples := rampSamples(end, 41, 0.2, 0.01) // 20 minutes, from 0.2 to 0.4
+		require.NoError(t, predictor.Train(samples))
+		newest := samples[len(samples)-1]
+
+		prediction, err := predictor.Predict(newest, 10)
+		require.NoError(t, err)
+		assert.InDelta(t, 0.5, prediction.PredictedCPU, 1e-9)
+		assert.InDelta(t, 0.4, prediction.PredictedMemory, 1e-9)
+		assert.Equal(t, TrendIncreasing, prediction.TrendDirection)
+		assert.InDelta(t, 1.0, prediction.Confidence, 1e-9)
+
+		// Twice as far ahead as the data reaches back: half as confident.
+		far, err := predictor.Predict(newest, 40)
+		require.NoError(t, err)
+		assert.InDelta(t, 0.8, far.PredictedCPU, 1e-9)
+		assert.InDelta(t, 0.5, far.Confidence, 1e-9)
+
+		info := predictor.GetModelInfo()
+		assert.Equal(t, "linear_trend", info.ModelType)
+		assert.Equal(t, 41, info.DataPoints)
+		assert.InDelta(t, 1.0, info.Accuracy, 1e-9)
+	})
+
+	t.Run("NoSlopeGivesTheAverage", func(t *testing.T) {
+		samples := rampSamples(end, 41, 0, 0)
+		for i, sample := range samples {
+			sample.CPUUsage = 0.3 + 0.2*float64(i%2)
+		}
+		predictor := NewTrendPredictor()
+		require.NoError(t, predictor.Train(samples))
+
+		prediction, err := predictor.Predict(samples[len(samples)-1], 20)
+		require.NoError(t, err)
+		assert.InDelta(t, (21*0.3+20*0.5)/41, prediction.PredictedCPU, 1e-9)
+		assert.Equal(t, TrendStable, prediction.TrendDirection)
+		assert.Less(t, prediction.Confidence, 0.95, "a noisy series is not a certain forecast")
+	})
+
+	t.Run("FitsRecentSamplesOnly", func(t *testing.T) {
+		old := rampSamples(end.Add(-2*time.Hour), 40, 0.9, 0)
+		predictor := NewTrendPredictor()
+		require.NoError(t, predictor.Train(append(old, rampSamples(end, 20, 0.2, 0)...)))
+
+		prediction, err := predictor.Predict(&MetricsData{Timestamp: end}, 10)
+		require.NoError(t, err)
+		assert.InDelta(t, 0.2, prediction.PredictedCPU, 1e-9)
+		assert.Equal(t, 20, predictor.GetModelInfo().DataPoints)
+	})
+
+	t.Run("NeedsEnoughData", func(t *testing.T) {
+		predictor := NewTrendPredictor()
+		_, err := predictor.Predict(&MetricsData{}, 10)
+		require.ErrorIs(t, err, ErrInsufficientData)
+
+		require.ErrorIs(t, predictor.Train(nil), ErrInsufficientData)
+		require.ErrorIs(t, predictor.Train(rampSamples(end, 9, 0.2, 0.01)), ErrInsufficientData, "too few")
+		burst := rampSamples(end, 20, 0.2, 0.01)
+		for i, sample := range burst {
+			sample.Timestamp = end.Add(time.Duration(i-len(burst)) * time.Second)
+		}
+		require.ErrorIs(t, predictor.Train(burst), ErrInsufficientData, "too close together")
+		assert.Zero(t, predictor.GetModelInfo().DataPoints)
+	})
+}
+
+func newQuietAutoScaler(t *testing.T, source MetricsSource) *DefaultAutoScaler {
+	t.Helper()
+	logger := logrus.New()
+	logger.SetLevel(logrus.ErrorLevel)
+	autoScaler := NewDefaultAutoScaler(logger, nil)
+	require.NoError(t, autoScaler.SetMetricsSource(source))
+	return autoScaler
+}
+
+func TestMonitoringCycleTrainsTheModel(t *testing.T) {
+	// The source replays one sample a minute, CPU rising by 0.01 each.
+	start := time.Now().Add(-20 * time.Minute)
+	minute := 0
+	autoScaler := newQuietAutoScaler(t, func() (*MetricsData, error) {
+		minute++
+		return &MetricsData{
+			Timestamp: start.Add(time.Duration(minute) * time.Minute), TargetID: "host",
+			CPUUsage: 0.3 + 0.01*float64(minute), MemoryUsage: 0.5,
+		}, nil
+	})
+	require.NoError(t, autoScaler.AddTarget(&AutoScalerTarget{ID: "web", Type: "vm", Enabled: true}))
+
+	before, err := autoScaler.GetScalingDecision("web")
+	require.NoError(t, err)
+	assert.True(t, before.RecommendationOnly)
+	assert.Equal(t, "web", before.TargetID)
+	assert.Contains(t, before.Reason, "no forecast")
+	assert.Equal(t, "unavailable", before.Metadata["forecast"])
+
+	for range 12 {
+		autoScaler.performMonitoringCycle()
+	}
+
+	prediction, err := autoScaler.GetPrediction("web", 10)
+	require.NoError(t, err)
+	assert.Equal(t, "web", prediction.TargetID)
+	assert.Equal(t, "host", prediction.Metadata["samples_from"])
+	assert.InDelta(t, 0.3+0.01*float64(minute+10), prediction.PredictedCPU, 1e-9)
+	assert.GreaterOrEqual(t, autoScaler.GetStatus().ModelInfo.DataPoints, 10)
+
+	after, err := autoScaler.GetScalingDecision("web")
+	require.NoError(t, err)
+	assert.NotContains(t, after.Reason, "no forecast")
+
+	_, err = autoScaler.GetPrediction("unknown", 10)
+	assert.Error(t, err)
+}
+
+func TestThresholdsApplyToTheirTargetOnly(t *testing.T) {
+	autoScaler := newQuietAutoScaler(t, func() (*MetricsData, error) {
+		return &MetricsData{TargetID: "host", CPUUsage: 0.6, MemoryUsage: 0.5, ActiveVMs: 2}, nil
+	})
+	add := func(id string, scaleUpAt float64) {
+		require.NoError(t, autoScaler.AddTarget(&AutoScalerTarget{ID: id, Enabled: true, Thresholds: &ScalingThresholds{
+			CPUScaleUpThreshold: scaleUpAt, CPUScaleDownThreshold: 0.1,
+			MemoryScaleUpThreshold: 0.9, MemoryScaleDownThreshold: 0.1,
+			MinReplicas: 1, MaxReplicas: 10, CooldownPeriod: time.Hour,
+		}}))
+	}
+	decide := func(id string) *ScalingDecision {
+		decision, err := autoScaler.GetScalingDecision(id)
+		require.NoError(t, err)
+		return decision
+	}
+	add("eager", 0.5)
+	add("relaxed", 0.9)
+	add("eager-too", 0.5)
+
+	assert.Equal(t, ScalingActionScaleUp, decide("eager").Action)
+	assert.Equal(t, ScalingActionNoAction, decide("relaxed").Action)
+	// The cooldown of one target does not hold another back.
+	assert.Equal(t, ScalingActionScaleUp, decide("eager-too").Action)
+	assert.Contains(t, decide("eager").Reason, "cooldown")
+
+	// A removed target leaves no cooldown behind.
+	require.NoError(t, autoScaler.RemoveTarget("eager"))
+	add("eager", 0.5)
+	assert.Equal(t, ScalingActionScaleUp, decide("eager").Action)
+}
+
+func TestReplicaCountsComeFromTheMeasurement(t *testing.T) {
+	replicas, usage := 2, 0.95
+	autoScaler := newQuietAutoScaler(t, func() (*MetricsData, error) {
+		return &MetricsData{TargetID: "host", CPUUsage: usage, MemoryUsage: usage, ActiveVMs: replicas}, nil
+	})
+	// No cooldown, so that every call decides again.
+	require.NoError(t, autoScaler.AddTarget(&AutoScalerTarget{ID: "web", Enabled: true, Thresholds: &ScalingThresholds{
+		CPUScaleUpThreshold: 0.7, CPUScaleDownThreshold: 0.3,
+		MemoryScaleUpThreshold: 0.8, MemoryScaleDownThreshold: 0.4,
+		MinReplicas: 1, MaxReplicas: 10,
+	}}))
+	decide := func() *ScalingDecision {
+		decision, err := autoScaler.GetScalingDecision("web")
+		require.NoError(t, err)
+		return decision
+	}
+
+	assert.Equal(t, 2, decide().CurrentScale)
+	replicas = 5
+	counted := decide()
+	assert.Equal(t, 5, counted.CurrentScale, "the count follows the latest sample")
+	assert.Greater(t, counted.TargetScale, 5)
+
+	// Uncounted: the direction both ways, and no invented numbers.
+	replicas = 0
+	for want, level := range map[ScalingAction]float64{ScalingActionScaleUp: 0.95, ScalingActionScaleDown: 0.05} {
+		usage = level
+		decision := decide()
+		assert.Equal(t, want, decision.Action)
+		assert.Zero(t, decision.CurrentScale, want)
+		assert.Zero(t, decision.TargetScale, want)
+	}
+}
+
+func TestThresholdsMustBeFractions(t *testing.T) {
+	autoScaler := newQuietAutoScaler(t, func() (*MetricsData, error) { return fixedSample(), nil })
+	thresholds := func(scaleUpAt, scaleDownAt float64) *ScalingThresholds {
+		return &ScalingThresholds{
+			CPUScaleUpThreshold: scaleUpAt, CPUScaleDownThreshold: scaleDownAt,
+			MemoryScaleUpThreshold: 0.8, MemoryScaleDownThreshold: 0.2,
+			MinReplicas: 1, MaxReplicas: 10,
 		}
 	}
 
-	return metrics
+	for name, invalid := range map[string]*ScalingThresholds{
+		"percentages": thresholds(80, 20),
+		"negative":    thresholds(0.8, -0.1),
+		"inverted":    thresholds(0.2, 0.8),
+	} {
+		err := autoScaler.AddTarget(&AutoScalerTarget{ID: "web", Thresholds: invalid})
+		assert.ErrorIs(t, err, ErrInvalidThresholds, name)
+	}
+	assert.Empty(t, autoScaler.GetTargets(), "a rejected target must not be stored")
+
+	// A rejected replacement leaves the stored target as it was.
+	require.NoError(t, autoScaler.AddTarget(&AutoScalerTarget{ID: "web", Thresholds: thresholds(0.8, 0.2)}))
+	require.ErrorIs(t, autoScaler.AddTarget(&AutoScalerTarget{ID: "web", Thresholds: thresholds(80, 20)}), ErrInvalidThresholds)
+	assert.Equal(t, 0.8, autoScaler.GetTargets()["web"].Thresholds.CPUScaleUpThreshold)
+}
+
+func TestStatusReportsUptimeWhileMonitoring(t *testing.T) {
+	autoScaler := newQuietAutoScaler(t, func() (*MetricsData, error) { return fixedSample(), nil })
+	assert.Zero(t, autoScaler.GetStatus().Uptime)
+
+	require.NoError(t, autoScaler.StartMonitoring())
+	time.Sleep(20 * time.Millisecond)
+	assert.GreaterOrEqual(t, autoScaler.GetStatus().Uptime, 20*time.Millisecond)
+
+	require.NoError(t, autoScaler.StopMonitoring())
+	assert.Zero(t, autoScaler.GetStatus().Uptime)
 }
 func TestHandleMetricsConcurrentWithTargetMutation(t *testing.T) {
 	logger := logrus.New()

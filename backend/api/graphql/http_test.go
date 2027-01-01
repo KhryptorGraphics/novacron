@@ -27,13 +27,12 @@ func TestNewVolumeHTTPHandlerSupportsVolumeLifecycle(t *testing.T) {
 	handler := asRole("admin", NewVolumeHTTPHandler(NewResolverWithVolumeStore(store)))
 
 	createBody := requestEnvelope{
-		Query: "mutation CreateVolume($input: CreateVolumeInput!) { createVolume(input: $input) { id name size tier vmId } }",
+		Query: "mutation CreateVolume($input: CreateVolumeInput!) { createVolume(input: $input) { id name size tier } }",
 		Variables: map[string]interface{}{
 			"input": map[string]interface{}{
 				"name": "phase3-volume",
 				"size": 8,
 				"tier": "HOT",
-				"vmId": "vm-42",
 			},
 		},
 	}
@@ -169,6 +168,66 @@ func TestVolumeListHonorsOptionalPagination(t *testing.T) {
 	}
 }
 
+func TestDeleteVolumeRemovesVolumeAndFiles(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	store, err := corestorage.NewStorageManager(corestorage.StorageManagerConfig{BasePath: dir})
+	if err != nil {
+		t.Fatalf("create storage manager: %v", err)
+	}
+	handler := asRole("admin", NewVolumeHTTPHandler(NewResolverWithVolumeStore(store)))
+
+	rec := postEnvelope(t, handler, createEnvelope("doomed", 1))
+	var created struct {
+		Data struct {
+			CreateVolume StorageVolume `json:"createVolume"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || created.Data.CreateVolume.ID == "" {
+		t.Fatalf("create: %d %s", rec.Code, rec.Body)
+	}
+	id := created.Data.CreateVolume.ID
+	deleteBody := requestEnvelope{
+		Query:     "mutation DeleteVolume($id: ID!) { deleteVolume(id: $id) }",
+		Variables: map[string]interface{}{"id": id},
+	}
+
+	rec = postEnvelope(t, handler, deleteBody)
+	var deleted responseEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &deleted); err != nil || rec.Code != http.StatusOK || deleted.Data["deleteVolume"] != id {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body)
+	}
+	// Gone from the very next list, and from disk.
+	if vols, _ := store.ListVolumes(t.Context()); len(vols) != 0 {
+		t.Fatalf("deleted volume still listed: %+v", vols)
+	}
+	if left, err := os.ReadDir(dir); err != nil || len(left) != 0 {
+		t.Fatalf("files left after delete: %v (%v)", left, err)
+	}
+
+	// Unknown id (here: already deleted).
+	if rec := postEnvelope(t, handler, deleteBody); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "not found") {
+		t.Fatalf("delete unknown: %d %s, want 400 not found", rec.Code, rec.Body)
+	}
+}
+
+func TestCreateVolumeRefusesVMAttachment(t *testing.T) {
+	t.Parallel()
+
+	store := newSecurityTestStore(t)
+	handler := asRole("admin", NewVolumeHTTPHandler(NewResolverWithVolumeStore(store)))
+	env := createEnvelope("attached", 1)
+	env.Variables["input"].(map[string]interface{})["vmId"] = "vm-42"
+
+	if rec := postEnvelope(t, handler, env); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "vmId is not supported") {
+		t.Fatalf("create with vmId: %d %s, want 400", rec.Code, rec.Body)
+	}
+	if vols, _ := store.ListVolumes(t.Context()); len(vols) != 0 {
+		t.Fatalf("refused create left %d volumes", len(vols))
+	}
+}
+
 func TestNewVolumeHTTPHandlerRejectsUnsupportedOperations(t *testing.T) {
 	t.Parallel()
 
@@ -211,6 +270,7 @@ func TestVolumeSchemaSnapshotDocumentsReleaseContract(t *testing.T) {
 		"volumes(",
 		"createVolume(",
 		"changeVolumeTier(",
+		"deleteVolume(",
 		"enum StorageTier",
 	} {
 		if !strings.Contains(schema, expected) {

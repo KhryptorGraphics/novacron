@@ -7,18 +7,20 @@ Volume management for NovaCron nodes.
 The api-server imports this package directly and constructs a `StorageManager`
 (`backend/cmd/api-server/main.go`). The GraphQL volume API
 (`backend/api/graphql`) is the only product surface over it: `volumes`,
-`createVolume` and `changeVolumeTier` for file-backed volumes under
-`<storage_path>/volumes`. `StorageManager` keeps its own volume map and writes
+`createVolume`, `changeVolumeTier` and `deleteVolume` for file-backed volumes
+under `<storage_path>/volumes`. `StorageManager` keeps its own volume map and writes
 the volume files itself — it does not go through the `StorageDriver` registry,
 so the local driver (`driver_local.go`) is not on the api-server path.
 
-`StorageManager` implements more than the product exposes. `DeleteVolume` is
-called only from this package's own unwired `distributed_storage.go`;
-`AttachVolume` and `DetachVolume` have no caller at all. None of the three is
-reachable from a route. That omission is deliberate, not unfinished work: the
-routed storage screen states it — "Routed storage supports only volume
-listing, creation, and tier changes. Pools, snapshots, backups, deletion, and
-performance charts are intentionally out of scope"
+`StorageManager` implements more than the product exposes. `AttachVolume` and
+`DetachVolume` have no caller: no VM driver attaches a volume, so a volume is a
+standalone file (`createVolume` refuses `vmId`). `UpdateVolumeTier` only
+rewrites the tier label in the volume's metadata; no data moves. Those limits
+are deliberate, not unfinished work: the routed storage screen states them —
+"Routed storage supports volume listing, creation, deletion, and tier labels.
+Volumes are standalone files: they are not attached to VMs, and a tier label
+does not move data. Pools, snapshots, volume backups, and performance charts
+are intentionally out of scope"
 (`frontend/src/components/storage/StorageManagementUI.tsx`).
 The node agent (`backend/core/cmd/novacron`) constructs a `StorageManager`
 too, but its runtime API exposes no volume routes and the manager is

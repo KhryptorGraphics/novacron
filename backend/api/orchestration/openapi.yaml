@@ -38,7 +38,9 @@ paths:
   /orchestration/placement:
     post:
       summary: Create placement request
-      description: Request a placement decision for a virtual machine
+      description: >-
+        Scores the fabric's nodes (their measured cores, memory and storage) for a virtual machine
+        spec and stores the decision under its request_id. Creates nothing.
       tags:
         - Placement
       requestBody:
@@ -62,7 +64,9 @@ paths:
   /orchestration/placement/{id}:
     get:
       summary: Get placement decision
-      description: Retrieve a placement decision by ID
+      description: >-
+        The decision stored under a request_id. Kept in memory by the serving node: the newest 1000,
+        lost on restart.
       tags:
         - Placement
       parameters:
@@ -71,7 +75,7 @@ paths:
           required: true
           schema:
             type: string
-          description: Placement decision ID
+          description: The decision's request_id
       responses:
         '200':
           description: Placement decision
@@ -81,8 +85,6 @@ paths:
                 $ref: '#/components/schemas/PlacementDecision'
         '404':
           $ref: '#/components/responses/NotFound'
-        '501':
-          $ref: '#/components/responses/NotImplemented'
 
   # Auto-scaling
   /orchestration/autoscaling/status:
@@ -233,6 +235,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ScalingDecision'
+        '404':
+          $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -264,6 +268,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ResourcePrediction'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          description: No forecast yet; the model needs 10 samples spanning 5 minutes.
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -590,6 +598,8 @@ paths:
                 $ref: '#/components/schemas/PolicyEvaluationResult'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -671,20 +681,28 @@ components:
     PlacementRequest:
       type: object
       properties:
+        request_id:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
+          description: Lookup key of the stored decision; assigned when omitted.
         vm_id:
           type: string
         vm_spec:
           $ref: '#/components/schemas/VMSpec'
         strategy:
           $ref: '#/components/schemas/PlacementStrategy'
+          description: The default is bin packing, the same as consolidated.
         constraints:
           type: array
           items:
             $ref: '#/components/schemas/Constraint'
+        exclude_nodes:
+          type: array
+          items:
+            type: string
       required:
         - vm_id
         - vm_spec
-        - strategy
 
     VMSpec:
       type: object
@@ -693,26 +711,19 @@ components:
           type: integer
         memory_mb:
           type: integer
-        disk_gb:
+        storage_gb:
           type: integer
-        network_requirements:
-          type: array
-          items:
-            type: string
         labels:
           type: object
           additionalProperties:
             type: string
 
     PlacementStrategy:
-      type: object
-      properties:
-        name:
-          type: string
-          enum: [bin_packing, load_balancing, spread, affinity]
-        parameters:
-          type: object
-          additionalProperties: true
+      type: string
+      enum: [balanced, consolidated]
+      description: >-
+        balanced prefers the node with the most room left; consolidated the fullest node that still
+        fits, up to 80% utilization. Other values are answered 400.
 
     PlacementDecision:
       type: object
@@ -754,6 +765,9 @@ components:
       properties:
         running:
           type: boolean
+        recommendation_only:
+          type: boolean
+          description: Always true. There is no scaling actuator.
         targets_count:
           type: integer
         decisions_count:
@@ -766,7 +780,29 @@ components:
           type: string
           format: date-time
         uptime:
-          type: string
+          type: integer
+          format: int64
+          description: Nanoseconds since monitoring started; 0 when it is not running.
+        model_info:
+          type: object
+          properties:
+            model_type:
+              type: string
+              enum: [linear_trend]
+            version:
+              type: string
+            trained_at:
+              type: string
+              format: date-time
+            data_points:
+              type: integer
+              description: Samples of the current fit; 0 until 10 samples span 5 minutes.
+            accuracy:
+              type: number
+              description: 1 minus the larger root-mean-square residual of the fit.
+            parameters:
+              type: object
+              additionalProperties: true
 
     AutoScalingTarget:
       type: object
@@ -795,27 +831,46 @@ components:
 
     ScalingThresholds:
       type: object
+      description: Apply to their target only. Usage thresholds are fractions of capacity.
       properties:
         cpu_scale_up_threshold:
           type: number
+          minimum: 0
+          maximum: 1
         cpu_scale_down_threshold:
           type: number
+          minimum: 0
+          maximum: 1
         memory_scale_up_threshold:
           type: number
+          minimum: 0
+          maximum: 1
         memory_scale_down_threshold:
           type: number
+          minimum: 0
+          maximum: 1
         min_replicas:
           type: integer
+          minimum: 1
         max_replicas:
           type: integer
         cooldown_period:
-          type: string
+          type: integer
+          format: int64
+          description: Nanoseconds
         prediction_weight:
           type: number
+          minimum: 0
+          maximum: 1
 
     ScalingDecision:
       type: object
+      description: >-
+        A recommendation from the usage of the host the autoscaler runs on. Nothing is scaled.
       properties:
+        recommendation_only:
+          type: boolean
+          description: Always true. There is no scaling actuator.
         target_id:
           type: string
         decision_time:
@@ -826,6 +881,9 @@ components:
           enum: [scale_up, scale_down, no_action]
         current_scale:
           type: integer
+          description: >-
+            Replica count. Left out, with target_scale, when the server's metrics measure no count
+            (its host metrics do not); the action then gives the direction only.
         target_scale:
           type: integer
         reason:
@@ -850,17 +908,14 @@ components:
           type: number
         predicted_memory:
           type: number
-        predicted_load:
-          type: number
         confidence:
           type: number
         trend_direction:
           type: string
-          enum: [increasing, decreasing, stable, volatile]
-        seasonal_factor:
-          type: number
-        anomaly_score:
-          type: number
+          enum: [increasing, decreasing, stable]
+        metadata:
+          type: object
+          additionalProperties: true
 
     # Healing
     HealingStatus:
@@ -976,6 +1031,12 @@ components:
           type: integer
         uptime_percentage:
           type: number
+          nullable: true
+          description: healthy_checks of total_checks, 0 to 100; null before the first check.
+        healthy_checks:
+          type: integer
+        total_checks:
+          type: integer
         failure_reason:
           type: string
         recovery_status:
@@ -1086,6 +1147,7 @@ components:
             type: string
         cel_expression:
           type: string
+          description: A boolean CEL expression, see RuleCondition.cel_expression.
 
     PolicyRule:
       type: object
@@ -1135,6 +1197,10 @@ components:
             - type: boolean
         cel_expression:
           type: string
+          description: >-
+            A boolean CEL expression over resource_type, resource_id, resource_namespace, user,
+            event_type, request_source, timestamp, labels, tags, metrics (numbers), attributes and
+            event_data. Compiled when the policy is validated, created or updated.
 
     RuleAction:
       type: object
@@ -1212,6 +1278,11 @@ components:
           type: number
         explanation:
           type: string
+        errors:
+          type: array
+          items:
+            type: string
+          description: What could not be evaluated; those parts count as not matched.
         evaluated_at:
           type: string
           format: date-time
@@ -1261,13 +1332,6 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
 
-    NotImplemented:
-      description: Not implemented
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/Error'
-
   securitySchemes:
     BearerAuth:
       type: http
@@ -1283,7 +1347,7 @@ tags:
   - name: Placement
     description: VM placement and scheduling
   - name: Auto-scaling
-    description: Predictive auto-scaling operations
+    description: Scaling recommendations
   - name: Healing
     description: Self-healing and failure recovery
   - name: Policies

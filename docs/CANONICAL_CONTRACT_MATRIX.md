@@ -18,13 +18,14 @@ Treat older README sections, feature reports, and alternate entrypoints as histo
 | `NOVACRON_TRUSTED_PROXIES` | live | Comma-separated IPs/CIDRs of reverse proxies. Only a peer in this list may supply `X-Forwarded-For`/`X-Real-IP`; the client IP is the first untrusted hop walking `X-Forwarded-For` right to left. Unset = trust nobody (the peer address is the client). MUST be set wherever a proxy fronts the API, or every client shares the proxy's login rate-limit bucket. |
 | `NOVACRON_LOGIN_RATE_LIMIT` / `NOVACRON_LOGIN_RATE_WINDOW_S` | live | Per-client login attempts per window (default 10 per 300 s; `0` disables). |
 | `AUTH_MAX_SESSIONS_PER_USER` | live | Live sessions (refresh tokens) per user, 1..1000, default 5. Each new session revokes the user's oldest live sessions beyond it. |
+| `NOVACRON_AUDIT_RETENTION` | live | Security audit events older than this Go duration are deleted hourly (default `8760h`, minimum `24h`, `0` keeps all); manual incidents and acknowledgements are kept. |
 | `NOVACRON_MIGRATION_PORT_RANGE` | live | Inclusive LO-HI TCP range for incoming QEMU migration and NBD block-migration listeners; default 49152-49215 (libvirt's default range). Keep it a power-of-two-aligned block so deploy/p2pnet QoS classifies it with one mask. |
 
 ## HTTP and WebSocket Surface
 
-Every route the canonical server registers has exactly one row below, and every `live`/`compat` row is registered: `backend/cmd/api-server/route_inventory_test.go` walks the live router, compares it with these tables and with `backend/api/openapi.yaml` in both directions, and probes each route anonymously, as a viewer and as an operator to check the Access column. A row is one method and one path template (gorilla/mux syntax).
+Every route the canonical server registers has exactly one row below, and every `live`/`compat`/`unsupported` row is registered: `backend/cmd/api-server/route_inventory_test.go` walks the live router, compares it with these tables and with `backend/api/openapi.yaml` in both directions, and probes each route anonymously, as a viewer and as an operator to check the Access column. A row is one method and one path template (gorilla/mux syntax).
 
-Access: `public` no credential; `user` any authenticated account (pending-2FA, expired or revoked tokens answer 401); `operator` role operator, admin or super-admin; `admin` role admin or super-admin; `node` node-to-node credential in `X-Migration-Secret`; `signed` a signed message instead of a credential (fabric join, Stripe webhook). Roles: `viewer`, `readonly` and `user` read; `operator` also mutates; `admin`/`super-admin` see every organization. Status: `live` canonical, `compat` alias kept for the gradual cutover.
+Access: `public` no credential; `user` any authenticated account (pending-2FA, expired or revoked tokens answer 401); `operator` role operator, admin or super-admin; `admin` role admin or super-admin; `node` node-to-node credential in `X-Migration-Secret`; `signed` a signed message instead of a credential (fabric join, Stripe webhook). Roles: `viewer`, `readonly` and `user` read; `operator` also mutates; `admin`/`super-admin` see every organization. Gates check role names only: a custom role passes none of them (like `readonly`), and role permissions are not enforced. Status: `live` canonical, `compat` alias kept for the gradual cutover, `unsupported` registered but always answers 501 (left out of `openapi.yaml`).
 
 ### Probes and service metadata
 
@@ -40,13 +41,15 @@ Access: `public` no credential; `user` any authenticated account (pending-2FA, e
 | Method | Path | Access | Status | Notes |
 | --- | --- | --- | --- | --- |
 | `POST` | `/api/auth/login` | public | live | Returns the frontend `AuthResponse`: `token` (HS256 access token with a `sid` session claim), `refreshToken` (opaque; only its SHA-256 is stored), `expiresAt`, `user`, `admission`, `memberships`, `selectedCluster`, `session`. Rate-limited per client (`NOVACRON_LOGIN_RATE_LIMIT`). A 2FA account gets a pending challenge instead. Each new session revokes the user's oldest live sessions beyond `AUTH_MAX_SESSIONS_PER_USER` (default 5, 1..1000). |
-| `POST` | `/api/auth/register` | public | live | Creates a `user` account in the default organization. Off unless `NOVACRON_ALLOW_REGISTRATION` is set (403 `registration is disabled`); rate-limited per client. |
+| `POST` | `/api/auth/register` | public | live | Body `{email, password, username?, firstName?, lastName?, phone?, organizationName?}`. Creates a `viewer` account in a new organization of its own, named `organizationName` (else the username), stores the name and phone, and returns the stored values (over-long values answer 400). The username defaults to the email's local part, suffixed while taken; only a taken email or explicit `username` answers 409. Off unless `NOVACRON_ALLOW_REGISTRATION` is set (403 `registration is disabled`); rate-limited per client. |
 | `GET` | `/api/auth/check-email` | public | live | `?email=`; answers whether the address is free. |
 | `POST` | `/api/auth/2fa/verify-login` | public | live | Body `{temp_token, code}` from the pending challenge; returns the same `AuthResponse` as login. Pending-2FA tokens are refused by every other authenticated route (401 for a wrong or mismatched token). |
-| `GET` | `/api/auth/me` | user | live | User, memberships, selected cluster and session; needs a token with a live `sid` session. |
+| `GET` | `/api/auth/me` | user | live | User (including `firstName`, `lastName`, `phone`, `organizationName`), memberships, selected cluster and session; needs a token with a live `sid` session. |
 | `POST` | `/api/auth/refresh` | public | live | Body `{refreshToken}`. Compare-and-swap rotation; reusing a rotated token revokes the session. Inactive users or credentials changed after the session started answer 401. |
 | `POST` | `/api/auth/logout` | public | live | Revokes the session named by `{refreshToken}`, falling back to the bearer token's `sid`, so logout works with an expired access token. |
-| `GET` | `/api/auth/sessions` | user | live | The caller's unrevoked, unexpired sessions. |
+| `GET` | `/api/auth/sessions` | user | live | The caller's unrevoked, unexpired sessions, with the sign-in `ipAddress` and `userAgent` and `current` marking the request's own. |
+| `DELETE` | `/api/auth/sessions/{id}` | user | live | Revokes one of the caller's live sessions: its access and refresh tokens stop working. Any other id, including another user's, answers 404. |
+| `POST` | `/api/auth/sessions/revoke-others` | user | live | Revokes every live session of the caller except the request's own; `{"revoked": n}`. |
 | `POST` | `/api/auth/forgot-password` | public | live | Issues a single-use `password_reset` token (SHA-256 in `auth_tokens`) and emails a link; always a generic success. 503 when SMTP is unconfigured. |
 | `POST` | `/api/auth/reset-password` | public | live | Consumes a live `password_reset` token: rotates the hash, revokes sessions, marks the token used. |
 | `POST` | `/api/auth/verify-email` | public | live | Consumes a live `email_verification` token: `email_verified = TRUE`, `pending` users become `active`. |
@@ -69,23 +72,24 @@ Canonical under `/api/v1`; every route here is also mounted under `/api` as a co
 | Method | Path | Access | Status | Notes |
 | --- | --- | --- | --- | --- |
 | `GET` | `/api/v1/vms` | user | live | `{"vms":[...], "limit", "offset", "has_more"}`: VMs of the caller's organization (admins: all), newest first. Paged: `?limit=` (default 100, max 1000; out of range 400) and `?offset=`. |
-| `POST` | `/api/v1/vms` | operator | live | Body `name` (required), `vcpus` (1..256), `cpu_shares`, `memory_mb`, `disk_size_gb`, `image`, `tags`, `node_id` (`""`/`auto`/`cluster` = best-fit placement across the fabric; a peer id dispatches there), `network_id` (forces local placement), `organization_id` (admins only; others must match their claim, else 403). `image` is the FILE NAME of a boot image in the creating node's images directory (`<storage>/images`, see `GET /api/images`): anything else (a path, `..`, a QEMU protocol string, a symlink, a directory) answers 400 `image must be the name of a file in the node's image directory`; empty = blank disk. 201 with the VM, `placed_on`, `placed_by`. |
+| `POST` | `/api/v1/vms` | operator | live | Body `name` (required), `vcpus` (1..256), `cpu_shares`, `memory_mb`, `disk_size_gb`, `image`, `tags`, `node_id` (`""`/`auto`/`cluster` = best-fit placement across the fabric; a peer id dispatches there), `network_id` (forces local placement), `organization_id` (admins only; others must match their claim, else 403), `pci_devices` (host PCI BDFs passed through to the guest, at most 8: admin/super-admin only, else 403; each in the creating node's `NOVACRON_PCI_ALLOWLIST`, else 400; automatic placement then stays on this node, and the VM cannot be migrated). A node in maintenance (draining or drained, see `/api/nodes/{id}/drain`) takes no new VMs: automatic placement skips it, and a `node_id` (or local placement) on one answers 409 `node_out_of_service`. `image` is the FILE NAME of a boot image in the creating node's images directory (`<storage>/images`, see `GET /api/images`): anything else (a path, `..`, a QEMU protocol string, a symlink, a directory) answers 400 `image must be the name of a file in the node's image directory`; empty = blank disk. 201 with the VM, `placed_on`, `placed_by`. |
 | `GET` | `/api/v1/vms/{id}` | user | live | Org-scoped detail including `vcpus`. |
 | `DELETE` | `/api/v1/vms/{id}` | operator | live | Deletes the guest, then its row; a driver failure keeps the row (500). |
-| `POST` | `/api/v1/vms/{id}/start` | operator | live | Drives the VM manager and persists the resulting state. |
+| `POST` | `/api/v1/vms/{id}/start` | operator | live | Drives the VM manager and persists the resulting state. A fabric job's VM on a node in maintenance answers 409 `node_out_of_service`. |
 | `POST` | `/api/v1/vms/{id}/stop` | operator | live | Stop a VM. |
 | `POST` | `/api/v1/vms/{id}/pause` | operator | live | Pause a VM. |
 | `POST` | `/api/v1/vms/{id}/resume` | operator | live | Resume a VM. |
-| `POST` | `/api/v1/vms/{id}/restart` | operator | live | Restart a VM. |
-| `GET` | `/api/v1/vms/{id}/metrics` | user | live | Latest `vm_metrics` sample (`cpu_usage`, `memory_percent`); 204 when no sample exists. |
-| `POST` | `/api/v1/vms/{id}/migrate` | operator | live | Body `{target_node, migration_type?, target_addr?}`. `uri` is never accepted (400 `uri is not accepted; the migration URI is chosen by the server`). `target_node` must be a registered fabric peer other than this node (400 otherwise). `target_addr` must equal the registered address of a fabric peer (400 otherwise, before any outbound request). Same-architecture gate: 422 `migration_arch_mismatch`; an unknown target architecture adds a `warnings` entry. On success the source row is removed once the destination reports the VM registered (`/internal/migrate/registration`, up to 60 s); otherwise 502 `migration completed but the destination did not confirm the VM registration; the source VM row was kept`. The destination learns an organization it has not seen (a row with the same id) in the transaction that registers the VM. |
+| `POST` | `/api/v1/vms/{id}/restart` | operator | live | Restart a VM. A fabric job's VM on a node in maintenance answers 409 `node_out_of_service` and keeps running. |
+| `GET` | `/api/v1/vms/{id}/metrics` | user | live | Org-scoped (404 otherwise). Latest `vm_metrics` sample: `{id, cpu_usage, memory_usage}`, both percent; 204 when no sample exists. |
+| `GET` | `/api/v1/vms/{id}/metrics/history` | user | live | Org-scoped (404 otherwise). `?range=` `1h` (default), `6h`, `24h` or `7d` (anything else 400): `{id, range, step_seconds, points:[{timestamp, cpu_usage, memory_usage}]}`, percentages averaged into bins of 30 s, 2 min, 5 min or 30 min (at most 337 points), oldest first; a bin without samples is absent and an unmeasured average is `null`. |
+| `POST` | `/api/v1/vms/{id}/migrate` | operator | live | Body `{target_node, migration_type?, target_addr?}`. `uri` is never accepted (400 `uri is not accepted; the migration URI is chosen by the server`). A VM with PCI passthrough devices answers 409. `migration_type` is `live` (default) or `block` (copies the disk too); anything else, `offline` included, is 400 (also on `migrate/async` and `/api/transfers`). `target_node` must be a registered fabric peer other than this node (400 otherwise); a node in maintenance answers 409 `node_out_of_service`. `target_addr` must equal the registered address of a fabric peer (400 otherwise, before any outbound request). Same-architecture gate: 422 `migration_arch_mismatch`; an unknown target architecture adds a `warnings` entry. On success the source row is removed once the destination reports the VM registered (`/internal/migrate/registration`, up to 60 s); otherwise 502 `migration completed but the destination did not confirm the VM registration; the source VM row was kept`. The destination learns an organization it has not seen (a row with the same id) in the transaction that registers the VM. |
 | `POST` | `/api/v1/vms/{id}/migrate/async` | operator | live | Same body, refusals and registration check as the synchronous route; answers 202 `{job_id}`. A job's `error` has peer addresses redacted. |
 | `GET` | `/api/v1/migrate/jobs/{job_id}` | user | live | Org-scoped job record (persisted; survives restarts). |
-| `GET` | `/api/v1/vms/{vm_id}/interfaces` | user | live | List VM interfaces. |
-| `POST` | `/api/v1/vms/{vm_id}/interfaces` | operator | live | Attach an interface. |
-| `GET` | `/api/v1/vms/{vm_id}/interfaces/{id}` | user | live | Get an interface. |
-| `PUT` | `/api/v1/vms/{vm_id}/interfaces/{id}` | operator | live | Update an interface. |
-| `DELETE` | `/api/v1/vms/{vm_id}/interfaces/{id}` | operator | live | Detach an interface. |
+| `GET` | `/api/v1/vms/{vm_id}/interfaces` | user | live | List a VM's interface records, each with `network_id` and `bridge_name` of the catalog network it names (`null` when none) and `status: "recorded"`. |
+| `POST` | `/api/v1/vms/{vm_id}/interfaces` | operator | live | Record an interface (`{name, mac_address, ip_address?, network_id?}`). Records are bookkeeping: nothing changes on the host or in the guest (a VM's network is chosen at create). `network_id` must be a catalog network of the VM's organization or a shared one (400 otherwise); its bridge name is stored. |
+| `GET` | `/api/v1/vms/{vm_id}/interfaces/{id}` | user | live | Get an interface record. |
+| `PUT` | `/api/v1/vms/{vm_id}/interfaces/{id}` | operator | live | Update a record (`name`, `ip_address`, `network_id`, same rule as create); answers the stored record. |
+| `DELETE` | `/api/v1/vms/{vm_id}/interfaces/{id}` | operator | live | Delete an interface record. |
 | `GET` | `/api/v1/networks` | user | live | Catalog networks (NovaCron-managed host bridges of this node, migrations `000018`, `000024`). Each carries `organization_id` and `shared`; non-admins see their organization's networks and shared ones (admins all); `vm_count` is org-scoped for non-admins. |
 | `POST` | `/api/v1/networks` | admin | live | Body `{name, cidr, gateway?, vlan_id?, mtu?, organization_id?, shared?}`; `organization_id` defaults to the admin's organization, else the default organization (400 when it names none); inserts the row and provisions the bridge (`ncbr-<id prefix>`, optional 802.1Q port on `NOVACRON_NETWORK_UPLINK`, qemu-bridge-helper ACL) in one transaction. 409 on a duplicate name, overlapping CIDR or host conflict. A VM (`POST /vms` `network_id`) attaches only to a network of its own organization or a shared one; any other answers 400 like an unknown network. |
 | `GET` | `/api/v1/networks/{id}` | user | live | Get a network; 404 outside the caller's organization unless shared. |
@@ -103,7 +107,7 @@ Canonical under `/api/v1`, compat under `/api`. A backup is a full qcow2 copy ta
 | `GET` | `/api/v1/backups` | user | live | Org-scoped, newest first; admins see all and the file `path`. `?limit=` (default 1000, max 10000); answers `{backups, limit, truncated}`. |
 | `GET` | `/api/v1/backups/{id}` | user | live | Org-scoped (404 outside it). |
 | `DELETE` | `/api/v1/backups/{id}` | operator | live | Removes the file and the row; 409 while running or when the backup lives on another node. |
-| `POST` | `/api/v1/backups/{id}/restore` | operator | live | Body `{name, node_id?}` (`name` required). Empty or this node's `node_id`: the backup must be held here and is restored locally. A registered peer's `node_id`: that peer fetches the file over `/internal/backups/{id}/file`, verifies size and SHA-256 and builds the VM (cross-node restore). 400 unknown node; 409 unless completed, when the file is missing, or when the holder is not registered on the target; 502 `peer node <id> unreachable`, or transfer/verification or peer create failure (`restore on node <id> failed (peer answered <status>): <message>`, the peer's message with addresses redacted; a peer 4xx keeps its status); 503 no node credential. 201 with the VM. |
+| `POST` | `/api/v1/backups/{id}/restore` | operator | live | Body `{name, node_id?}` (`name` required). Empty or this node's `node_id`: the backup must be held here and is restored locally. A registered peer's `node_id`: that peer fetches the file over `/internal/backups/{id}/file`, verifies size and SHA-256 and builds the VM (cross-node restore). 400 unknown node; 409 unless completed, when the file is missing, or when the holder is not registered on the target; 502 `peer node <id> unreachable`, or transfer/verification or peer create failure (`restore on node <id> failed (peer answered <status>): <message>`, the peer's message with addresses redacted; a peer 4xx keeps its status); 503 no node credential. 409 `node_out_of_service` when the restoring node is in maintenance. 201 with the VM. |
 | `POST` | `/api/v1/backups/import` | admin | live | Re-registers backup files from their `<id>.json` sidecars in this node's backup directory after verifying SHA-256; answers `{imported, skipped, rejected}` with reasons; idempotent. |
 
 ### Monitoring and alerts
@@ -112,7 +116,7 @@ Canonical under `/api/v1`, compat under `/api`.
 
 | Method | Path | Access | Status | Notes |
 | --- | --- | --- | --- | --- |
-| `GET` | `/api/v1/monitoring/metrics` | user | live | This node's CPU, memory, disk, network and load sample used by the routed dashboard. |
+| `GET` | `/api/v1/monitoring/metrics` | user | live | This node's CPU, memory, disk, network (MiB/s) and load sample used by the routed dashboard. `?timeRange=<seconds>` (60 to 604800) adds `history`: `{rangeSeconds, bucketSeconds, points:[{timestamp, cpuUsage, memoryUsage, diskUsage, networkUsage}]}` averaged from this node's `node_metrics` samples (7 days kept by default); a bucket without samples has null values. |
 | `GET` | `/api/v1/monitoring/vms` | user | live | `{"vms":[...], "limit", "offset", "has_more"}`: org-scoped VMs with their latest sample (`cpuUsage`, `memoryUsage` omitted when unmeasured), newest first. Paged like `GET /api/v1/vms`. |
 | `GET` | `/api/v1/monitoring/alerts` | user | live | The in-process alert store (VM errors, healing events, host CPU/memory/disk threshold alerts): the same events pushed on `/api/ws/alerts`; each carries `id`, `acknowledged` and, for a VM's alert, `organization_id`. Non-admins see only their organization's VM alerts; host, node and autoscaler alerts are admin-only. |
 | `POST` | `/api/v1/monitoring/alerts/{id}/acknowledge` | operator | live | Sets `acknowledged`, `acknowledged_by`, `acknowledged_at` (a repeat keeps the first); 404 when the alert is no longer held or is outside the caller's scope (another organization's alert, or an infrastructure alert for a non-admin). |
@@ -123,23 +127,24 @@ Under `/api` only. Addresses of peers and per-node VM counts are fabric-internal
 
 | Method | Path | Access | Status | Notes |
 | --- | --- | --- | --- | --- |
-| `GET` | `/api/cluster` | user | live | Per-node capacity plus an aggregate (the SUM of independent nodes, not one pool). Admins also get each node's `addr` and `vm_count` and the aggregate `vm_count`. |
-| `GET` | `/api/cluster/nodes` | user | live | Capacity, reachability and measured link profile (RTT, inbound/outbound throughput, staleness) per node; `addr` and `vm_count` for admins only. |
+| `GET` | `/api/cluster` | user | live | Per-node capacity plus an aggregate (the SUM of independent nodes, not one pool). Admins also get each node's `addr` and `vm_count` and the aggregate `vm_count`. A node in maintenance carries `drain_state` (`draining` or `drained`). |
+| `GET` | `/api/cluster/nodes` | user | live | Capacity, reachability and measured link profile (RTT, inbound/outbound throughput, staleness) per node; `addr` and `vm_count` for admins only; `drain_state` for a node in maintenance. |
 | `GET` | `/api/cluster/links` | user | live | Directional throughput and measurement ages per peer; `addr` for admins only. |
 | `GET` | `/api/images` | user | live | `?node_id=` (default this node; a peer must be registered, else 404): `{node_id, images:[{name, size_bytes, format}]}` from that node's images directory (`<storage>/images`); `format` is `qcow2` or `raw` by magic. A peer is asked over `/internal/images`; 502 when it does not answer. |
-| `GET` | `/api/nodes/{id}` | admin | live | `{node_id, drain_state, vm_count}`; 404 for an unknown node. |
-| `POST` | `/api/nodes/{id}/drain` | admin | live | Moves every drainable VM off the node through the transfer machinery (median-bandwidth peer first, same-architecture peers only); 202 with `migration_ids` and counts; 409 when already draining. |
+| `GET` | `/api/nodes/{id}` | admin | live | `{node_id, drain_state, vm_count, jobs_running}` (`vm_count` leaves out finished job VMs), from this node's database for itself; a registered peer is asked over `/internal/nodes/{id}` and its own answer is relayed. 404 when `{id}` is neither this node nor a registered peer; 409 when the peer cannot be asked. |
+| `POST` | `/api/nodes/{id}/drain` | admin | live | Moves every drainable VM off the node through the transfer machinery (median-bandwidth peer first, same-architecture peers in service only); 202 with `migration_ids` and counts; 409 when already draining. Fabric jobs and work units cannot migrate: the drain waits for the running ones (`jobs_running`) and ignores finished ones. A peer id is forwarded to that peer, which drains itself (`migration_ids` are that node's transfers); 409 when it cannot be asked, and nothing is reported drained from this node's database. While draining or drained the node takes no new VMs or inbound migrations (409 `node_out_of_service`). |
+| `POST` | `/api/nodes/{id}/activate` | admin | live | Returns a draining or drained node to service (also one left `draining` by a restart); the drain's queued migrations are cancelled and VMs it parked as `migrating` get their state back. 200 `{node_id, drain_state, migrations_cancelled, vms_restored}`; 404 unknown; 409 when not draining or drained. A peer id is forwarded to that peer; 409 when it cannot be asked. |
 | `GET` | `/api/transfers` | user | live | Admission-controlled migrations with the measured link budget and compression decision; org-scoped. |
-| `POST` | `/api/transfers` | operator | live | Body `{kind:"migration", vm_id, target_node, bytes_estimated?, migration_type?, compression_override?}`; org-scoped VM (404 outside it); same-architecture gate (422). 202 with the transfer. |
+| `POST` | `/api/transfers` | operator | live | Body `{kind:"migration", vm_id, target_node, bytes_estimated?, migration_type?, compression_override?}`; org-scoped VM (404 outside it); same-architecture gate (422); a target in maintenance answers 409 `node_out_of_service`. 202 with the transfer. |
 | `GET` | `/api/transfers/{id}` | user | live | Org-scoped. |
-| `GET` | `/api/compute/jobs` | user | live | Org-scoped. Each job's `status` comes from its executing node, asked once per job within a 3 s budget: concurrently per node (at most 4 calls per node), skipping a peer the heartbeat holds as unreachable and the rest of a node's jobs after its first failed call; a job not answered (or whose node is not registered) keeps its stored `status` with `status_stale: true`. |
-| `POST` | `/api/compute/jobs` | admin | live | Native command run by the process driver on the placed node (sandboxed with `NOVACRON_PROCESS_SANDBOX=bwrap`). Admins only, and only from trusted operator hosts. 503 when no node fits or a pinned node is unreachable; other failures are a 500 with a request id. |
-| `GET` | `/api/compute/jobs/{id}` | user | live | Org-scoped; live status from the executing node, log tails, and `exit_reason` when the process driver ended the job (e.g. a memory limit). |
+| `GET` | `/api/compute/jobs` | user | live | Org-scoped. Each job's `status` comes from its executing node, asked once per job within a 3 s budget: concurrently per node (at most 4 calls per node), skipping a peer the heartbeat holds as unreachable and the rest of a node's jobs after its first failed call; a job not answered (or whose node is not registered) keeps its stored `status` with `status_stale: true`. `placed_by` records the placement decision. |
+| `POST` | `/api/compute/jobs` | admin | live | Native command run by the process driver on the placed node (sandboxed with `NOVACRON_PROCESS_SANDBOX=bwrap`). Admins only, and only from trusted operator hosts. 503 when no node fits or a pinned node is unreachable; 409 `node_out_of_service` for a pinned node in maintenance (placement skips such nodes); other failures are a 500 with a request id. |
+| `GET` | `/api/compute/jobs/{id}` | user | live | Org-scoped; live status from the executing node, log tails, `placed_by` (the placement decision), and `exit_reason` when the process driver ended the job (e.g. a memory limit). |
 | `POST` | `/api/compute/jobs/{id}/cancel` | user | live | Org-scoped; 502 when the executing node cannot stop it. |
-| `POST` | `/api/compute/work-units` | admin | live | Content-addressed inputs, checkpoint/retry; body includes `limits: {memory_mb, cpus, pids}` (process-driver resource limits). Admins only, trusted operator hosts. |
+| `POST` | `/api/compute/work-units` | admin | live | Content-addressed inputs, checkpoint/retry; body includes `limits: {memory_mb, cpus, pids}` (process-driver resource limits). Admins only, trusted operator hosts. 409 `node_out_of_service` for a pinned node in maintenance. |
 | `POST` | `/api/compute/work-units/artifacts` | admin | live | Stores an input by SHA-256. |
 | `GET` | `/api/compute/work-units/{id}` | user | live | Org-scoped; attempts, checkpoint state, logs and `exit_reason`. |
-| `POST` | `/api/compute/work-units/{id}/retry` | admin | live | Restarts from the checkpoint; 409 when attempts are exhausted or it still runs. |
+| `POST` | `/api/compute/work-units/{id}/retry` | admin | live | Restarts from the checkpoint; 409 when attempts are exhausted or it still runs, and 409 `node_out_of_service` while the unit's node is in maintenance (no attempt is spent). |
 
 ### Administration, security and orchestration
 
@@ -149,14 +154,14 @@ Under `/api` only. Addresses of peers and per-node VM counts are fabric-internal
 | --- | --- | --- | --- | --- |
 | `GET` | `/api/admin/users` | admin | live | List users. |
 | `POST` | `/api/admin/users` | admin | live | Create a user. |
-| `PUT` | `/api/admin/users/{id}` | admin | live | Role must be a known role (`super-admin` alias accepted). |
+| `PUT` | `/api/admin/users/{id}` | admin | live | `role` is any role in the roles catalog, stored as given; unknown roles answer 400. |
 | `DELETE` | `/api/admin/users/{id}` | admin | live | Delete a user. |
-| `POST` | `/api/admin/users/{id}/roles` | admin | live | Assign roles. |
-| `POST` | `/graphql` | admin | live | Storage-backed volume operations only: `volumes`, `createVolume`, `changeVolumeTier`. Volumes carry no organization, so the API is admin-only (403 otherwise). Body at most 64 KiB (413), no batched (array) requests, query at most 8 KiB and selection depth 8; `pagination.page` is 1-based (1..1000000), `pageSize` 1..100; `createVolume` `size` 1..16384 GiB, `name` at most 128 characters. |
-| `GET` | `/api/security/audit/events` | admin | live | Audit events. |
-| `GET` | `/api/security/audit/export` | admin | live | Export audit events. |
-| `GET` | `/api/security/audit/statistics` | admin | live | Audit statistics. |
-| `GET` | `/api/security/cluster/{clusterId}/state` | admin | live | Cluster security state. |
+| `POST` | `/api/admin/users/{id}/roles` | admin | live | `{"roles":[role]}`: exactly one catalog role (a user holds one), else 400. |
+| `POST` | `/graphql` | admin | live | Storage-backed volume operations only: `volumes`, `createVolume`, `changeVolumeTier`, `deleteVolume`. Volumes are standalone files, not attached to VMs (`createVolume` with `vmId` is 400); a tier is a label (`changeVolumeTier` moves no data); `deleteVolume` returns once the file is removed. Volumes carry no organization, so the API is admin-only (403 otherwise). Body at most 64 KiB (413), no batched (array) requests, query at most 8 KiB and selection depth 8; `pagination.page` is 1-based (1..1000000), `pageSize` 1..100; `createVolume` `size` 1..16384 GiB, `name` at most 128 characters. |
+| `GET` | `/api/security/audit/events` | admin | live | Audit events, persisted in `audit_logs`. |
+| `GET` | `/api/security/audit/export` | admin | live | Streams the whole audit log, oldest first; `?format=csv`, else JSON. |
+| `GET` | `/api/security/audit/statistics` | admin | live | Audit statistics; `?period=` `last_24_hours`, `last_7_days` or `last_30_days` (default), else 400. |
+| `GET` | `/api/security/cluster/{clusterId}/state` | admin | unsupported | Answers 501: no cluster-wide security state exists (TLS and sandbox settings are per node). |
 | `GET` | `/api/security/compliance` | admin | live | Compliance report. |
 | `POST` | `/api/security/compliance/check` | admin | live | Re-run compliance checks. |
 | `GET` | `/api/security/compliance/export` | admin | live | Export compliance report. |
@@ -167,19 +172,19 @@ Under `/api` only. Addresses of peers and per-node VM counts are fabric-internal
 | `GET` | `/api/security/rbac/permissions` | admin | live | List permissions. |
 | `GET` | `/api/security/rbac/roles` | admin | live | List roles. |
 | `POST` | `/api/security/rbac/roles` | admin | live | Create a role. |
-| `PUT` | `/api/security/rbac/roles/{roleId}` | admin | live | Update a role. |
-| `DELETE` | `/api/security/rbac/roles/{roleId}` | admin | live | Delete a role. |
+| `PUT` | `/api/security/rbac/roles/{roleId}` | admin | live | Update a role; an empty `description` clears it. |
+| `DELETE` | `/api/security/rbac/roles/{roleId}` | admin | live | Delete a custom role; 409 for a built-in role or one still assigned to a user. |
 | `GET` | `/api/security/rbac/user/{userId}/permissions` | admin | live | A user's permissions. |
 | `GET` | `/api/security/rbac/user/{userId}/roles` | admin | live | A user's roles. |
-| `POST` | `/api/security/rbac/user/{userId}/roles` | admin | live | Assign a user's roles. |
-| `POST` | `/api/security/scan` | admin | live | Start a security scan. |
-| `GET` | `/api/security/scan/{scanId}` | admin | live | Scan result. |
+| `POST` | `/api/security/rbac/user/{userId}/roles` | admin | live | Assign the user's role: `{"roles":[role]}` with exactly one catalog role, else 400. |
+| `POST` | `/api/security/scan` | admin | live | Scan existing absolute paths on this server; `scan_types` `secrets`, `filesystem`, `dependencies` (default the first two). Unknown type or inaccessible path answers 400. |
+| `GET` | `/api/security/scan/{scanId}` | admin | live | Scan result; records persist in `security_scans`. |
 | `GET` | `/api/security/threats` | admin | live | Threats. |
-| `GET` | `/api/security/vulnerabilities` | admin | live | Vulnerabilities. |
+| `GET` | `/api/security/vulnerabilities` | admin | live | Current findings and severity counts (newest completed scan of each target and type; also what threats and compliance rate) plus the newest 100 scan records (`scans`). |
 | `GET` | `/api/admin/security/audit/events` | admin | live | Alias of `/api/security/audit/events`. |
 | `GET` | `/api/admin/security/audit/export` | admin | live | Alias of `/api/security/audit/export`. |
 | `GET` | `/api/admin/security/audit/statistics` | admin | live | Alias of `/api/security/audit/statistics`. |
-| `GET` | `/api/admin/security/cluster/{clusterId}/state` | admin | live | Alias of `/api/security/cluster/{clusterId}/state`. |
+| `GET` | `/api/admin/security/cluster/{clusterId}/state` | admin | unsupported | Alias of `/api/security/cluster/{clusterId}/state`; answers 501. |
 | `GET` | `/api/admin/security/compliance` | admin | live | Alias of `/api/security/compliance`. |
 | `POST` | `/api/admin/security/compliance/check` | admin | live | Alias of `/api/security/compliance/check`. |
 | `GET` | `/api/admin/security/compliance/export` | admin | live | Alias of `/api/security/compliance/export`. |
@@ -199,15 +204,15 @@ Under `/api` only. Addresses of peers and per-node VM counts are fabric-internal
 | `GET` | `/api/admin/security/scan/{scanId}` | admin | live | Alias of `/api/security/scan/{scanId}`. |
 | `GET` | `/api/admin/security/threats` | admin | live | Alias of `/api/security/threats`. |
 | `GET` | `/api/admin/security/vulnerabilities` | admin | live | Alias of `/api/security/vulnerabilities`. |
-| `GET` | `/api/orchestration/status` | admin | live | Orchestration status. |
-| `GET` | `/api/orchestration/autoscaling/status` | admin | live | Autoscaling status. |
+| `GET` | `/api/orchestration/status` | admin | live | Orchestration status. `metrics` carries the latest scaling recommendation per target (`scaling.<id>.recommended_action`). |
+| `GET` | `/api/orchestration/autoscaling/status` | admin | live | Autoscaling status and the state of the trend model. Autoscaling only recommends: there is no actuator. |
 | `GET` | `/api/orchestration/autoscaling/targets` | admin | live | List autoscaling targets. |
-| `POST` | `/api/orchestration/autoscaling/targets` | admin | live | Create an autoscaling target. |
+| `POST` | `/api/orchestration/autoscaling/targets` | admin | live | Create an autoscaling target. Its thresholds apply to it alone; usage thresholds are fractions (0 to 1), else 400. |
 | `GET` | `/api/orchestration/autoscaling/targets/{id}` | admin | live | Get an autoscaling target. |
-| `PUT` | `/api/orchestration/autoscaling/targets/{id}` | admin | live | Update an autoscaling target. |
+| `PUT` | `/api/orchestration/autoscaling/targets/{id}` | admin | live | Replace an autoscaling target; a rejected body (400) leaves it as it was. |
 | `DELETE` | `/api/orchestration/autoscaling/targets/{id}` | admin | live | Delete an autoscaling target. |
-| `GET` | `/api/orchestration/autoscaling/targets/{id}/decision` | admin | live | Autoscaling decision. |
-| `GET` | `/api/orchestration/autoscaling/targets/{id}/prediction` | admin | live | Autoscaling prediction. |
+| `GET` | `/api/orchestration/autoscaling/targets/{id}/decision` | admin | live | A scaling recommendation (`recommendation_only: true`); nothing is scaled. Based on the CPU and memory use of the host the server runs on, whatever the target; current values only until the model is trained, which `reason` says. Direction only (`scale_up`, `scale_down`, `no_action`): replicas are not counted, so `current_scale`/`target_scale` are omitted and the replica bounds do not apply. |
+| `GET` | `/api/orchestration/autoscaling/targets/{id}/prediction` | admin | live | A linear trend of the host's CPU and memory use over the last 30 minutes, extended over `horizon` minutes. Needs 10 samples spanning 5 minutes (503 before that). |
 | `GET` | `/api/orchestration/healing/status` | admin | live | Healing status. |
 | `GET` | `/api/orchestration/healing/targets` | admin | live | List healing targets. |
 | `POST` | `/api/orchestration/healing/targets` | admin | live | Create a healing target. |
@@ -215,18 +220,18 @@ Under `/api` only. Addresses of peers and per-node VM counts are fabric-internal
 | `PUT` | `/api/orchestration/healing/targets/{id}` | admin | live | Update a healing target. |
 | `DELETE` | `/api/orchestration/healing/targets/{id}` | admin | live | Delete a healing target. |
 | `POST` | `/api/orchestration/healing/targets/{id}/heal` | admin | live | Healing restarts VM targets through the restart supervisor or queues a fabric transfer; service/node/cluster targets, scaling and failover answer an explicit unsupported error. |
-| `GET` | `/api/orchestration/healing/targets/{id}/health` | admin | live | Healing restarts VM targets through the restart supervisor or queues a fabric transfer; service/node/cluster targets, scaling and failover answer an explicit unsupported error. |
+| `GET` | `/api/orchestration/healing/targets/{id}/health` | admin | live | Health of a target. `uptime_percentage` is `healthy_checks` of `total_checks` since registration, null before the first check. |
 | `GET` | `/api/orchestration/healing/targets/{id}/history` | admin | live | Healing history. |
-| `POST` | `/api/orchestration/placement` | admin | live | Request a placement. |
-| `GET` | `/api/orchestration/placement/{id}` | admin | live | Get a placement. |
+| `POST` | `/api/orchestration/placement` | admin | live | Scores this fabric's nodes (their measured cores, memory and storage) for a VM spec; creates nothing. `strategy` is `balanced` (most room left) or `consolidated` (fill nodes first, the default); anything else is 400. Optional `request_id` (1-128 of letters, digits, `._:-`, starting alphanumeric; else 400), assigned when omitted; the decision is stored under it. |
+| `GET` | `/api/orchestration/placement/{id}` | admin | live | The decision stored under a `request_id`; 404 when unknown. Kept in memory by the serving node (newest 1000, lost on restart). |
 | `GET` | `/api/orchestration/policies` | admin | live | List policies. |
-| `POST` | `/api/orchestration/policies` | admin | live | Create a policy. |
-| `POST` | `/api/orchestration/policies/evaluate-all` | admin | live | Evaluate all policies. |
+| `POST` | `/api/orchestration/policies` | admin | live | Create a policy. `cel_expression` is boolean CEL (cel-go), compiled here; an invalid policy is 400. |
+| `POST` | `/api/orchestration/policies/evaluate-all` | admin | live | Evaluate all policies. A result lists what could not be evaluated in `errors`; those parts count as not matched. |
 | `GET` | `/api/orchestration/policies/{id}` | admin | live | Get a policy. |
-| `PUT` | `/api/orchestration/policies/{id}` | admin | live | Update a policy. |
+| `PUT` | `/api/orchestration/policies/{id}` | admin | live | Update a policy; an invalid one is 400, an unknown id 404. |
 | `DELETE` | `/api/orchestration/policies/{id}` | admin | live | Delete a policy. |
-| `POST` | `/api/orchestration/policies/{id}/evaluate` | admin | live | Evaluate a policy. |
-| `POST` | `/api/orchestration/policies/{id}/validate` | admin | live | Validate a policy. |
+| `POST` | `/api/orchestration/policies/{id}/evaluate` | admin | live | Evaluate a policy; `errors` as for `evaluate-all`. 404 for an unknown id. |
+| `POST` | `/api/orchestration/policies/{id}/validate` | admin | live | Validates the body (the `id` segment is ignored): 200 `{valid, errors, warnings}`, also when invalid; 400 when the body is not a policy document. |
 
 ### Billing and invoicing
 
@@ -258,12 +263,12 @@ Under `/api/marketplace`. Rows of another organization answer 404.
 | `PUT` | `/api/marketplace/operators/{org_id}/status` | admin | live | Body `{"status":"active"\|"suspended"}`; suspension hides its offers and blocks new orders. |
 | `GET` | `/api/marketplace/nodes` | user | live | Admins: every fabric node with its operator or null; others: nodes assigned to their organization. |
 | `PUT` | `/api/marketplace/nodes/{node_id}` | admin | live | Body `{operator_organization_id}` (400 unknown operator); empty releases (409 while a non-retired offer uses the node or a retired one has order history). |
-| `GET` | `/api/marketplace/offers` | user | live | Active offers of active operators (`?mine=1`: the caller's own in any status); filters `q, arch, min_vcpus, min_memory_mb, max_price, tag`; `sort=price\|rating\|capacity`. Paged: `?limit=` (default 50, max 500; out of range 400) and `?offset=`; the answer adds `limit`, `offset`, `has_more`. |
+| `GET` | `/api/marketplace/offers` | user | live | Active offers of active operators (`?mine=1`: the caller's own in any status); filters `q, arch, min_vcpus, min_memory_mb, max_price, tag` (`max_price=0`: free offers only); `sort=price\|rating\|capacity`. Offers on a node in maintenance are left out; `mine=1` keeps them, with `node.drain_state`. An offer's `link` carries only measured `rtt_ms` / `throughput_bps` (`null` when neither is). Paged: `?limit=` (default 50, max 500; out of range 400) and `?offset=`; the answer adds `limit`, `offset`, `has_more`. |
 | `POST` | `/api/marketplace/offers` | operator | live | Registered, active operator; `node_id` must be assigned to the caller's organization (403). Created as draft. |
 | `GET` | `/api/marketplace/offers/{id}` | user | live | With the newest 50 `reviews`; unlisted offers only to their operator and admins. |
 | `PUT` | `/api/marketplace/offers/{id}` | operator | live | Owning organization; existing orders keep their price snapshot. |
 | `POST` | `/api/marketplace/offers/{id}/status` | operator | live | Owner: draft->active, active<->paused, any->retired (else 409); admins may only pause another operator's offer (403). |
-| `POST` | `/api/marketplace/orders` | operator | live | Body `{offer_id, name, vcpus, memory_mb, disk_size_gb, image?}`; `image` follows the VM image rule (400 before the order exists). Creates a KVM guest on the offer's node with a price and take-rate snapshot: 404 unlisted offer, 400 over maxima, 503 node unreachable, 409 no capacity, 502 create failed (order marked failed; a peer's 4xx is relayed). |
+| `POST` | `/api/marketplace/orders` | operator | live | Body `{offer_id, name, vcpus, memory_mb, disk_size_gb, image?}`; `image` follows the VM image rule (400 before the order exists). Creates a KVM guest on the offer's node with a price and take-rate snapshot: 404 unlisted offer, 400 over maxima, 503 node unreachable, 409 node in maintenance or no capacity, 502 create failed (order marked failed; a peer's 4xx is relayed). |
 | `GET` | `/api/marketplace/orders` | user | live | `?role=buyer` (default) or `operator`; admins without a role see all. Active orders are refreshed against their guest (`vm_state`) within a 3 s budget: concurrently per node (at most 4 calls per node), skipping a peer the heartbeat holds as unreachable and the rest of a node's orders after its first failed call; an order not refreshed keeps its stored `status` with `vm_state: "unreachable"` and `vm_state_stale: true`. Paged: `?limit=` (default 50, max 500; out of range 400) and `?offset=`; the answer adds `limit`, `offset`, `has_more`. |
 | `GET` | `/api/marketplace/orders/{id}` | user | live | Buyer organization, the offer's operator or an admin; refreshed `vm_state` (same budget and `vm_state_stale` as the list). |
 | `POST` | `/api/marketplace/orders/{id}/stop` | operator | live | Buyer organization or admin; 409 unless active; 502 when the node does not answer. |
@@ -272,7 +277,7 @@ Under `/api/marketplace`. Rows of another organization answer 404.
 | `POST` | `/api/marketplace/orders/{id}/review` | user | live | Buyer organization; `rating` 1..5, `comment` <= 2000; the order must have started and ended (409); one review per order (409). |
 | `POST` | `/api/marketplace/payouts/generate` | admin | live | One accrued payout per operator from marketplace lines of paid invoices not yet paid out. |
 | `GET` | `/api/marketplace/payouts` | operator | live | Operators: their own; admins: all. Paged: `?limit=` (default 50, max 500; out of range 400) and `?offset=`; the answer adds `limit`, `offset`, `has_more`. |
-| `POST` | `/api/marketplace/payouts/{id}/pay` | admin | live | 409 unless accrued. Stripe transfer when configured and the operator has a Stripe account, else body `{reference}` (400 without it) and provider `manual`. |
+| `POST` | `/api/marketplace/payouts/{id}/pay` | admin | live | 409 unless `accrued`, or `paying` (a Stripe transfer not yet recorded, which this resumes). Stripe transfer when configured and the operator has a Stripe account, else body `{reference}` (400 without it) and provider `manual`. |
 | `GET` | `/api/marketplace/earnings` | operator | live | Net `pending_cents`, `accrued_cents`, `paid_cents`, `by_offer[]`, `monthly[]` (last 12 months). |
 | `GET` | `/api/marketplace/admin/stats` | admin | live | `gmv_cents`, `fee_cents`, `operators`, `active_offers`, order counts by status. |
 
@@ -297,15 +302,18 @@ Off the JWT router; never exposed to users. `node` access = the peer's own `NOVA
 | --- | --- | --- | --- | --- |
 | `POST` | `/internal/cluster/join` | signed | live | Signed join; the seed calls the joiner back with the joiner's credential before registering it. |
 | `POST` | `/internal/cluster/leave` | node | live | Leave the fabric. |
-| `GET` | `/internal/cluster/capacity` | node | live | Capacity, architecture and VM count of this node. |
+| `GET` | `/internal/cluster/capacity` | node | live | Capacity, architecture and VM count of this node, and `drain_state` while it is in maintenance. |
+| `GET` | `/internal/nodes/{id}` | node | live | This node's `{node_id, drain_state, vm_count}`, for a peer's admin request; 409 when `{id}` is not this node (also on the two routes below). |
+| `POST` | `/internal/nodes/{id}/drain` | node | live | Drain this node: what a peer's `/api/nodes/{id}/drain` forwards to, with the same answers. |
+| `POST` | `/internal/nodes/{id}/activate` | node | live | Return this node to service: what a peer's `/api/nodes/{id}/activate` forwards to. |
 | `GET` | `/internal/cluster/probe` | node | live | Streams up to `?bytes=` of incompressible payload. |
 | `POST` | `/internal/cluster/probe` | node | live | Receives a payload and reports the receive time. |
-| `POST` | `/internal/vms/create` | node | live | Placement dispatch; the `image` name is resolved in THIS node's images directory (400 otherwise). |
+| `POST` | `/internal/vms/create` | node | live | Placement dispatch; the `image` name is resolved in THIS node's images directory (400 otherwise); 409 `node_out_of_service` while this node is in maintenance. |
 | `GET` | `/internal/images` | node | live | Image list for a peer. |
-| `POST` | `/internal/migrate/incoming` | node | live | Prepare an incoming migration. |
+| `POST` | `/internal/migrate/incoming` | node | live | Prepare an incoming migration; 409 `node_out_of_service` while this node is in maintenance. |
 | `POST` | `/internal/migrate/abort` | node | live | Abort an incoming migration. |
 | `GET` | `/internal/migrate/registration` | node | live | `?vm_id=`: this node's registration outcome for an incoming migration, `{vm_id, status: pending\|registered\|failed, error?}`; without a recorded outcome a row this node owns answers `registered`, else 404 `unknown`. The source polls it before retiring its row. |
-| `POST` | `/internal/fabric/vm-start` | node | live | Start a fabric VM. |
+| `POST` | `/internal/fabric/vm-start` | node | live | Start a fabric VM; a job's answers 409 `node_out_of_service` while this node is in maintenance. |
 | `POST` | `/internal/fabric/vm-stop` | node | live | Stop a fabric VM. |
 | `POST` | `/internal/fabric/vm-delete` | node | live | Deletes the guest and this node's row. |
 | `GET` | `/internal/fabric/vm-status/{id}` | node | live | `{state, exit_code?, exit_reason?, error?}`. |
@@ -334,6 +342,7 @@ Kept during the gradual cutover; new clients use the canonical route. Every `/ap
 | `POST` | `/api/vms/{id}/resume` | operator | compat | Alias of `POST /api/v1/vms/{id}/resume`. |
 | `POST` | `/api/vms/{id}/restart` | operator | compat | Alias of `POST /api/v1/vms/{id}/restart`. |
 | `GET` | `/api/vms/{id}/metrics` | user | compat | Alias of `GET /api/v1/vms/{id}/metrics`. |
+| `GET` | `/api/vms/{id}/metrics/history` | user | compat | Alias of `GET /api/v1/vms/{id}/metrics/history`. |
 | `POST` | `/api/vms/{id}/migrate` | operator | compat | Alias of `POST /api/v1/vms/{id}/migrate`. |
 | `POST` | `/api/vms/{id}/migrate/async` | operator | compat | Alias of `POST /api/v1/vms/{id}/migrate/async`. |
 | `GET` | `/api/migrate/jobs/{job_id}` | user | compat | Alias of `GET /api/v1/migrate/jobs/{job_id}`. |
@@ -392,7 +401,7 @@ Not served; realtime helpers in the frontend must fail closed for these instead 
 - The routed `/analytics` page is read-only and composed from live dashboard domains; it must not synthesize historical trends or mock charts.
 - The routed `/settings` page is limited to account and security controls, including the canonical 2FA flow.
 - `/core/vms` is a compatibility route that intentionally renders the same canonical implementation as `/vms`.
-- The routed storage surface is volume-only. Pools, snapshots, deletion, and storage realtime channels are intentionally out of scope for the release candidate. VM disk backups are full qcow2 copies taken with the guest paused (`/api/v1/vms/{id}/backups`); a restore runs on the holding node or, with `node_id`, on a registered peer that fetches and verifies the file.
+- The routed storage surface is volume-only: listing, creation, deletion and tier labels. Pools, snapshots, volume backups, and storage realtime channels are intentionally out of scope for the release candidate. VM disk backups are full qcow2 copies taken with the guest paused (`/api/v1/vms/{id}/backups`); a restore runs on the holding node or, with `node_id`, on a registered peer that fetches and verifies the file.
 - Guest disks start from a boot image FILE NAME in the creating node's images directory (`<storage>/images`, listed by `GET /api/images`); no route accepts a host path, and only server code (backup restores) sets a trusted disk source.
 - New backend work should extend canonical paths first and add compat aliases only when required by the gradual cutover plan.
 - If a route or channel is not marked `live` or `compat` here, treat it as unsupported until it is explicitly implemented and promoted.

@@ -618,11 +618,15 @@ type offerNode struct {
 	MemAvailableMB int64  `json:"mem_available_mb"`
 	StorageFreeGB  int64  `json:"storage_free_gb"`
 	Reachable      bool   `json:"reachable"`
+	// DrainState is draining or drained while the node is in maintenance.
+	DrainState string `json:"drain_state,omitempty"`
 }
 
+// offerLink holds only what was measured: an unmeasured half stays zero and is
+// left out of the JSON rather than reported as 0.
 type offerLink struct {
-	RTTMS         float64 `json:"rtt_ms"`
-	ThroughputBps float64 `json:"throughput_bps"`
+	RTTMS         float64 `json:"rtt_ms,omitempty"`
+	ThroughputBps float64 `json:"throughput_bps,omitempty"`
 }
 
 type offerView struct {
@@ -748,6 +752,7 @@ func attachNodes(offers []offerView, profiles []nodeProfile) {
 		offers[i].Node = &offerNode{
 			Arch: p.Arch, Cores: p.Cores, MemTotalMB: p.MemTotalMB,
 			MemAvailableMB: p.memAvailMB(), StorageFreeGB: p.StorageFreeGB, Reachable: p.Reachable,
+			DrainState: p.DrainState,
 		}
 		offers[i].Link = measuredLink(p)
 	}
@@ -887,7 +892,8 @@ func (m *marketplace) listOffers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query, args := sqlListedOffers, []interface{}{}
-	if r.URL.Query().Get("mine") == "1" {
+	mine := r.URL.Query().Get("mine") == "1"
+	if mine {
 		orgID, _, ok := m.caller(w, r)
 		if !ok {
 			return
@@ -915,6 +921,11 @@ func (m *marketplace) listOffers(w http.ResponseWriter, r *http.Request) {
 	}
 	out := offers[:0]
 	for _, o := range offers {
+		// A node in maintenance takes no orders: browse leaves its offers out,
+		// the operator's own list keeps them, marked by node.drain_state.
+		if !mine && o.Node != nil && outOfService(o.Node.DrainState) {
+			continue
+		}
 		if offerMatches(o, filter) {
 			out = append(out, o)
 		}

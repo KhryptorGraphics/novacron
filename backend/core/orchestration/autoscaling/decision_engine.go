@@ -56,15 +56,23 @@ func NewDefaultScalingDecisionEngine(logger *logrus.Logger) *DefaultScalingDecis
 	}
 }
 
-// MakeDecision makes a scaling decision based on prediction and current metrics
-func (e *DefaultScalingDecisionEngine) MakeDecision(prediction *ResourcePrediction, current *MetricsData) (*ScalingDecision, error) {
-	if prediction == nil || current == nil {
-		return nil, fmt.Errorf("prediction and current metrics cannot be nil")
+// forecastlessConfidence is the confidence of a scale recommendation that rests
+// on the current values alone, without a forecast.
+const forecastlessConfidence = 0.5
+
+// MakeDecision recommends an action for current.TargetID from the current
+// metrics and, when there is one, the prediction.
+func (e *DefaultScalingDecisionEngine) MakeDecision(prediction *ResourcePrediction, current *MetricsData, thresholds *ScalingThresholds) (*ScalingDecision, error) {
+	if current == nil {
+		return nil, fmt.Errorf("current metrics cannot be nil")
 	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if thresholds == nil {
+		thresholds = e.thresholds
+	}
 	targetID := current.TargetID
 	now := time.Now()
 
@@ -79,26 +87,44 @@ func (e *DefaultScalingDecisionEngine) MakeDecision(prediction *ResourcePredicti
 	}
 
 	scaleState := e.scaleStates[targetID]
+	// The latest measurement; 0 when the source does not count replicas.
+	scaleState.CurrentReplicas = current.ActiveVMs
 
 	// Check cooldown period
 	if lastCooldown, exists := e.cooldowns[targetID]; exists {
-		if now.Before(lastCooldown.Add(e.thresholds.CooldownPeriod)) {
+		if now.Before(lastCooldown.Add(thresholds.CooldownPeriod)) {
 			return &ScalingDecision{
-				TargetID:      targetID,
-				DecisionTime:  now,
-				Action:        ScalingActionNoAction,
-				CurrentScale:  scaleState.CurrentReplicas,
-				TargetScale:   scaleState.CurrentReplicas,
-				Reason:        fmt.Sprintf("In cooldown period until %v", lastCooldown.Add(e.thresholds.CooldownPeriod)),
-				Confidence:    1.0,
-				CooldownUntil: lastCooldown.Add(e.thresholds.CooldownPeriod),
+				RecommendationOnly: true,
+				TargetID:           targetID,
+				DecisionTime:       now,
+				Action:             ScalingActionNoAction,
+				CurrentScale:       scaleState.CurrentReplicas,
+				TargetScale:        scaleState.CurrentReplicas,
+				Reason:             fmt.Sprintf("In cooldown period until %v", lastCooldown.Add(thresholds.CooldownPeriod)),
+				Confidence:         1.0,
+				CooldownUntil:      lastCooldown.Add(thresholds.CooldownPeriod),
 			}, nil
 		}
 	}
 
-	// Calculate combined metrics using prediction weight
-	combinedCPU := e.combineMetrics(current.CPUUsage, prediction.PredictedCPU)
-	combinedMemory := e.combineMetrics(current.MemoryUsage, prediction.PredictedMemory)
+	combinedCPU, combinedMemory := current.CPUUsage, current.MemoryUsage
+	metadata := map[string]interface{}{
+		"current_cpu":    current.CPUUsage,
+		"current_memory": current.MemoryUsage,
+	}
+	if prediction == nil {
+		metadata["forecast"] = "unavailable"
+	} else {
+		// Weigh the forecast against the current values.
+		weight := thresholds.PredictionWeight
+		combinedCPU = current.CPUUsage*(1-weight) + prediction.PredictedCPU*weight
+		combinedMemory = current.MemoryUsage*(1-weight) + prediction.PredictedMemory*weight
+		metadata["predicted_cpu"] = prediction.PredictedCPU
+		metadata["predicted_memory"] = prediction.PredictedMemory
+		metadata["trend_direction"] = prediction.TrendDirection
+	}
+	metadata["combined_cpu"] = combinedCPU
+	metadata["combined_memory"] = combinedMemory
 
 	// Make scaling decision
 	action, targetScale, reason, confidence := e.evaluateScalingNeed(
@@ -106,26 +132,19 @@ func (e *DefaultScalingDecisionEngine) MakeDecision(prediction *ResourcePredicti
 		combinedMemory,
 		scaleState,
 		prediction,
+		thresholds,
 	)
 
 	decision := &ScalingDecision{
-		TargetID:     targetID,
-		DecisionTime: now,
-		Action:       action,
-		CurrentScale: scaleState.CurrentReplicas,
-		TargetScale:  targetScale,
-		Reason:       reason,
-		Confidence:   confidence,
-		Metadata: map[string]interface{}{
-			"current_cpu":      current.CPUUsage,
-			"predicted_cpu":    prediction.PredictedCPU,
-			"combined_cpu":     combinedCPU,
-			"current_memory":   current.MemoryUsage,
-			"predicted_memory": prediction.PredictedMemory,
-			"combined_memory":  combinedMemory,
-			"trend_direction":  prediction.TrendDirection,
-			"anomaly_score":    prediction.AnomalyScore,
-		},
+		RecommendationOnly: true,
+		TargetID:           targetID,
+		DecisionTime:       now,
+		Action:             action,
+		CurrentScale:       scaleState.CurrentReplicas,
+		TargetScale:        targetScale,
+		Reason:             reason,
+		Confidence:         confidence,
+		Metadata:           metadata,
 	}
 
 	// Update state if scaling action is needed
@@ -148,14 +167,23 @@ func (e *DefaultScalingDecisionEngine) MakeDecision(prediction *ResourcePredicti
 	return decision, nil
 }
 
-// SetThresholds sets the scaling thresholds
+// ForgetTarget drops the cooldown and replica state of a removed target.
+func (e *DefaultScalingDecisionEngine) ForgetTarget(targetID string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	delete(e.scaleStates, targetID)
+	delete(e.cooldowns, targetID)
+}
+
+// SetThresholds sets the default scaling thresholds
 func (e *DefaultScalingDecisionEngine) SetThresholds(thresholds *ScalingThresholds) error {
 	if thresholds == nil {
 		return fmt.Errorf("thresholds cannot be nil")
 	}
 
-	if err := e.validateThresholds(thresholds); err != nil {
-		return fmt.Errorf("invalid thresholds: %w", err)
+	if err := validateThresholds(thresholds); err != nil {
+		return err
 	}
 
 	e.mu.Lock()
@@ -229,15 +257,11 @@ func (e *DefaultScalingDecisionEngine) GetScalingHistory(targetID string, limit 
 
 // Private methods
 
-func (e *DefaultScalingDecisionEngine) combineMetrics(current, predicted float64) float64 {
-	weight := e.thresholds.PredictionWeight
-	return current*(1.0-weight) + predicted*weight
-}
-
 func (e *DefaultScalingDecisionEngine) evaluateScalingNeed(
 	cpu, memory float64,
 	state *ScaleState,
 	prediction *ResourcePrediction,
+	thresholds *ScalingThresholds,
 ) (ScalingAction, int, string, float64) {
 
 	currentReplicas := state.CurrentReplicas
@@ -247,19 +271,19 @@ func (e *DefaultScalingDecisionEngine) evaluateScalingNeed(
 	scaleUpNeeded := false
 	scaleUpReason := ""
 
-	if cpu > e.thresholds.CPUScaleUpThreshold {
+	if cpu > thresholds.CPUScaleUpThreshold {
 		scaleUpNeeded = true
 		scaleUpReason = fmt.Sprintf("CPU usage %.2f%% exceeds threshold %.2f%%", 
-			cpu*100, e.thresholds.CPUScaleUpThreshold*100)
-	} else if memory > e.thresholds.MemoryScaleUpThreshold {
+			cpu*100, thresholds.CPUScaleUpThreshold*100)
+	} else if memory > thresholds.MemoryScaleUpThreshold {
 		scaleUpNeeded = true
 		scaleUpReason = fmt.Sprintf("Memory usage %.2f%% exceeds threshold %.2f%%",
-			memory*100, e.thresholds.MemoryScaleUpThreshold*100)
+			memory*100, thresholds.MemoryScaleUpThreshold*100)
 	}
 
 	// Consider trend direction for proactive scaling
-	if prediction.TrendDirection == TrendIncreasing && prediction.Confidence > 0.7 {
-		if cpu > e.thresholds.CPUScaleUpThreshold*0.8 {
+	if prediction != nil && prediction.TrendDirection == TrendIncreasing && prediction.Confidence > 0.7 {
+		if cpu > thresholds.CPUScaleUpThreshold*0.8 {
 			scaleUpNeeded = true
 			scaleUpReason = fmt.Sprintf("Proactive scaling due to increasing trend (confidence: %.2f)", 
 				prediction.Confidence)
@@ -270,7 +294,7 @@ func (e *DefaultScalingDecisionEngine) evaluateScalingNeed(
 	scaleDownNeeded := false
 	scaleDownReason := ""
 
-	if cpu < e.thresholds.CPUScaleDownThreshold && memory < e.thresholds.MemoryScaleDownThreshold {
+	if cpu < thresholds.CPUScaleDownThreshold && memory < thresholds.MemoryScaleDownThreshold {
 		scaleDownNeeded = true
 		scaleDownReason = fmt.Sprintf("CPU usage %.2f%% and memory usage %.2f%% below thresholds",
 			cpu*100, memory*100)
@@ -281,9 +305,15 @@ func (e *DefaultScalingDecisionEngine) evaluateScalingNeed(
 	var reason string
 	confidence := 0.8 // Base confidence
 
+	// Without a replica count there is no target to compute and no replica
+	// bound to apply: only the direction is recommended.
+	counted := currentReplicas > 0
+
 	if scaleUpNeeded && !scaleDownNeeded {
-		targetReplicas = e.calculateScaleUpTarget(currentReplicas, cpu, memory)
-		if targetReplicas > currentReplicas && targetReplicas <= e.thresholds.MaxReplicas {
+		if counted {
+			targetReplicas = e.calculateScaleUpTarget(currentReplicas, cpu, memory)
+		}
+		if !counted || (targetReplicas > currentReplicas && targetReplicas <= thresholds.MaxReplicas) {
 			action = ScalingActionScaleUp
 			reason = scaleUpReason
 			confidence = e.calculateConfidence(prediction, true)
@@ -292,8 +322,10 @@ func (e *DefaultScalingDecisionEngine) evaluateScalingNeed(
 			reason = "Scale up desired but would exceed max replicas or no change needed"
 		}
 	} else if scaleDownNeeded && !scaleUpNeeded {
-		targetReplicas = e.calculateScaleDownTarget(currentReplicas, cpu, memory)
-		if targetReplicas < currentReplicas && targetReplicas >= e.thresholds.MinReplicas {
+		if counted {
+			targetReplicas = e.calculateScaleDownTarget(currentReplicas, cpu, memory, thresholds.MinReplicas)
+		}
+		if !counted || (targetReplicas < currentReplicas && targetReplicas >= thresholds.MinReplicas) {
 			action = ScalingActionScaleDown
 			reason = scaleDownReason
 			confidence = e.calculateConfidence(prediction, false)
@@ -341,7 +373,7 @@ func (e *DefaultScalingDecisionEngine) calculateScaleUpTarget(current int, cpu, 
 	return targetReplicas
 }
 
-func (e *DefaultScalingDecisionEngine) calculateScaleDownTarget(current int, cpu, memory float64) int {
+func (e *DefaultScalingDecisionEngine) calculateScaleDownTarget(current int, cpu, memory float64, minReplicas int) int {
 	// Calculate how much capacity we can remove
 	utilizationFactor := math.Max(cpu, memory)
 	
@@ -362,14 +394,17 @@ func (e *DefaultScalingDecisionEngine) calculateScaleDownTarget(current int, cpu
 	}
 	
 	// Ensure we don't go below minimum
-	if targetReplicas < e.thresholds.MinReplicas {
-		targetReplicas = e.thresholds.MinReplicas
+	if targetReplicas < minReplicas {
+		targetReplicas = minReplicas
 	}
 	
 	return targetReplicas
 }
 
 func (e *DefaultScalingDecisionEngine) calculateConfidence(prediction *ResourcePrediction, isScaleUp bool) float64 {
+	if prediction == nil {
+		return forecastlessConfidence
+	}
 	baseConfidence := prediction.Confidence
 	
 	// Adjust confidence based on trend direction consistency
@@ -377,13 +412,6 @@ func (e *DefaultScalingDecisionEngine) calculateConfidence(prediction *ResourceP
 		baseConfidence += 0.1
 	} else if !isScaleUp && prediction.TrendDirection == TrendDecreasing {
 		baseConfidence += 0.1
-	} else if prediction.TrendDirection == TrendVolatile {
-		baseConfidence -= 0.2
-	}
-	
-	// Adjust for anomaly score
-	if prediction.AnomalyScore > 0.5 {
-		baseConfidence -= prediction.AnomalyScore * 0.3
 	}
 	
 	// Ensure confidence is within valid range
@@ -419,25 +447,42 @@ func (e *DefaultScalingDecisionEngine) updateScaleState(targetID string, action 
 	}
 }
 
-func (e *DefaultScalingDecisionEngine) validateThresholds(thresholds *ScalingThresholds) error {
+// validateThresholds rejects thresholds that cannot work. Usage thresholds are
+// fractions of capacity, like the samples they are compared with. The error
+// wraps ErrInvalidThresholds.
+func validateThresholds(thresholds *ScalingThresholds) error {
+	for _, usage := range []struct {
+		name  string
+		value float64
+	}{
+		{"cpu_scale_up_threshold", thresholds.CPUScaleUpThreshold},
+		{"cpu_scale_down_threshold", thresholds.CPUScaleDownThreshold},
+		{"memory_scale_up_threshold", thresholds.MemoryScaleUpThreshold},
+		{"memory_scale_down_threshold", thresholds.MemoryScaleDownThreshold},
+	} {
+		if usage.value < 0 || usage.value > 1 {
+			return fmt.Errorf("%w: %s must be a fraction between 0 and 1, got %g", ErrInvalidThresholds, usage.name, usage.value)
+		}
+	}
+
 	if thresholds.CPUScaleUpThreshold <= thresholds.CPUScaleDownThreshold {
-		return fmt.Errorf("CPU scale up threshold must be greater than scale down threshold")
+		return fmt.Errorf("%w: CPU scale up threshold must be greater than scale down threshold", ErrInvalidThresholds)
 	}
 	
 	if thresholds.MemoryScaleUpThreshold <= thresholds.MemoryScaleDownThreshold {
-		return fmt.Errorf("Memory scale up threshold must be greater than scale down threshold")
+		return fmt.Errorf("%w: memory scale up threshold must be greater than scale down threshold", ErrInvalidThresholds)
 	}
 	
 	if thresholds.MinReplicas < 1 {
-		return fmt.Errorf("minimum replicas must be at least 1")
+		return fmt.Errorf("%w: minimum replicas must be at least 1", ErrInvalidThresholds)
 	}
 	
 	if thresholds.MaxReplicas < thresholds.MinReplicas {
-		return fmt.Errorf("maximum replicas must be greater than or equal to minimum replicas")
+		return fmt.Errorf("%w: maximum replicas must be greater than or equal to minimum replicas", ErrInvalidThresholds)
 	}
 	
 	if thresholds.PredictionWeight < 0 || thresholds.PredictionWeight > 1 {
-		return fmt.Errorf("prediction weight must be between 0 and 1")
+		return fmt.Errorf("%w: prediction weight must be between 0 and 1", ErrInvalidThresholds)
 	}
 	
 	return nil

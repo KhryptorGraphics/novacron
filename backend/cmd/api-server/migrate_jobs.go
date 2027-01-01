@@ -307,6 +307,10 @@ func newMigrateAsyncHandlerWithPreflight(jobs *migrateJobStore, db *sql.DB, run 
 			errMigrateURINotAccepted.write(w)
 			return
 		}
+		if refusal := checkMigrationType(req.MigrationType); refusal != nil {
+			refusal.write(w)
+			return
+		}
 		options := map[string]string{}
 		if req.MigrationType != "" {
 			options["migration_type"] = req.MigrationType
@@ -433,7 +437,7 @@ func registerVMMigrateAsyncRoutes(router *mux.Router, db *sql.DB, vmManager *cor
 		return nil
 	}
 
-	router.HandleFunc("/vms/{id}/migrate/async", newMigrateAsyncHandlerWithPreflight(migrateJobs, db, run, newMigrationPreflight(vmManager))).Methods(http.MethodPost)
+	router.HandleFunc("/vms/{id}/migrate/async", newMigrateAsyncHandlerWithPreflight(migrateJobs, db, run, newMigrationPreflight(db, vmManager))).Methods(http.MethodPost)
 	router.HandleFunc("/migrate/jobs/{job_id}", newMigrateJobStatusHandler(migrateJobs)).Methods(http.MethodGet)
 }
 

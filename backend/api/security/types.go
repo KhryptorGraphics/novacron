@@ -70,5 +70,9 @@ type SecurityEvent struct {
 	Message   string                 `json:"message"`
 	Source    string                 `json:"source"`
 	Timestamp time.Time              `json:"timestamp"`
+	Action    string                 `json:"action,omitempty"`
+	Result    string                 `json:"result,omitempty"`
+	User      string                 `json:"user,omitempty"`
+	Resource  string                 `json:"resource,omitempty"`
 	Metadata  map[string]interface{} `json:"metadata,omitempty"`
 }

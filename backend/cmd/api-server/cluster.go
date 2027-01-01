@@ -107,6 +107,9 @@ type NodeCapacity struct {
 	StorageFreeGB  int64  `json:"storage_free_gb"`
 	VMCount        int    `json:"vm_count"`
 	Reachable      bool   `json:"reachable"`
+	// DrainState is draining or drained while the node is in maintenance,
+	// "" or active otherwise (see node_admin.go).
+	DrainState string `json:"drain_state,omitempty"`
 }
 
 // memAvailMB is the memory a node can still reserve for VMs (total minus what its
@@ -291,9 +294,9 @@ func fetchPeerCapacityWithSecret(addr, secret string) (NodeCapacity, error) {
 	return c, err
 }
 
-// placeVM picks the reachable node that can fit the request and is least loaded by
-// memory-utilization fraction (proportional balancing across heterogeneous nodes).
-// Returns false if no node has room.
+// placeVM picks the reachable, in-service node that can fit the request and is
+// least loaded by memory-utilization fraction (proportional balancing across
+// heterogeneous nodes). Returns false if no node has room.
 // ponytail: stateless fetch has a TOCTOU under CONCURRENT auto-creates -- two at
 // once can pick the same node before either reservation lands. Sequential use is
 // exact; add a reserve step only if concurrent cluster placement is needed.
@@ -302,7 +305,7 @@ func placeVM(caps []NodeCapacity, memMB int64, diskGB int) (NodeCapacity, bool) 
 	found := false
 	bestFrac := 2.0
 	for _, c := range caps {
-		if !c.Reachable || c.MemTotalMB <= 0 {
+		if !c.Reachable || c.MemTotalMB <= 0 || outOfService(c.DrainState) {
 			continue
 		}
 		if c.memAvailMB() < memMB || c.StorageFreeGB < int64(diskGB) {
@@ -357,6 +360,10 @@ type clusterCreateSpec struct {
 	// driver; nil or zero fields take the executing node's
 	// NOVACRON_PROCESS_*_LIMIT defaults). Ignored for KVM guests.
 	ProcessLimits *core_vm.ProcessLimits `json:"process_limits,omitempty"`
+	// PCIDevices are host PCI BDFs passed through to a KVM guest. Only
+	// clusteredCreateHandler sets it (admins only); the creating node requires
+	// each one in its own NOVACRON_PCI_ALLOWLIST (createVMLocal).
+	PCIDevices []string `json:"pci_devices,omitempty"`
 	// TrustedImagePath is the disk source chosen by server code: a backup
 	// restore's file, or the path the creating node resolved spec.Image to
 	// (resolveSpecImage). JSON can never set it, so no client or peer can
@@ -470,9 +477,17 @@ func createVMLocal(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManager
 	if spec.Image != "" && spec.TrustedImagePath == "" {
 		return "", "", errInvalidImage
 	}
+	pciDevices, err := core_vm.AllowedPCIDevices(spec.PCIDevices)
+	if err != nil {
+		return "", "", err
+	}
 	imageLabel := spec.Image
 	if imageLabel == "" {
 		imageLabel = spec.TrustedImagePath
+	}
+	// A node in maintenance takes no new VMs, however the create reached it.
+	if err := nodeInService(db, selfNodeID(), ""); err != nil {
+		return "", "", err
 	}
 	if vmManager != nil {
 		if _, cerr := vmManager.CreateVM(ctx, core_vm.CreateVMRequest{
@@ -487,7 +502,8 @@ func createVMLocal(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManager
 				Image: spec.TrustedImagePath, OwnerID: ownerID, OrganizationID: orgLabelForVM(spec.OrganizationID),
 				Command: spec.Command, Args: spec.Args, Env: spec.Env,
 				SandboxROPaths: spec.SandboxROPaths, SandboxRWPaths: spec.SandboxRWPaths,
-				ProcessLimits: spec.ProcessLimits,
+				ProcessLimits:         spec.ProcessLimits,
+				PCIPassthroughDevices: pciDevices,
 				// Bridges the KVM guest's primary NIC onto the catalog
 				// network (core/vm kvmNICArgs).
 				NetworkID: networkID,
@@ -578,14 +594,7 @@ func dispatchCreateToPeerAs(nodeID, addr string, spec clusterCreateSpec) (map[st
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		perr := &peerRejection{Status: resp.StatusCode, Body: strings.TrimSpace(string(b))}
-		var parsed struct {
-			Error string `json:"error"`
-		}
-		if json.Unmarshal(b, &parsed) == nil {
-			perr.Message = parsed.Error
-		}
-		return nil, perr
+		return nil, newPeerRejection(resp.StatusCode, b)
 	}
 	var out map[string]interface{}
 	err = json.NewDecoder(resp.Body).Decode(&out)
@@ -598,6 +607,7 @@ func dispatchCreateToPeerAs(nodeID, addr string, spec clusterCreateSpec) (map[st
 type peerRejection struct {
 	Status  int
 	Message string // the peer's JSON "error", when it sent one
+	Code    string // the peer's JSON "code", when it sent one
 	Body    string
 }
 
@@ -605,9 +615,26 @@ func (e *peerRejection) Error() string {
 	return fmt.Sprintf("peer answered %d: %s", e.Status, e.Body)
 }
 
+// newPeerRejection reads a peer's non-success answer.
+func newPeerRejection(status int, body []byte) *peerRejection {
+	perr := &peerRejection{Status: status, Body: strings.TrimSpace(string(body))}
+	var parsed struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	if json.Unmarshal(body, &parsed) == nil {
+		perr.Message, perr.Code = parsed.Error, parsed.Code
+	}
+	return perr
+}
+
 // relayPeerRejection answers a failed dispatch: a peer 4xx with a message is
 // relayed with its status, everything else is a 502 that names the node only.
 func relayPeerRejection(w http.ResponseWriter, nodeID string, err error) {
+	// A peer in maintenance keeps its 409 code.
+	if writeOutOfService(w, err) {
+		return
+	}
 	var perr *peerRejection
 	if errors.As(err, &perr) && perr.Status >= 400 && perr.Status < 500 && perr.Status != http.StatusForbidden && perr.Message != "" {
 		writeJSONError(w, perr.Status, perr.Message)
@@ -638,6 +665,9 @@ func clusteredCreateHandler(db *sql.DB, vmManager *core_vm.VMManager, storagePat
 			// NetworkID attaches the guest to a catalog network of THIS
 			// node (GET /networks), so it forces local placement.
 			NetworkID string `json:"network_id,omitempty"`
+			// PCIDevices passes host PCI devices (BDFs) through to the guest;
+			// admins only.
+			PCIDevices []string `json:"pci_devices,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid request body")
@@ -650,6 +680,11 @@ func clusteredCreateHandler(db *sql.DB, vmManager *core_vm.VMManager, storagePat
 		// Upper bound only: runtime.NumCPU clamping stays in the KVM driver.
 		if req.VCPUs > 256 {
 			writeJSONError(w, http.StatusBadRequest, "vcpus must be between 1 and 256")
+			return
+		}
+		// Taking a host device away from its driver can take the host down.
+		if len(req.PCIDevices) > 0 && !hasAnyRole(r.Context(), "admin", "super-admin") {
+			writeJSONError(w, http.StatusForbidden, "pci_devices requires the admin role")
 			return
 		}
 		// The image is a file NAME in the creating node's images directory;
@@ -708,6 +743,7 @@ func clusteredCreateHandler(db *sql.DB, vmManager *core_vm.VMManager, storagePat
 			Name: req.Name, VCPUs: req.VCPUs, CPUShares: req.CPUShares, MemoryMB: req.MemoryMB,
 			DiskSizeGB: req.DiskSizeGB, Image: req.Image, Tags: req.Tags,
 			OwnerID: userID, OrganizationID: orgID, NetworkID: networkID,
+			PCIDevices: req.PCIDevices,
 		}
 
 		target := strings.TrimSpace(req.NodeID)
@@ -721,6 +757,12 @@ func clusteredCreateHandler(db *sql.DB, vmManager *core_vm.VMManager, storagePat
 			}
 			auto, target = false, selfNodeID()
 		}
+		// A BDF names one host's hardware, which the scheduler cannot pick:
+		// automatic placement builds the guest here. An explicit node_id still
+		// dispatches there, and that node applies its own allowlist.
+		if len(req.PCIDevices) > 0 && auto {
+			auto, target = false, selfNodeID()
+		}
 		peers := map[string]string{}
 		if vmManager != nil {
 			peers = vmManager.MigrationPeers()
@@ -728,27 +770,48 @@ func clusteredCreateHandler(db *sql.DB, vmManager *core_vm.VMManager, storagePat
 
 		// Decide placement.
 		extendWriteDeadline(w, vmCreateTimeout())
-		placedNode := selfNodeID()
-		placedBy := "explicit-local"
-		var dispatchAddr string
+		var caps []NodeCapacity
 		if auto {
-			caps := allNodeCapacities(vmManager, storagePath)
-			chosen, ok := placeVM(caps, int64(req.MemoryMB), req.DiskSizeGB)
-			if !ok {
-				writeJSONError(w, http.StatusServiceUnavailable, "no cluster node has capacity for this VM")
+			var err error
+			if caps, err = withOwnDrainState(db, allNodeCapacities(vmManager, storagePath)); err != nil {
+				writeInternalError(w, "failed to read node drain state", err)
 				return
 			}
-			placedNode, placedBy = chosen.NodeID, "cluster-scheduler(best-fit)"
-			if chosen.NodeID != selfNodeID() {
-				dispatchAddr = chosen.Addr
-			}
-		} else if addr, isPeer := peers[target]; isPeer && target != selfNodeID() {
-			placedNode, placedBy, dispatchAddr = target, "explicit-peer", addr
 		}
+		var placedNode, placedBy string
+		for {
+			placedNode, placedBy = selfNodeID(), "explicit-local"
+			var dispatchAddr string
+			if auto {
+				chosen, ok := placeVM(caps, int64(req.MemoryMB), req.DiskSizeGB)
+				if !ok {
+					writeJSONError(w, http.StatusServiceUnavailable, "no cluster node in service has capacity for this VM")
+					return
+				}
+				placedNode, placedBy = chosen.NodeID, "cluster-scheduler(best-fit)"
+				if chosen.NodeID != selfNodeID() {
+					dispatchAddr = chosen.Addr
+				}
+			} else if addr, isPeer := peers[target]; isPeer && target != selfNodeID() {
+				// A peer in maintenance refuses the dispatch below.
+				placedNode, placedBy, dispatchAddr = target, "explicit-peer", addr
+			}
+			if dispatchAddr == "" {
+				break
+			}
 
-		// Remote placement: dispatch to the chosen peer, pass its result through.
-		if dispatchAddr != "" {
+			// Remote placement: dispatch to the chosen peer, pass its result through.
 			out, err := dispatchCreateToPeerAs(placedNode, dispatchAddr, spec)
+			var refusal *peerRejection
+			if auto && errors.As(err, &refusal) && refusal.Code == nodeOutOfServiceCode {
+				// It drained since its last heartbeat: place elsewhere.
+				for i := range caps {
+					if caps[i].NodeID == placedNode {
+						caps[i].DrainState = nodeDrainDrained
+					}
+				}
+				continue
+			}
 			if err != nil {
 				relayPeerRejection(w, placedNode, err)
 				return
@@ -766,8 +829,11 @@ func clusteredCreateHandler(db *sql.DB, vmManager *core_vm.VMManager, storagePat
 		ctx, cancel := context.WithTimeout(r.Context(), vmCreateTimeout())
 		defer cancel()
 		vmID, state, err := createVMLocal(ctx, db, vmManager, spec)
-		if errors.Is(err, errUnknownNetwork) || errors.Is(err, errInvalidImage) {
+		if errors.Is(err, errUnknownNetwork) || errors.Is(err, errInvalidImage) || errors.Is(err, core_vm.ErrPCIPassthrough) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if writeOutOfService(w, err) {
 			return
 		}
 		if err != nil {
@@ -798,6 +864,7 @@ type fabricNodeView struct {
 	StorageFreeGB  int64        `json:"storage_free_gb"`
 	VMCount        *int         `json:"vm_count,omitempty"`
 	Reachable      bool         `json:"reachable"`
+	DrainState     string       `json:"drain_state,omitempty"`
 	Link           *linkProfile `json:"link,omitempty"`
 }
 
@@ -808,7 +875,7 @@ func fabricNodeViews(nodes []nodeProfile, admin bool) []fabricNodeView {
 			NodeID: n.NodeID, Arch: n.Arch, Cores: n.Cores,
 			MemTotalMB: n.MemTotalMB, MemAllocatedMB: n.MemAllocatedMB,
 			StorageTotalGB: n.StorageTotalGB, StorageFreeGB: n.StorageFreeGB,
-			Reachable: n.Reachable, Link: n.Link,
+			Reachable: n.Reachable, DrainState: n.DrainState, Link: n.Link,
 		}
 		if admin {
 			count := n.VMCount
@@ -829,7 +896,7 @@ func registerClusterRoutes(root, apiRouter *mux.Router, db *sql.DB, vmManager *c
 
 	// GET /api/cluster -- aggregate inventory across all nodes (per-node + sum).
 	apiRouter.HandleFunc("/cluster", func(w http.ResponseWriter, r *http.Request) {
-		nodes := inventoryNodeCapacities(vmManager, storagePath)
+		nodes := loggedOwnDrainState(db, inventoryNodeCapacities(vmManager, storagePath))
 		admin := hasAnyRole(r.Context(), "admin", "super-admin")
 		agg := struct {
 			Cores          int   `json:"cores"`
@@ -868,13 +935,16 @@ func registerClusterRoutes(root, apiRouter *mux.Router, db *sql.DB, vmManager *c
 		})
 	}).Methods(http.MethodGet)
 
-	// GET /internal/cluster/capacity -- this node's own capacity (node-to-node).
+	// GET /internal/cluster/capacity -- this node's own capacity (node-to-node),
+	// including its own maintenance state, so peers skip a node that drained
+	// itself.
 	root.HandleFunc("/internal/cluster/capacity", func(w http.ResponseWriter, r *http.Request) {
 		if !internalSecretOK(r) {
 			writeJSONError(w, http.StatusForbidden, "forbidden")
 			return
 		}
-		writeJSON(w, http.StatusOK, localNodeCapacity(vmManager, storagePath))
+		capacity := loggedOwnDrainState(db, []NodeCapacity{localNodeCapacity(vmManager, storagePath)})
+		writeJSON(w, http.StatusOK, capacity[0])
 	}).Methods(http.MethodGet)
 
 	// GET downloads the probe payload to measure peer -> local capacity. POST
@@ -908,8 +978,11 @@ func registerClusterRoutes(root, apiRouter *mux.Router, db *sql.DB, vmManager *c
 		defer cancel()
 		spec.orgVia = "a create dispatched by a fabric peer"
 		vmID, state, err := createVMLocal(ctx, db, vmManager, spec)
-		if errors.Is(err, errUnknownNetwork) || errors.Is(err, errInvalidImage) {
+		if errors.Is(err, errUnknownNetwork) || errors.Is(err, errInvalidImage) || errors.Is(err, core_vm.ErrPCIPassthrough) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if writeOutOfService(w, err) {
 			return
 		}
 		if err != nil {

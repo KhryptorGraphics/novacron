@@ -6,13 +6,13 @@ import (
 
 // GraphQL type definitions
 
-// StorageVolume represents a storage volume
+// StorageVolume represents a storage volume. Tier is a label: it does not say
+// where the file is stored.
 type StorageVolume struct {
 	ID            string         `json:"id"`
 	Name          string         `json:"name"`
 	Size          int            `json:"size"`
 	Tier          string         `json:"tier"`
-	VMID          string         `json:"vmId,omitempty"`
 	CreatedAt     time.Time      `json:"createdAt"`
 	UpdatedAt     time.Time      `json:"updatedAt"`
 	AccessPattern *AccessPattern `json:"accessPattern,omitempty"`
@@ -30,10 +30,9 @@ type AccessPattern struct {
 
 // CreateVolumeInput represents input for creating a volume
 type CreateVolumeInput struct {
-	Name string  `json:"name"`
-	Size int     `json:"size"`
-	Tier string  `json:"tier"`
-	VMID *string `json:"vmId,omitempty"`
+	Name string `json:"name"`
+	Size int    `json:"size"`
+	Tier string `json:"tier"`
 }
 
 // PaginationInput represents pagination parameters

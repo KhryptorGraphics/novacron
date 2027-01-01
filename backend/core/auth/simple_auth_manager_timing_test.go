@@ -31,8 +31,8 @@ func TestAuthenticateComparesPasswordForEveryUsername(t *testing.T) {
 	manager := NewSimpleAuthManager("test-secret", db)
 	hash, _ := bcrypt.GenerateFromPassword([]byte("right"), bcrypt.MinCost)
 	userRow := func(status string) *sqlmock.Rows {
-		return sqlmock.NewRows([]string{"id", "username", "email", "password_hash", "role", "status", "created_at", "updated_at", "organization_id"}).
-			AddRow("00000000-0000-0000-0000-000000000001", "alice", "a@example.com", string(hash), "viewer", status, time.Now(), time.Now(), nil)
+		return sqlmock.NewRows([]string{"id", "username", "email", "password_hash", "role", "status", "created_at", "updated_at", "organization_id", "first_name", "last_name", "phone", "name"}).
+			AddRow("00000000-0000-0000-0000-000000000001", "alice", "a@example.com", string(hash), "viewer", status, time.Now(), time.Now(), nil, nil, nil, nil, nil)
 	}
 
 	cases := []struct {

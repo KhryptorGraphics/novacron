@@ -50,7 +50,7 @@ func (h *HeuristicScorer) ScoreNodes(ctx context.Context, request *PlacementRequ
 		// Calculate heuristic score
 		breakdown := h.calculateHeuristicScore(request, node)
 		score.Breakdown = breakdown
-		score.Score = h.aggregateScore(request, breakdown)
+		score.Score = h.aggregateScore(breakdown)
 
 		scores[i] = score
 	}
@@ -472,7 +472,11 @@ func (h *HeuristicScorer) calculatePreferenceTypeScore(preference Preference, no
 		}
 		return 1.0
 	case PreferenceTypeHighBandwidth:
-		// Score based on available network capacity
+		// Score based on available network capacity; a node whose bandwidth is
+		// unknown scores nothing.
+		if node.Capacity.NetworkMbps <= 0 {
+			return 0.0
+		}
 		utilization := float64(node.Capacity.NetworkMbps-node.Available.NetworkMbps) / float64(node.Capacity.NetworkMbps)
 		return 1.0 - utilization
 	case PreferenceTypeLowCost:
@@ -542,59 +546,14 @@ func (h *HeuristicScorer) calculateLocationScore(request *PlacementRequest, node
 	return math.Min(1.0, score)
 }
 
-// aggregateScore combines all score components with strategy-specific weights
-func (h *HeuristicScorer) aggregateScore(request *PlacementRequest, breakdown ScoreBreakdown) float64 {
-	// Dynamic weights based on placement strategy
-	weights := h.getStrategyWeights(request.Strategy)
-
-	score := weights["resource"]*breakdown.ResourceScore +
-		weights["health"]*breakdown.HealthScore +
-		weights["constraint"]*breakdown.ConstraintScore +
-		weights["preference"]*breakdown.PreferenceScore +
-		weights["cost"]*breakdown.CostScore +
-		weights["location"]*breakdown.LocationScore
+// aggregateScore combines all score components into the final score
+func (h *HeuristicScorer) aggregateScore(breakdown ScoreBreakdown) float64 {
+	score := 0.35*breakdown.ResourceScore +
+		0.2*breakdown.HealthScore +
+		0.2*breakdown.ConstraintScore +
+		0.15*breakdown.PreferenceScore +
+		0.05*breakdown.CostScore +
+		0.05*breakdown.LocationScore
 
 	return math.Max(0.0, math.Min(1.0, score))
-}
-
-// getStrategyWeights returns weights based on placement strategy
-func (h *HeuristicScorer) getStrategyWeights(strategy PlacementStrategy) map[string]float64 {
-	switch strategy {
-	case StrategyPerformance:
-		return map[string]float64{
-			"resource":    0.3,
-			"health":      0.25,
-			"constraint":  0.2,
-			"preference":  0.15,
-			"cost":        0.05,
-			"location":    0.05,
-		}
-	case StrategyCostOptimized:
-		return map[string]float64{
-			"resource":    0.2,
-			"health":      0.15,
-			"constraint":  0.15,
-			"preference":  0.1,
-			"cost":        0.3,
-			"location":    0.1,
-		}
-	case StrategyBalanced:
-		return map[string]float64{
-			"resource":    0.25,
-			"health":      0.2,
-			"constraint":  0.2,
-			"preference":  0.15,
-			"cost":        0.1,
-			"location":    0.1,
-		}
-	default: // StrategyEfficiency and others
-		return map[string]float64{
-			"resource":    0.35,
-			"health":      0.2,
-			"constraint":  0.2,
-			"preference":  0.15,
-			"cost":        0.05,
-			"location":    0.05,
-		}
-	}
 }

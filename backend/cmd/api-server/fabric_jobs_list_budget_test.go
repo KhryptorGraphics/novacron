@@ -145,8 +145,8 @@ func TestFabricJobListAsksEachJobOnce(t *testing.T) {
 
 	_, jobs := listJobsOnPeer(t, mgr, 10, 10*time.Second)
 	for _, j := range jobs {
-		if j["status"] != jobStatusRunning || j["status_stale"] != nil {
-			t.Fatalf("job %v: want live status running without status_stale", j)
+		if j["status"] != jobStatusRunning || j["status_stale"] != nil || j["placed_by"] != "pin" {
+			t.Fatalf("job %v: want live status running without status_stale, placed_by pin", j)
 		}
 	}
 	mu.Lock()

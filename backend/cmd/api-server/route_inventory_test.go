@@ -284,7 +284,7 @@ func TestRouteInventoryMatchesContract(t *testing.T) {
 		}
 		_, registered := liveByKey[k]
 		switch d.Status {
-		case "live", "compat":
+		case "live", "compat", "unsupported":
 			if !registered {
 				t.Errorf("CANONICAL_CONTRACT_MATRIX.md:%d documents %s as %s but the server does not register it", d.Line, k, d.Status)
 			}
@@ -293,7 +293,7 @@ func TestRouteInventoryMatchesContract(t *testing.T) {
 				t.Errorf("CANONICAL_CONTRACT_MATRIX.md:%d marks %s %s but the server registers it", d.Line, k, d.Status)
 			}
 		default:
-			t.Errorf("CANONICAL_CONTRACT_MATRIX.md:%d: status %q is not live|compat|deferred|retired", d.Line, d.Status)
+			t.Errorf("CANONICAL_CONTRACT_MATRIX.md:%d: status %q is not live|compat|unsupported|deferred|retired", d.Line, d.Status)
 		}
 	}
 

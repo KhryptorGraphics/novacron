@@ -2,6 +2,7 @@ package orchestration
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -151,10 +152,10 @@ func TestAutoscalerScalingTriggeredUpdatesEngineStatus(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		m := e.GetStatus().Metrics
-		return m["scaling.web.action"] == "scale_up" &&
+		return m["scaling.web.recommended_action"] == "scale_up" &&
 			m["scaling.web.current_scale"] == 2 &&
-			m["scaling.web.target_scale"] == decision.TargetScale
-	}, time.Second, 5*time.Millisecond, "engine never recorded the triggered scale-up")
+			m["scaling.web.recommended_scale"] == decision.TargetScale
+	}, time.Second, 5*time.Millisecond, "engine never recorded the recommended scale-up")
 
 	cooled, err := scaler.GetScalingDecision("web")
 	require.NoError(t, err)
@@ -170,7 +171,39 @@ func TestAutoscalerScalingTriggeredUpdatesEngineStatus(t *testing.T) {
 		_, ok := e.GetNodeStatuses()["barrier"]
 		return ok
 	}, time.Second, 5*time.Millisecond)
-	require.Equal(t, uint64(1), e.GetStatus().Metrics["scaling_triggered_total"])
+	require.Equal(t, uint64(1), e.GetStatus().Metrics["scaling_recommendations_total"])
+}
+
+// A source that counts no replicas gives a direction and never a count.
+func TestScalingRecommendationWithoutReplicaCount(t *testing.T) {
+	logger := logrus.New()
+	logger.SetLevel(logrus.ErrorLevel)
+	ctx := context.Background()
+	bus := events.NewInProcessEventBus(logger)
+	e := NewDefaultOrchestrationEngine(logger)
+	e.SetEventBus(bus)
+	require.NoError(t, e.Start(ctx))
+	defer e.Stop(ctx)
+
+	scaler := autoscaling.NewDefaultAutoScaler(logger, bus)
+	require.NoError(t, scaler.SetMetricsSource(func() (*autoscaling.MetricsData, error) {
+		return &autoscaling.MetricsData{TargetID: "host", CPUUsage: 0.95, MemoryUsage: 0.5}, nil
+	}))
+	require.NoError(t, scaler.AddTarget(&autoscaling.AutoScalerTarget{ID: "web", Type: "vm", Enabled: true}))
+
+	decision, err := scaler.GetScalingDecision("web")
+	require.NoError(t, err)
+	require.Equal(t, autoscaling.ScalingActionScaleUp, decision.Action)
+	encoded, err := json.Marshal(decision)
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), `"current_scale"`)
+	require.NotContains(t, string(encoded), `"target_scale"`)
+
+	require.Eventually(t, func() bool {
+		return e.GetStatus().Metrics["scaling.web.recommended_action"] == "scale_up"
+	}, time.Second, 5*time.Millisecond)
+	require.NotContains(t, e.GetStatus().Metrics, "scaling.web.current_scale")
+	require.NotContains(t, e.GetStatus().Metrics, "scaling.web.recommended_scale")
 }
 
 type stubEventBus struct{ publishFn func(ctx context.Context, ev *events.OrchestrationEvent) error }

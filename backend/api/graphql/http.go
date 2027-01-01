@@ -188,6 +188,18 @@ func executeVolumeOperation(ctx context.Context, resolver *Resolver, request req
 		}
 		return map[string]interface{}{"changeVolumeTier": volume}, nil
 
+	case strings.Contains(query, "deleteVolume"):
+		id, _ := request.Variables["id"].(string)
+		if strings.TrimSpace(id) == "" {
+			return nil, fmt.Errorf("deleteVolume requires variables.id")
+		}
+
+		deleted, err := resolver.DeleteVolume(ctx, struct{ ID string }{ID: id})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]interface{}{"deleteVolume": deleted}, nil
+
 	case strings.Contains(query, "volumes"):
 		var pagination *PaginationInput
 		if rawPagination, ok := request.Variables["pagination"].(map[string]interface{}); ok {
@@ -241,12 +253,13 @@ func decodeCreateVolumeInput(raw map[string]interface{}) (CreateVolumeInput, err
 		return input, fmt.Errorf("createVolume input.size must be a whole number of GiB between 1 and %d", maxVolumeSizeGiB)
 	}
 
+	if vmID, ok := raw["vmId"]; ok && vmID != nil && vmID != "" {
+		return input, fmt.Errorf("createVolume input.vmId is not supported: volumes are not attached to VMs")
+	}
+
 	input.Name = name
 	input.Size = size
 	input.Tier = tier
-	if vmID, ok := raw["vmId"].(string); ok && strings.TrimSpace(vmID) != "" {
-		input.VMID = &vmID
-	}
 
 	return input, nil
 }

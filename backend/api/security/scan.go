@@ -2,38 +2,58 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
 
 const maxScannedEntries = 256
 
-func normalizeScanTypes(scanTypes []ScanType) []ScanType {
-	if len(scanTypes) == 0 {
-		return []ScanType{ScanTypeSecrets, ScanTypeFilesystem}
+// parseScanTypes normalizes the requested scan types (none means secrets and
+// filesystem) and refuses types the scanner does not implement.
+func parseScanTypes(requested []ScanType) ([]ScanType, error) {
+	types := make([]ScanType, 0, len(requested))
+	for _, scanType := range requested {
+		switch candidate := ScanType(strings.ToLower(strings.TrimSpace(string(scanType)))); candidate {
+		case "": // blank entries are ignored
+		case ScanTypeSecrets, ScanTypeFilesystem, ScanTypeDependencies:
+			if !slices.Contains(types, candidate) {
+				types = append(types, candidate)
+			}
+		default:
+			return nil, fmt.Errorf("unsupported scan type %q: use secrets, filesystem or dependencies", scanType)
+		}
 	}
+	if len(types) == 0 {
+		return []ScanType{ScanTypeSecrets, ScanTypeFilesystem}, nil
+	}
+	return types, nil
+}
 
-	seen := make(map[ScanType]struct{}, len(scanTypes))
-	normalized := make([]ScanType, 0, len(scanTypes))
-	for _, scanType := range scanTypes {
-		candidate := ScanType(strings.ToLower(strings.TrimSpace(string(scanType))))
-		if candidate == "" {
-			continue
+// validateScanTargets requires at least one target, each an existing absolute
+// path on this server.
+func validateScanTargets(requested []string) ([]string, error) {
+	targets := make([]string, 0, len(requested))
+	for _, target := range requested {
+		target = strings.TrimSpace(target)
+		if !filepath.IsAbs(target) {
+			return nil, fmt.Errorf("scan target %q is not an absolute path on the server", target)
 		}
-		if _, ok := seen[candidate]; ok {
-			continue
+		target = filepath.Clean(target) // one spelling per path in scan records
+		if _, err := os.Stat(target); err != nil {
+			return nil, fmt.Errorf("scan target is not accessible: %w", err)
 		}
-		seen[candidate] = struct{}{}
-		normalized = append(normalized, candidate)
+		targets = append(targets, target)
 	}
-	if len(normalized) == 0 {
-		return []ScanType{ScanTypeSecrets, ScanTypeFilesystem}
+	if len(targets) == 0 {
+		return nil, errors.New("at least one target path is required")
 	}
-	return normalized
+	return targets, nil
 }
 
 func containsScanType(scanTypes []ScanType, candidate ScanType) bool {
@@ -45,8 +65,7 @@ func containsScanType(scanTypes []ScanType, candidate ScanType) bool {
 	return false
 }
 
-func runLocalScan(ctx context.Context, scanID string, targets []string, requestedScanTypes []ScanType, startedAt time.Time) (*ScanResults, error) {
-	scanTypes := normalizeScanTypes(requestedScanTypes)
+func runLocalScan(ctx context.Context, scanID string, targets []string, scanTypes []ScanType, startedAt time.Time) (*ScanResults, error) {
 	findings := make([]SecurityFinding, 0)
 
 	for _, target := range targets {
@@ -58,16 +77,9 @@ func runLocalScan(ctx context.Context, scanID string, targets []string, requeste
 
 		targetFindings, err := scanTarget(target, scanTypes)
 		if err != nil {
-			findings = append(findings, SecurityFinding{
-				ID:           fmt.Sprintf("%s-%d", scanID, len(findings)+1),
-				Category:     "scan",
-				Severity:     SeverityHigh,
-				Target:       target,
-				Title:        "Scan target unavailable",
-				Description:  err.Error(),
-				DiscoveredAt: time.Now().UTC(),
-			})
-			continue
+			// A target that vanished since validation fails the scan; it is
+			// not a finding.
+			return nil, err
 		}
 		findings = append(findings, targetFindings...)
 	}
@@ -92,7 +104,8 @@ func scanTarget(target string, scanTypes []ScanType) ([]SecurityFinding, error) 
 	}
 
 	findings := make([]SecurityFinding, 0)
-	if info.Mode().Perm()&0o002 != 0 {
+	checkFilesystem := containsScanType(scanTypes, ScanTypeFilesystem)
+	if checkFilesystem && info.Mode().Perm()&0o002 != 0 {
 		findings = append(findings, newFinding("filesystem", SeverityHigh, target, "World-writable path detected", "The target path is world-writable, which increases tampering risk.", "Tighten filesystem permissions to remove world write access."))
 	}
 
@@ -118,7 +131,7 @@ func scanTarget(target string, scanTypes []ScanType) ([]SecurityFinding, error) 
 		if err != nil {
 			return nil
 		}
-		if info.Mode().Perm()&0o002 != 0 {
+		if checkFilesystem && info.Mode().Perm()&0o002 != 0 {
 			findings = append(findings, newFinding("filesystem", SeverityHigh, path, "World-writable path detected", "A descendant path is world-writable, which increases tampering risk.", "Tighten filesystem permissions to remove world write access."))
 		}
 		if entry.IsDir() {

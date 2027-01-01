@@ -2,10 +2,14 @@ package orchestration
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"regexp"
 	"strconv"
+	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	"github.com/khryptorgraphics/novacron/backend/core/orchestration"
 	"github.com/khryptorgraphics/novacron/backend/core/orchestration/autoscaling"
@@ -23,6 +27,50 @@ type OrchestrationAPI struct {
 	healingController healing.HealingController
 	policyEngine      policy.PolicyEngine
 	placementEngine   placement.PlacementEngine
+	decisions         decisionStore
+}
+
+// maxStoredPlacements bounds the decisions GET /orchestration/placement/{id}
+// can return; the oldest request id is dropped first.
+const maxStoredPlacements = 1000
+
+// placementRequestID is what a caller may choose as request_id: it has to be
+// usable as one path segment of the lookup URL.
+var placementRequestID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+
+// decisionStore keeps the newest placement decisions in memory. It is local to
+// this server and empty after a restart. The zero value is ready to use.
+type decisionStore struct {
+	mu   sync.RWMutex
+	byID map[string]*placement.PlacementDecision
+	ids  []string // stored request ids; a ring once it holds maxStoredPlacements
+	next int      // index of the oldest id of a full ring
+}
+
+// put stores d under its RequestID, replacing an earlier decision of that id.
+func (s *decisionStore) put(d *placement.PlacementDecision) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.byID == nil {
+		s.byID = make(map[string]*placement.PlacementDecision)
+	}
+	if _, known := s.byID[d.RequestID]; !known {
+		if len(s.ids) < maxStoredPlacements {
+			s.ids = append(s.ids, d.RequestID)
+		} else {
+			delete(s.byID, s.ids[s.next])
+			s.ids[s.next] = d.RequestID
+			s.next = (s.next + 1) % maxStoredPlacements
+		}
+	}
+	s.byID[d.RequestID] = d
+}
+
+func (s *decisionStore) get(id string) (*placement.PlacementDecision, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, ok := s.byID[id]
+	return d, ok
 }
 
 // NewOrchestrationAPI creates a new orchestration API handler
@@ -95,31 +143,44 @@ func (api *OrchestrationAPI) GetOrchestrationStatus(w http.ResponseWriter, r *ht
 
 // Placement Handlers
 
-// CreatePlacementRequest creates a new placement request
+// CreatePlacementRequest decides a placement and stores the decision under its
+// request_id: the caller's when the body carries one, a new one otherwise.
 func (api *OrchestrationAPI) CreatePlacementRequest(w http.ResponseWriter, r *http.Request) {
-	var request placement.PlacementRequest
+	var request struct {
+		placement.PlacementRequest
+		RequestID string `json:"request_id"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 		api.writeErrorResponse(w, http.StatusBadRequest, "Invalid request body", err)
 		return
 	}
-
-	decision, err := api.placementEngine.PlaceVM(r.Context(), &request)
-	if err != nil {
-		api.writeErrorResponse(w, http.StatusInternalServerError, "Placement failed", err)
+	if request.RequestID == "" {
+		request.RequestID = "placement-" + uuid.NewString()
+	} else if !placementRequestID.MatchString(request.RequestID) {
+		api.writeErrorResponse(w, http.StatusBadRequest,
+			"request_id must be 1-128 letters, digits, '.', '_', ':' or '-', starting with a letter or digit", nil)
 		return
 	}
+
+	decision, err := api.placementEngine.PlaceVM(r.Context(), &request.PlacementRequest)
+	if err != nil {
+		api.writeErrorResponse(w, errorStatus(err), "Placement failed", err)
+		return
+	}
+	decision.RequestID = request.RequestID
+	api.decisions.put(decision)
 
 	api.writeJSONResponse(w, http.StatusOK, decision)
 }
 
-// GetPlacementDecision gets a placement decision by ID
+// GetPlacementDecision returns the decision stored under a request_id.
 func (api *OrchestrationAPI) GetPlacementDecision(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	_ = vars["id"]
-
-	// This would typically retrieve from a store
-	// For now, return a mock response
-	api.writeErrorResponse(w, http.StatusNotImplemented, "Not implemented", nil)
+	decision, ok := api.decisions.get(mux.Vars(r)["id"])
+	if !ok {
+		api.writeErrorResponse(w, http.StatusNotFound, "Placement decision not found", nil)
+		return
+	}
+	api.writeJSONResponse(w, http.StatusOK, decision)
 }
 
 // Auto-scaling Handlers
@@ -155,7 +216,7 @@ func (api *OrchestrationAPI) CreateAutoScalingTarget(w http.ResponseWriter, r *h
 	}
 
 	if err := api.autoScaler.AddTarget(&target); err != nil {
-		api.writeErrorResponse(w, http.StatusInternalServerError, "Failed to create target", err)
+		api.writeErrorResponse(w, errorStatus(err), "Failed to create target", err)
 		return
 	}
 
@@ -189,16 +250,15 @@ func (api *OrchestrationAPI) UpdateAutoScalingTarget(w http.ResponseWriter, r *h
 	}
 
 	target.ID = id
-	target.UpdatedAt = time.Now()
 
-	// Remove old target and add updated one
-	if err := api.autoScaler.RemoveTarget(id); err != nil {
-		api.writeErrorResponse(w, http.StatusNotFound, "Target not found", err)
+	// AddTarget replaces the target in place, so a rejected update leaves the
+	// stored one as it was.
+	if _, exists := api.autoScaler.GetTargets()[id]; !exists {
+		api.writeErrorResponse(w, http.StatusNotFound, "Target not found", nil)
 		return
 	}
-
 	if err := api.autoScaler.AddTarget(&target); err != nil {
-		api.writeErrorResponse(w, http.StatusInternalServerError, "Failed to update target", err)
+		api.writeErrorResponse(w, errorStatus(err), "Failed to update target", err)
 		return
 	}
 
@@ -225,7 +285,7 @@ func (api *OrchestrationAPI) GetScalingDecision(w http.ResponseWriter, r *http.R
 
 	decision, err := api.autoScaler.GetScalingDecision(id)
 	if err != nil {
-		api.writeErrorResponse(w, http.StatusInternalServerError, "Failed to get scaling decision", err)
+		api.writeErrorResponse(w, errorStatus(err), "Failed to get scaling decision", err)
 		return
 	}
 
@@ -247,7 +307,7 @@ func (api *OrchestrationAPI) GetScalingPrediction(w http.ResponseWriter, r *http
 
 	prediction, err := api.autoScaler.GetPrediction(id, horizon)
 	if err != nil {
-		api.writeErrorResponse(w, http.StatusInternalServerError, "Failed to get prediction", err)
+		api.writeErrorResponse(w, errorStatus(err), "Failed to get prediction", err)
 		return
 	}
 
@@ -462,7 +522,7 @@ func (api *OrchestrationAPI) CreatePolicy(w http.ResponseWriter, r *http.Request
 	}
 
 	if err := api.policyEngine.CreatePolicy(&policyObj); err != nil {
-		api.writeErrorResponse(w, http.StatusInternalServerError, "Failed to create policy", err)
+		api.writeErrorResponse(w, errorStatus(err), "Failed to create policy", err)
 		return
 	}
 
@@ -495,7 +555,7 @@ func (api *OrchestrationAPI) UpdatePolicy(w http.ResponseWriter, r *http.Request
 	}
 
 	if err := api.policyEngine.UpdatePolicy(id, &policyObj); err != nil {
-		api.writeErrorResponse(w, http.StatusInternalServerError, "Failed to update policy", err)
+		api.writeErrorResponse(w, errorStatus(err), "Failed to update policy", err)
 		return
 	}
 
@@ -528,7 +588,7 @@ func (api *OrchestrationAPI) EvaluatePolicy(w http.ResponseWriter, r *http.Reque
 
 	result, err := api.policyEngine.EvaluatePolicy(id, &context)
 	if err != nil {
-		api.writeErrorResponse(w, http.StatusInternalServerError, "Policy evaluation failed", err)
+		api.writeErrorResponse(w, errorStatus(err), "Policy evaluation failed", err)
 		return
 	}
 
@@ -555,7 +615,9 @@ func (api *OrchestrationAPI) EvaluateAllPolicies(w http.ResponseWriter, r *http.
 	})
 }
 
-// ValidatePolicy validates a policy
+// ValidatePolicy validates a policy. An invalid policy is a successful
+// validation: 200 with valid=false and the errors; 400 means the body is not a
+// policy document.
 func (api *OrchestrationAPI) ValidatePolicy(w http.ResponseWriter, r *http.Request) {
 	var policyObj policy.OrchestrationPolicy
 	if err := json.NewDecoder(r.Body).Decode(&policyObj); err != nil {
@@ -569,15 +631,25 @@ func (api *OrchestrationAPI) ValidatePolicy(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	status := http.StatusOK
-	if !result.Valid {
-		status = http.StatusBadRequest
-	}
-
-	api.writeJSONResponse(w, status, result)
+	api.writeJSONResponse(w, http.StatusOK, result)
 }
 
 // Helper methods
+
+// errorStatus is the HTTP status of an orchestration component's error.
+func errorStatus(err error) int {
+	switch {
+	case errors.Is(err, autoscaling.ErrInvalidThresholds), errors.Is(err, policy.ErrInvalidPolicy),
+		errors.Is(err, placement.ErrUnsupportedStrategy):
+		return http.StatusBadRequest
+	case errors.Is(err, autoscaling.ErrTargetNotFound), errors.Is(err, policy.ErrPolicyNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, autoscaling.ErrInsufficientData): // no forecast yet
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusInternalServerError
+	}
+}
 
 func (api *OrchestrationAPI) writeJSONResponse(w http.ResponseWriter, status int, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")

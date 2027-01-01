@@ -138,14 +138,17 @@ exit 0`
 	defer db.Close()
 
 	// Placement: no peers, so the one reachable node is this node ("default").
+	expectDrainState(mock, "node-a", "")
 	mock.ExpectQuery("SELECT node_id, last_rtt_ms").
 		WillReturnRows(sqlmock.NewRows([]string{"node_id", "last_rtt_ms", "last_heartbeat", "link"}))
 	// createVMLocal
+	expectDrainState(mock, "node-a", "")
 	mock.ExpectExec("INSERT INTO vms").
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
 			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), "node-a", sqlmock.AnyArg(),
 			sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnResult(sqlmock.NewResult(1, 1))
+	expectDrainState(mock, "node-a", "") // job start
 	// work-unit record
 	mock.ExpectExec("INSERT INTO fabric_jobs").
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), "node-a", "/bin/sh", sqlmock.AnyArg(),
@@ -207,11 +210,13 @@ exit 0`
 	}
 	mock.ExpectQuery("SELECT id, vm_id, node_id, command").
 		WithArgs(submitted.WorkUnitID).WillReturnRows(failedRow(1))
+	expectDrainState(mock, "node-a", "")
 	// The atomic attempt reservation is the only thing that authorizes a run.
 	mock.ExpectQuery("UPDATE fabric_jobs").
 		WithArgs(submitted.WorkUnitID, jobStatusRunning).
 		WillReturnRows(sqlmock.NewRows([]string{"attempts", "attempt_limit", "vm_id", "node_id"}).
 			AddRow(2, 2, submitted.VMID, "node-a"))
+	expectDrainState(mock, "node-a", "") // job start
 	mock.ExpectExec("UPDATE fabric_jobs").
 		WithArgs(submitted.WorkUnitID, "consumed").
 		WillReturnResult(sqlmock.NewResult(1, 1))
@@ -356,6 +361,7 @@ func TestWorkUnitRetryRefusesExhaustedBudget(t *testing.T) {
 			"consumed", time.Now().UTC(), nil)
 	}
 	mock.ExpectQuery("SELECT id, vm_id, node_id, command").WithArgs(id).WillReturnRows(row(jobStatusFailed))
+	expectDrainState(mock, "node-a", "")
 	// The atomic guard refuses the third attempt: no row returned.
 	mock.ExpectQuery("UPDATE fabric_jobs").WithArgs(id, jobStatusRunning).
 		WillReturnRows(sqlmock.NewRows([]string{"attempts", "attempt_limit", "vm_id", "node_id"}))
@@ -594,14 +600,15 @@ func TestWorkUnitIsVisibleAndCancellableThroughJobAPI(t *testing.T) {
 		t.Fatalf("GET /compute/jobs/{id} status = %d, body %s", detail.Code, detail.Body)
 	}
 	var shown struct {
-		VMID   string `json:"vm_id"`
-		Status string `json:"status"`
+		VMID     string `json:"vm_id"`
+		Status   string `json:"status"`
+		PlacedBy string `json:"placed_by"`
 	}
 	if err := json.Unmarshal(detail.Body.Bytes(), &shown); err != nil {
 		t.Fatalf("decode job detail: %v", err)
 	}
-	if shown.VMID != vm.ID() || shown.Status != jobStatusRunning {
-		t.Fatalf("job detail = %+v, want the unit's VM and an in-flight status", shown)
+	if shown.VMID != vm.ID() || shown.Status != jobStatusRunning || shown.PlacedBy != "default" {
+		t.Fatalf("job detail = %+v, want the unit's VM, an in-flight status and its placement", shown)
 	}
 
 	cancel := httptest.NewRecorder()

@@ -82,12 +82,22 @@ func TestRBACStoreDBUpdateRole(t *testing.T) {
 		t.Fatalf("name-only update changed other fields: before %#v, after %#v", before, got)
 	}
 
-	got, err = store.UpdateRole(ctx, "viewer", RoleUpdate{Description: "Reads things", Permissions: []string{"read"}})
+	description := "Reads things"
+	got, err = store.UpdateRole(ctx, "viewer", RoleUpdate{Description: &description, Permissions: []string{"read"}})
 	if err != nil {
 		t.Fatalf("UpdateRole(description, permissions): %v", err)
 	}
 	if got.Name != "Watcher" || got.Description != "Reads things" || len(got.Permissions) != 1 || got.Permissions[0] != "read" {
 		t.Fatalf("unexpected role after second update: %#v", got)
+	}
+
+	// An empty description clears it; leaving it out keeps it.
+	empty := ""
+	if got, err = store.UpdateRole(ctx, "viewer", RoleUpdate{Description: &empty}); err != nil || got.Description != "" || got.Name != "Watcher" {
+		t.Fatalf("clearing description: %#v, %v", got, err)
+	}
+	if got, err = store.UpdateRole(ctx, "viewer", RoleUpdate{Name: "Reader"}); err != nil || got.Description != "" {
+		t.Fatalf("name update restored a cleared description: %#v, %v", got, err)
 	}
 
 	if _, err := store.UpdateRole(ctx, "ghost", RoleUpdate{Name: "X"}); err != sql.ErrNoRows {

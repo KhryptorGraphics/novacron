@@ -357,6 +357,9 @@ func workUnitErrorStatus(err error) int {
 // caller-visible cause; an internal failure (peer or driver error text) is a
 // fixed sentence with the cause logged.
 func writeWorkUnitError(w http.ResponseWriter, err error) {
+	if writeOutOfService(w, err) {
+		return
+	}
 	status := workUnitErrorStatus(err)
 	if status >= http.StatusInternalServerError && status != http.StatusServiceUnavailable {
 		writeInternalError(w, "work unit operation failed", err)
@@ -474,6 +477,20 @@ func retryWorkUnit(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManager
 	case jobStatusRunning, jobStatusPending:
 		return errWorkUnitRunning
 	}
+	// A node in maintenance runs no retries; refused before an attempt is
+	// spent. A peer's state is on the peer: ask it now.
+	target, reported := rec.NodeID, ""
+	if target == "" {
+		target = selfNodeID()
+	}
+	if peers := vmManager.MigrationPeers(); target != selfNodeID() && peers[target] != "" {
+		if capacity, err := fetchPeerCapacityFor(peers, peers[target]); err == nil {
+			reported = capacity.DrainState
+		}
+	}
+	if err := nodeInService(db, target, reported); err != nil {
+		return err
+	}
 	var attempts, limit int
 	var vmID, nodeID string
 	err := db.QueryRowContext(ctx, `
@@ -499,7 +516,7 @@ func retryWorkUnit(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManager
 		return fmt.Errorf("work unit cannot resume: %w", err)
 	}
 	if local {
-		err = vmManager.StartVM(ctx, vmID)
+		err = startNodeVM(ctx, db, vmManager, vmID)
 	} else if node.Addr == "" {
 		err = fmt.Errorf("work unit's node %q is not registered", nodeID)
 	} else {

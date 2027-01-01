@@ -384,6 +384,7 @@ func TestVMCreateWithNetworkIDIsLocalAndPersisted(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 	mock.ExpectQuery(sqlUsableNetwork).WithArgs(testNetworkID, "").
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+	expectDrainState(mock, selfNodeID(), "")
 	mock.ExpectExec("INSERT INTO vms").
 		WithArgs(sqlmock.AnyArg(), "net-vm", "stopped", 1, 512, 1, sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), testNetworkID).
 		WillReturnResult(sqlmock.NewResult(1, 1))

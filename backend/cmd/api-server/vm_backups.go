@@ -533,6 +533,9 @@ func registerVMBackupRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.V
 		ctx, cancel := context.WithTimeout(r.Context(), vmCreateTimeout())
 		defer cancel()
 		vmID, state, err := restoreCreateVM(ctx, db, vmManager, spec)
+		if writeOutOfService(w, err) {
+			return
+		}
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to restore VM: %v", err))
 			return

@@ -63,23 +63,6 @@ paths:
 
         Access: Role admin or super-admin.'
       security: *id001
-  /api/admin/security/cluster/{clusterId}/state:
-    get:
-      tags:
-      - Security
-      summary: Cluster security state
-      operationId: GET_api_admin_security_cluster_clusterId_state
-      description: 'Alias of `/api/security/cluster/{clusterId}/state`.
-
-
-        Access: Role admin or super-admin.'
-      parameters:
-      - name: clusterId
-        in: path
-        required: true
-        schema:
-          type: string
-      security: *id001
   /api/admin/security/compliance:
     get:
       tags:
@@ -348,7 +331,7 @@ paths:
       - Admin
       summary: Update a user
       operationId: PUT_api_admin_users_id
-      description: 'Role must be a known role (`super-admin` alias accepted).
+      description: '`role` is any role in the roles catalog, stored as given; unknown roles answer 400.
 
 
         Access: Role admin or super-admin.'
@@ -378,7 +361,10 @@ paths:
       - Admin
       summary: Assign roles
       operationId: POST_api_admin_users_id_roles
-      description: 'Access: Role admin or super-admin.'
+      description: '`{"roles":[role]}`: exactly one catalog role (a user holds one), else 400.
+
+
+        Access: Role admin or super-admin.'
       parameters:
       - name: id
         in: path
@@ -570,7 +556,9 @@ paths:
       - Auth
       summary: Register an account
       operationId: POST_api_auth_register
-      description: 'Creates a `user` account in the default organization. Off unless `NOVACRON_ALLOW_REGISTRATION` is set
+      description: 'Creates a `viewer` account in a new organization of its own, named `organizationName` (else the username),
+        stores the name and phone and returns the stored values. The username defaults to the email''s local part, suffixed
+        while taken; only a taken email or explicit `username` answers 409. Off unless `NOVACRON_ALLOW_REGISTRATION` is set
         (403 `registration is disabled`); rate-limited per client.
 
 
@@ -610,10 +598,40 @@ paths:
       - Auth
       summary: List sessions
       operationId: GET_api_auth_sessions
-      description: 'The caller''s unrevoked, unexpired sessions.
+      description: 'The caller''s unrevoked, unexpired sessions, with the sign-in `ipAddress` and `userAgent` and `current`
+        marking the request''s own.
 
 
         Access: Any authenticated account.'
+      security: *id002
+  /api/auth/sessions/revoke-others:
+    post:
+      tags:
+      - Auth
+      summary: Revoke the other sessions
+      operationId: POST_api_auth_sessions_revoke_others
+      description: 'Revokes every live session of the caller except the request''s own; `{"revoked": n}`.
+
+
+        Access: Any authenticated account.'
+      security: *id002
+  /api/auth/sessions/{id}:
+    delete:
+      tags:
+      - Auth
+      summary: Revoke a session
+      operationId: DELETE_api_auth_sessions_id
+      description: 'Revokes one of the caller''s live sessions: its access and refresh tokens stop working. Any other id,
+        including another user''s, answers 404.
+
+
+        Access: Any authenticated account.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
       security: *id002
   /api/auth/verify-email:
     post:
@@ -793,7 +811,7 @@ paths:
       summary: Fabric inventory
       operationId: GET_api_cluster
       description: 'Per-node capacity plus an aggregate (the SUM of independent nodes, not one pool). Admins also get each
-        node''s `addr` and `vm_count` and the aggregate `vm_count`.
+        node''s `addr` and `vm_count` and the aggregate `vm_count`. A node in maintenance carries `drain_state`.
 
 
         Access: Any authenticated account.'
@@ -838,7 +856,7 @@ paths:
       summary: Fabric nodes with link profiles
       operationId: GET_api_cluster_nodes
       description: 'Capacity, reachability and measured link profile (RTT, inbound/outbound throughput, staleness) per node;
-        `addr` and `vm_count` for admins only.
+        `addr` and `vm_count` for admins only; `drain_state` for a node in maintenance.
 
 
         Access: Any authenticated account.'
@@ -863,8 +881,8 @@ paths:
       summary: Submit a fabric job
       operationId: POST_api_compute_jobs
       description: 'Native command run by the process driver on the placed node (sandboxed with `NOVACRON_PROCESS_SANDBOX=bwrap`).
-        Admins only, and only from trusted operator hosts. 503 when no node fits or a pinned node is unreachable; other failures
-        are a 500 with a request id.
+        Admins only, and only from trusted operator hosts. 503 when no node fits or a pinned node is unreachable; 409 `node_out_of_service`
+        for a pinned node in maintenance (placement skips such nodes); other failures are a 500 with a request id.
 
 
         Access: Role admin or super-admin.'
@@ -917,7 +935,7 @@ paths:
       summary: Submit a work unit
       operationId: POST_api_compute_work_units
       description: 'Content-addressed inputs, checkpoint/retry; body includes `limits: {memory_mb, cpus, pids}` (process-driver
-        resource limits). Admins only, trusted operator hosts.
+        resource limits). Admins only, trusted operator hosts. 409 `node_out_of_service` for a pinned node in maintenance.
 
 
         Access: Role admin or super-admin.'
@@ -962,7 +980,8 @@ paths:
       - Compute
       summary: Retry a work unit
       operationId: POST_api_compute_work_units_id_retry
-      description: 'Restarts from the checkpoint; 409 when attempts are exhausted or it still runs.
+      description: 'Restarts from the checkpoint; 409 when attempts are exhausted or it still runs, and 409 `node_out_of_service`
+        while the unit''s node is in maintenance (no attempt is spent).
 
 
         Access: Role admin or super-admin.'
@@ -1057,8 +1076,9 @@ paths:
       summary: Browse offers
       operationId: GET_api_marketplace_offers
       description: 'Active offers of active operators (`?mine=1`: the caller''s own in any status); filters `q, arch, min_vcpus,
-        min_memory_mb, max_price, tag`; `sort=price|rating|capacity`. Paged: `?limit=` (default 50, max 500; out of range
-        400) and `?offset=`; the answer adds `limit`, `offset`, `has_more`.
+        min_memory_mb, max_price, tag`; `sort=price|rating|capacity`. Offers on a node in maintenance are left out; `mine=1`
+        keeps them, with `node.drain_state`. Paged: `?limit=` (default 50, max 500; out of range 400) and `?offset=`; the
+        answer adds `limit`, `offset`, `has_more`.
 
 
         Access: Any authenticated account.'
@@ -1227,8 +1247,8 @@ paths:
       operationId: POST_api_marketplace_orders
       description: 'Body `{offer_id, name, vcpus, memory_mb, disk_size_gb, image?}`; `image` follows the VM image rule (400
         before the order exists). Creates a KVM guest on the offer''s node with a price and take-rate snapshot: 404 unlisted
-        offer, 400 over maxima, 503 node unreachable, 409 no capacity, 502 create failed (order marked failed; a peer''s 4xx
-        is relayed).
+        offer, 400 over maxima, 503 node unreachable, 409 node in maintenance or no capacity, 502 create failed (order marked
+        failed; a peer''s 4xx is relayed).
 
 
         Access: Role operator, admin or super-admin.'
@@ -1375,7 +1395,7 @@ paths:
       - Marketplace
       summary: Pay a payout
       operationId: POST_api_marketplace_payouts_id_pay
-      description: '409 unless accrued. Stripe transfer when configured and the operator has a Stripe account, else body `{reference}`
+      description: '409 unless `accrued` or `paying` (an unrecorded Stripe transfer, which this resumes). Stripe transfer when configured and the operator has a Stripe account, else body `{reference}`
         (400 without it) and provider `manual`.
 
 
@@ -1393,7 +1413,9 @@ paths:
       - Fabric
       summary: Node detail
       operationId: GET_api_nodes_id
-      description: '`{node_id, drain_state, vm_count}`; 404 for an unknown node.
+      description: '`{node_id, drain_state, vm_count, jobs_running}` (`vm_count` leaves out finished job VMs), from this node''s
+        database for itself; a registered peer is asked over `/internal/nodes/{id}` and its own answer is relayed. 404 when
+        `{id}` is neither this node nor a registered peer; 409 when the peer cannot be asked.
 
 
         Access: Role admin or super-admin.'
@@ -1411,7 +1433,31 @@ paths:
       summary: Drain a node
       operationId: POST_api_nodes_id_drain
       description: 'Moves every drainable VM off the node through the transfer machinery (median-bandwidth peer first, same-architecture
-        peers only); 202 with `migration_ids` and counts; 409 when already draining.
+        peers in service only); 202 with `migration_ids` and counts; 409 when already draining. Fabric jobs and work units
+        cannot migrate: the drain waits for the running ones (`jobs_running`) and ignores finished ones. A peer id is forwarded
+        to that peer, which drains itself (`migration_ids` are that node''s transfers); 409 when it cannot be asked, and nothing
+        is reported drained from this node''s database. While draining or drained the node takes no new VMs or inbound migrations
+        (409 `node_out_of_service`).
+
+
+        Access: Role admin or super-admin.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id001
+  /api/nodes/{id}/activate:
+    post:
+      tags:
+      - Fabric
+      summary: Return a node to service
+      operationId: POST_api_nodes_id_activate
+      description: 'Returns a draining or drained node to service (also one left `draining` by a restart); the drain''s queued
+        migrations are cancelled and VMs it parked as `migrating` get their state back. 200 `{node_id, drain_state, migrations_cancelled,
+        vms_restored}`; 404 unknown; 409 when not draining or drained. A peer id is forwarded to that peer; 409 when it cannot
+        be asked.
 
 
         Access: Role admin or super-admin.'
@@ -1632,7 +1678,12 @@ paths:
       - Orchestration
       summary: Request a placement
       operationId: POST_api_orchestration_placement
-      description: 'Access: Role admin or super-admin.'
+      description: 'Scores this fabric''s nodes (their measured cores, memory and storage) for the VM spec and stores
+        the decision under `request_id` (optional: 1-128 of letters, digits, `._:-`, starting alphanumeric; assigned
+        when omitted). Creates nothing.
+
+
+        Access: Role admin or super-admin.'
       security: *id001
   /api/orchestration/placement/{id}:
     get:
@@ -1640,7 +1691,11 @@ paths:
       - Orchestration
       summary: Get a placement
       operationId: GET_api_orchestration_placement_id
-      description: 'Access: Role admin or super-admin.'
+      description: 'The decision stored under the `request_id`; 404 when unknown. Kept in memory by the serving node
+        (newest 1000, lost on restart).
+
+
+        Access: Role admin or super-admin.'
       parameters:
       - name: id
         in: path
@@ -1731,7 +1786,11 @@ paths:
       - Orchestration
       summary: Validate a policy
       operationId: POST_api_orchestration_policies_id_validate
-      description: 'Access: Role admin or super-admin.'
+      description: '200 `{valid, errors, warnings}`, also when the policy is invalid; 400 when the body is not a policy
+        document. The `id` segment is ignored.
+
+
+        Access: Role admin or super-admin.'
       parameters:
       - name: id
         in: path
@@ -1761,7 +1820,10 @@ paths:
       - Security
       summary: Export audit events
       operationId: GET_api_security_audit_export
-      description: 'Access: Role admin or super-admin.'
+      description: 'Streams the whole audit log, oldest first; `?format=csv`, else JSON.
+
+
+        Access: Role admin or super-admin.'
       security: *id001
   /api/security/audit/statistics:
     get:
@@ -1769,21 +1831,10 @@ paths:
       - Security
       summary: Audit statistics
       operationId: GET_api_security_audit_statistics
-      description: 'Access: Role admin or super-admin.'
-      security: *id001
-  /api/security/cluster/{clusterId}/state:
-    get:
-      tags:
-      - Security
-      summary: Cluster security state
-      operationId: GET_api_security_cluster_clusterId_state
-      description: 'Access: Role admin or super-admin.'
-      parameters:
-      - name: clusterId
-        in: path
-        required: true
-        schema:
-          type: string
+      description: '`?period=` `last_24_hours`, `last_7_days` or `last_30_days` (default), else 400.
+
+
+        Access: Role admin or super-admin.'
       security: *id001
   /api/security/compliance:
     get:
@@ -1888,7 +1939,10 @@ paths:
       - Security
       summary: Delete a role
       operationId: DELETE_api_security_rbac_roles_roleId
-      description: 'Access: Role admin or super-admin.'
+      description: 'Custom roles only; 409 for a built-in role or one still assigned to a user.
+
+
+        Access: Role admin or super-admin.'
       parameters:
       - name: roleId
         in: path
@@ -1929,7 +1983,10 @@ paths:
       - Security
       summary: Assign a user's roles
       operationId: POST_api_security_rbac_user_userId_roles
-      description: 'Access: Role admin or super-admin.'
+      description: '`{"roles":[role]}`: exactly one catalog role (a user holds one), else 400.
+
+
+        Access: Role admin or super-admin.'
       parameters:
       - name: userId
         in: path
@@ -1943,7 +2000,11 @@ paths:
       - Security
       summary: Start a security scan
       operationId: POST_api_security_scan
-      description: 'Access: Role admin or super-admin.'
+      description: 'Scans existing absolute paths on the server; `scan_types` `secrets`, `filesystem`, `dependencies`.
+        Unknown type or inaccessible path answers 400.
+
+
+        Access: Role admin or super-admin.'
       security: *id001
   /api/security/scan/{scanId}:
     get:
@@ -1973,7 +2034,10 @@ paths:
       - Security
       summary: Vulnerabilities
       operationId: GET_api_security_vulnerabilities
-      description: 'Access: Role admin or super-admin.'
+      description: 'Current findings (the newest completed scan of each target and type) and the newest 100 scan records.
+
+
+        Access: Role admin or super-admin.'
       security: *id001
   /api/transfers:
     get:
@@ -1992,7 +2056,8 @@ paths:
       summary: Admit a transfer
       operationId: POST_api_transfers
       description: 'Body `{kind:"migration", vm_id, target_node, bytes_estimated?, migration_type?, compression_override?}`;
-        org-scoped VM (404 outside it); same-architecture gate (422). 202 with the transfer.
+        org-scoped VM (404 outside it); same-architecture gate (422); a target in maintenance answers 409 `node_out_of_service`.
+        202 with the transfer.
 
 
         Access: Role operator, admin or super-admin.'
@@ -2087,7 +2152,8 @@ paths:
         verifies size and SHA-256 and builds the VM (cross-node restore). 400 unknown node; 409 unless completed, when the
         file is missing, or when the holder is not registered on the target; 502 `peer node <id> unreachable`, or transfer/verification
         or peer create failure (`restore on node <id> failed (peer answered <status>): <message>`, the peer''s message with
-        addresses redacted; a peer 4xx keeps its status); 503 no node credential. 201 with the VM.
+        addresses redacted; a peer 4xx keeps its status); 503 no node credential. 409 `node_out_of_service` when the restoring
+        node is in maintenance. 201 with the VM.
 
 
         Access: Role operator, admin or super-admin.'
@@ -2157,11 +2223,21 @@ paths:
       - Monitoring
       summary: Host metrics
       operationId: GET_api_v1_monitoring_metrics
-      description: 'This node''s CPU, memory, disk, network and load sample used by the routed dashboard.
+      description: 'This node''s current CPU, memory, disk, network (MiB/s) and load sample used by the routed dashboard;
+        with `timeRange` also `history`: `{rangeSeconds, bucketSeconds, points}` averaged from this node''s stored samples,
+        a bucket without samples having null values.
 
 
         Access: Any authenticated account.'
       security: *id002
+      parameters:
+      - name: timeRange
+        in: query
+        required: false
+        schema:
+          type: integer
+          minimum: 60
+          maximum: 604800
   /api/v1/monitoring/vms:
     get:
       tags:
@@ -2326,10 +2402,13 @@ paths:
       operationId: POST_api_v1_vms
       description: 'Body `name` (required), `vcpus` (1..256), `cpu_shares`, `memory_mb`, `disk_size_gb`, `image`, `tags`,
         `node_id` (`""`/`auto`/`cluster` = best-fit placement across the fabric; a peer id dispatches there), `network_id`
-        (forces local placement), `organization_id` (admins only; others must match their claim, else 403). `image` is the
+        (forces local placement), `organization_id` (admins only; others must match their claim, else 403),
+        `pci_devices` (admins only, else 403; each BDF in the creating node''s `NOVACRON_PCI_ALLOWLIST`, else 400; automatic
+        placement then stays on this node). `image` is the
         FILE NAME of a boot image in the creating node''s images directory (`<storage>/images`, see `GET /api/images`): anything
         else (a path, `..`, a QEMU protocol string, a symlink, a directory) answers 400 `image must be the name of a file
-        in the node''s image directory`; empty = blank disk. 201 with the VM, `placed_on`, `placed_by`.
+        in the node''s image directory`; empty = blank disk. A node in maintenance takes no new VMs: automatic placement skips
+        it, and a `node_id` (or local placement) on one answers 409 `node_out_of_service`. 201 with the VM, `placed_on`, `placed_by`.
 
 
         Access: Role operator, admin or super-admin.'
@@ -2413,7 +2492,8 @@ paths:
       - VMs
       summary: VM metrics
       operationId: GET_api_v1_vms_id_metrics
-      description: 'Latest `vm_metrics` sample (`cpu_usage`, `memory_percent`); 204 when no sample exists.
+      description: 'Latest `vm_metrics` sample (`{id, cpu_usage, memory_usage}`, both percent); 204 when no sample
+        exists. Org-scoped (404 otherwise).
 
 
         Access: Any authenticated account.'
@@ -2424,6 +2504,36 @@ paths:
         schema:
           type: string
       security: *id002
+  /api/v1/vms/{id}/metrics/history:
+    get:
+      tags:
+      - VMs
+      summary: VM metrics history
+      operationId: GET_api_v1_vms_id_metrics_history
+      description: '`{id, range, step_seconds, points:[{timestamp, cpu_usage, memory_usage}]}`, percentages averaged
+        into bins of `step_seconds` (at most 337 points), oldest first; a bin without samples is absent and an
+        unmeasured average is null. Org-scoped (404 otherwise).
+
+
+        Access: Any authenticated account.'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      - name: range
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - 1h
+          - 6h
+          - 24h
+          - 7d
+          default: 1h
+      security: *id002
   /api/v1/vms/{id}/migrate:
     post:
       tags:
@@ -2432,7 +2542,7 @@ paths:
       operationId: POST_api_v1_vms_id_migrate
       description: 'Body `{target_node, migration_type?, target_addr?}`. `uri` is never accepted (400 `uri is not accepted;
         the migration URI is chosen by the server`). `target_node` must be a registered fabric peer other than this node (400
-        otherwise). `target_addr` must equal the registered address of a fabric peer (400 otherwise, before any outbound request).
+        otherwise); a node in maintenance answers 409 `node_out_of_service`. `target_addr` must equal the registered address of a fabric peer (400 otherwise, before any outbound request).
         Same-architecture gate: 422 `migration_arch_mismatch`; an unknown target architecture adds a `warnings` entry. On
         success the source row is removed once the destination reports the VM registered (`/internal/migrate/registration`,
         up to 60 s); otherwise 502 `migration completed but the destination did not confirm the VM registration; the source
@@ -2498,7 +2608,10 @@ paths:
       - VMs
       summary: Restart a VM
       operationId: POST_api_v1_vms_id_restart
-      description: 'Access: Role operator, admin or super-admin.'
+      description: 'A fabric job''s VM on a node in maintenance answers 409 `node_out_of_service` and keeps running.
+
+
+        Access: Role operator, admin or super-admin.'
       parameters:
       - name: id
         in: path
@@ -2526,7 +2639,8 @@ paths:
       - VMs
       summary: Start a VM
       operationId: POST_api_v1_vms_id_start
-      description: 'Drives the VM manager and persists the resulting state.
+      description: 'Drives the VM manager and persists the resulting state. A fabric job''s VM on a node in maintenance answers
+        409 `node_out_of_service`.
 
 
         Access: Role operator, admin or super-admin.'
@@ -2555,9 +2669,12 @@ paths:
     get:
       tags:
       - Network
-      summary: List VM interfaces
+      summary: List VM interface records
       operationId: GET_api_v1_vms_vm_id_interfaces
-      description: 'Access: Any authenticated account.'
+      description: 'Each with the catalog `network_id` and `bridge_name` it names.
+
+
+        Access: Any authenticated account.'
       parameters:
       - name: vm_id
         in: path
@@ -2568,9 +2685,13 @@ paths:
     post:
       tags:
       - Network
-      summary: Attach an interface
+      summary: Record an interface
       operationId: POST_api_v1_vms_vm_id_interfaces
-      description: 'Access: Role operator, admin or super-admin.'
+      description: 'Body `{name, mac_address, ip_address?, network_id?}`. Bookkeeping only: nothing changes on the host or
+        in the guest. `network_id` must be a catalog network of the VM''s organization or a shared one (400 otherwise).
+
+
+        Access: Role operator, admin or super-admin.'
       parameters:
       - name: vm_id
         in: path
@@ -2618,7 +2739,7 @@ paths:
     delete:
       tags:
       - Network
-      summary: Detach an interface
+      summary: Delete an interface record
       operationId: DELETE_api_v1_vms_vm_id_interfaces_id
       description: 'Access: Role operator, admin or super-admin.'
       parameters:
@@ -2713,10 +2834,11 @@ paths:
       - GraphQL
       summary: GraphQL
       operationId: POST_graphql
-      description: 'Storage-backed volume operations only: `volumes`, `createVolume`, `changeVolumeTier`.
+      description: 'Storage-backed volume operations only: `volumes`, `createVolume`, `changeVolumeTier`, `deleteVolume`.
+        Volumes are standalone files (not attached to VMs); a tier is a label and moves no data.
 
 
-        Access: Any authenticated account.'
+        Access: Role admin or super-admin.'
       security: *id002
   /health:
     get:
@@ -2776,7 +2898,7 @@ paths:
       - Internal
       summary: Node capacity
       operationId: GET_internal_cluster_capacity
-      description: 'Capacity, architecture and VM count of this node.
+      description: 'Capacity, architecture and VM count of this node, and `drain_state` while it is in maintenance.
 
 
         Access: Node-to-node credential (X-Migration-Secret).'
@@ -2852,7 +2974,10 @@ paths:
       - Internal
       summary: Start a fabric VM
       operationId: POST_internal_fabric_vm_start
-      description: 'Access: Node-to-node credential (X-Migration-Secret).'
+      description: 'A job''s VM answers 409 `node_out_of_service` while this node is in maintenance.
+
+
+        Access: Node-to-node credential (X-Migration-Secret).'
       security: *id007
   /internal/fabric/vm-status/{id}:
     get:
@@ -2950,7 +3075,10 @@ paths:
       - Internal
       summary: Prepare an incoming migration
       operationId: POST_internal_migrate_incoming
-      description: 'Access: Node-to-node credential (X-Migration-Secret).'
+      description: '409 `node_out_of_service` while this node is in maintenance.
+
+
+        Access: Node-to-node credential (X-Migration-Secret).'
       security: *id007
   /internal/migrate/registration:
     get:
@@ -2970,13 +3098,68 @@ paths:
         required: true
         schema:
           type: string
+  /internal/nodes/{id}:
+    get:
+      tags:
+      - Internal
+      summary: This node's maintenance state
+      operationId: GET_internal_nodes_id
+      description: 'This node''s `{node_id, drain_state, vm_count}`, for a peer''s admin request; 409 when `{id}` is not this
+        node.
+
+
+        Access: Node-to-node credential (X-Migration-Secret).'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id007
+  /internal/nodes/{id}/activate:
+    post:
+      tags:
+      - Internal
+      summary: Return this node to service for a peer
+      operationId: POST_internal_nodes_id_activate
+      description: 'Return this node to service: what a peer''s `/api/nodes/{id}/activate` forwards to. 409 when `{id}` is not
+        this node.
+
+
+        Access: Node-to-node credential (X-Migration-Secret).'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id007
+  /internal/nodes/{id}/drain:
+    post:
+      tags:
+      - Internal
+      summary: Drain this node for a peer
+      operationId: POST_internal_nodes_id_drain
+      description: 'Drain this node: what a peer''s `/api/nodes/{id}/drain` forwards to, with the same answers. 409 when `{id}`
+        is not this node.
+
+
+        Access: Node-to-node credential (X-Migration-Secret).'
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+      security: *id007
   /internal/vms/create:
     post:
       tags:
       - Internal
       summary: Create a VM for a peer
       operationId: POST_internal_vms_create
-      description: 'Placement dispatch; the `image` name is resolved in THIS node''s images directory (400 otherwise).
+      description: 'Placement dispatch; the `image` name is resolved in THIS node''s images directory (400 otherwise); 409 `node_out_of_service`
+        while this node is in maintenance.
 
 
         Access: Node-to-node credential (X-Migration-Secret).'
@@ -3074,8 +3257,17 @@ components:
           format: password
         firstName:
           type: string
+          maxLength: 100
         lastName:
           type: string
+          maxLength: 100
+        phone:
+          type: string
+          maxLength: 20
+        organizationName:
+          type: string
+          maxLength: 100
+          description: Name of the account's new organization; the username when empty.
     VMCreate:
       type: object
       required:
@@ -3108,6 +3300,13 @@ components:
           type: string
           format: uuid
           description: Admins only.
+        pci_devices:
+          type: array
+          maxItems: 8
+          items:
+            type: string
+            pattern: ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$
+          description: Admins only. Host PCI devices to pass through; each must be in the creating node's NOVACRON_PCI_ALLOWLIST.
         tags:
           type: object
           additionalProperties: true
@@ -3122,7 +3321,6 @@ components:
           type: string
           enum:
           - live
-          - offline
           - block
         target_addr:
           type: string
@@ -3149,6 +3347,9 @@ components:
           format: int64
         migration_type:
           type: string
+          enum:
+          - live
+          - block
         compression_override:
           type: string
     ProcessLimits:

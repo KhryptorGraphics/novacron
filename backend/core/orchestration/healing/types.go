@@ -163,7 +163,11 @@ type HealthStatus struct {
 	LastCheckTime      time.Time     `json:"last_check_time"`
 	ConsecutiveFailures int          `json:"consecutive_failures"`
 	ConsecutiveSuccess  int          `json:"consecutive_success"`
-	UptimePercentage   float64       `json:"uptime_percentage"`
+	// UptimePercentage is HealthyChecks of TotalChecks, the health samples
+	// measured since the target was registered; null before the first one.
+	UptimePercentage   *float64      `json:"uptime_percentage"`
+	HealthyChecks      int           `json:"healthy_checks"`
+	TotalChecks        int           `json:"total_checks"`
 	FailureReason      string        `json:"failure_reason,omitempty"`
 	RecoveryStatus     *RecoveryStatus `json:"recovery_status,omitempty"`
 }

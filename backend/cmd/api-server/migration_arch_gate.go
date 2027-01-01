@@ -1,6 +1,6 @@
 package main
 
-// Migration architecture gate.
+// Migration admission gates: architecture and maintenance.
 //
 // Live migration only works between hosts of the SAME CPU architecture (an
 // aarch64 guest state cannot resume on x86_64 and vice versa), so every entry
@@ -17,6 +17,10 @@ package main
 // can take the VM. fabric jobs / work units create fresh Process-driver VMs on
 // the placed node (no guest state moves), so they are deliberately not gated.
 //
+// A node in maintenance (node_admin.go) takes no inbound migrations: the two
+// /vms migrate routes and POST /transfers refuse it (409), drain/healing
+// selection skips it, and the node itself refuses /internal/migrate/incoming.
+//
 // Source arch is this node's: a migration can only start for a VM this node's
 // manager owns (GetVM must succeed locally). Destination arch is the peer's own
 // NodeCapacity.Arch, read live from the /internal/cluster/capacity RPC that join
@@ -30,6 +34,8 @@ package main
 // successful arch per peer from the heartbeat if that window ever matters.
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -105,6 +111,15 @@ func (b badMigrateRequest) write(w http.ResponseWriter) {
 	writeJSONError(w, http.StatusBadRequest, string(b))
 }
 
+// checkMigrationType refuses a migration_type the manager does not perform
+// (core_vm.ValidMigrationType) before anything is admitted.
+func checkMigrationType(migrationType string) migrationRefusal {
+	if core_vm.ValidMigrationType(migrationType) {
+		return nil
+	}
+	return badMigrateRequest(fmt.Sprintf(`unsupported migration_type %q: use "live" (the default) or "block"`, migrationType))
+}
+
 // errMigrateURINotAccepted refuses a client-chosen QEMU migration URI: QEMU
 // runs "exec:" URIs through a shell and "unix:"/"fd:" reach host sockets and
 // descriptors, so the URI is always chosen by the server.
@@ -117,9 +132,9 @@ const errMigrateTargetAddrUnregistered = badMigrateRequest("target_addr must be 
 
 // migrationPreflight is the admission check handed to routes constructed with
 // an injected executor (they have no VM manager of their own). nil disables the
-// architecture gate -- only tests do that; production wiring always passes
-// newMigrationPreflight(vmManager). A nil preflight has no peer registry, so
-// it refuses any explicit target_addr (fail closed).
+// gates -- only tests do that; production wiring always passes
+// newMigrationPreflight(db, vmManager). A nil preflight has no peer registry,
+// so it refuses any explicit target_addr (fail closed).
 type migrationPreflight func(targetNode, probeAddr string) (warning string, refusal migrationRefusal)
 
 func (p migrationPreflight) check(targetNode, probeAddr string) (string, migrationRefusal) {
@@ -132,7 +147,14 @@ func (p migrationPreflight) check(targetNode, probeAddr string) (string, migrati
 	return p(targetNode, probeAddr)
 }
 
-func newMigrationPreflight(vmManager *core_vm.VMManager) migrationPreflight {
+// unreadableDrainState answers 500 when the maintenance gate could not run.
+type unreadableDrainState struct{ err error }
+
+func (u unreadableDrainState) write(w http.ResponseWriter) {
+	writeInternalError(w, "failed to read node drain state", u.err)
+}
+
+func newMigrationPreflight(db *sql.DB, vmManager *core_vm.VMManager) migrationPreflight {
 	return func(targetNode, probeAddr string) (string, migrationRefusal) {
 		var peers map[string]string
 		if vmManager != nil {
@@ -155,6 +177,13 @@ func newMigrationPreflight(vmManager *core_vm.VMManager) migrationPreflight {
 		warning, mismatch := checkMigrationArch(peers, targetNode, probeAddr)
 		if mismatch != nil {
 			return "", mismatch
+		}
+		if err := nodeInService(db, target, peerCapacities.capacity(peers, target, true).DrainState); err != nil {
+			var maintenance *outOfServiceError
+			if errors.As(err, &maintenance) {
+				return "", maintenance
+			}
+			return "", unreadableDrainState{err}
 		}
 		return warning, nil
 	}

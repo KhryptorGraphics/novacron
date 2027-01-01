@@ -25,6 +25,9 @@ func TestFabricTopologyIsAdminOnly(t *testing.T) {
 	mgr := newStubVMManager(t)
 	defer mgr.Stop()
 	mgr.RegisterMigrationPeer("peer-a", peerAddr)
+	// Inventory reads never wait for a peer's first probe; in production the
+	// heartbeat has filled the cache.
+	peerCapacities.capacity(mgr.MigrationPeers(), "peer-a", true)
 
 	root, api := mux.NewRouter(), mux.NewRouter()
 	registerClusterRoutes(root, api, nil, mgr, t.TempDir())

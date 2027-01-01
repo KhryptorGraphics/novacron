@@ -100,6 +100,9 @@ services:
       # Browsers cannot resolve compose names: the host-published API origin.
       NEXT_PUBLIC_API_URL: http://localhost:${DEV_API_PORT:-8090}
       NEXT_TELEMETRY_DISABLED: "1"
+      # No value: passed only when set, so frontend/.env.local can set them too.
+      NEXT_PUBLIC_TERMS_URL:
+      NEXT_PUBLIC_PRIVACY_URL:
     ports:
       - "127.0.0.1:${DEV_FRONTEND_PORT:-8092}:3000"
     volumes:

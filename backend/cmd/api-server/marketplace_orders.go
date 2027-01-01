@@ -317,6 +317,10 @@ func (m *marketplace) createOrder(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "offer node is not reachable")
 		return
 	}
+	// The offer node may be in maintenance.
+	if refuseOutOfService(w, m.db, node.NodeID, node.DrainState) {
+		return
+	}
 	if node.memAvailMB() < int64(in.MemoryMB) || node.StorageFreeGB < int64(in.DiskSizeGB) {
 		writeJSONError(w, http.StatusConflict, "offer node has no capacity")
 		return
@@ -366,6 +370,11 @@ func (m *marketplace) createOrder(w http.ResponseWriter, r *http.Request) {
 			`UPDATE marketplace_orders SET status = 'failed', error = $2, ended_at = NOW() WHERE id = $1`,
 			orderID, cerr.Error())
 		log.Printf("marketplace: order %s guest create failed: %s", orderID, logSafe(cerr.Error()))
+		var maintenance *outOfServiceError
+		if errors.As(cerr, &maintenance) {
+			writeJSONError(w, http.StatusConflict, maintenance.Error()+"; the order is marked failed")
+			return
+		}
 		var perr *peerRejection
 		if errors.As(cerr, &perr) && perr.Status >= 400 && perr.Status < 500 && perr.Status != http.StatusForbidden && perr.Message != "" {
 			writeJSONError(w, perr.Status, perr.Message+"; the order is marked failed")

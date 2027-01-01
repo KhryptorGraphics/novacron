@@ -85,8 +85,8 @@ SystemCallErrorNumber=EPERM
 # listing, and bwrap configures loopback in the sandbox's network namespace.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 # Device cgroup: the standard pseudo devices (/dev/null, zero, random, urandom,
-# tty, ptmx) plus what qemu opens. PCI passthrough
-# (NOVACRON_GPU_PASSTHROUGH_ENABLE=1) needs a drop-in: DeviceAllow=char-vfio rw.
+# tty, ptmx) plus what qemu opens. PCI passthrough (NOVACRON_PCI_ALLOWLIST)
+# needs devices already on vfio-pci and a drop-in: see deploy/README.md.
 DevicePolicy=closed
 DeviceAllow=/dev/kvm rw
 DeviceAllow=char-pts rw

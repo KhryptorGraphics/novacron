@@ -9,15 +9,18 @@ type Query {
 
 type Mutation {
   createVolume(input: CreateVolumeInput!): StorageVolume!
+  "Relabels the volume's tier. No data moves: the file stays where it is."
   changeVolumeTier(id: ID!, tier: StorageTier!): StorageVolume!
+  "Removes the volume and its backing file and returns its id."
+  deleteVolume(id: ID!): ID!
 }
 
+"A file-backed volume. Volumes are standalone: they are not attached to VMs."
 type StorageVolume {
   id: ID!
   name: String!
   size: Int!
   tier: StorageTier!
-  vmId: ID
   createdAt: Time!
   updatedAt: Time!
 }
@@ -32,9 +35,9 @@ input CreateVolumeInput {
   name: String!
   size: Int!
   tier: StorageTier!
-  vmId: ID
 }
 
+"A label for organizing volumes; it does not change where or how the data is stored."
 enum StorageTier {
   HOT
   WARM

@@ -166,6 +166,42 @@ func TestMigrateVMRejectsNonTCPURIBeforeDriver(t *testing.T) {
 	}
 }
 
+// There is no cold migration: asking for "offline" must not run a live one.
+func TestMigrateVMRejectsUnknownMigrationType(t *testing.T) {
+	m, err := NewVMManager(VMManagerConfig{
+		DefaultDriver: VMTypeKVM,
+		Drivers: map[VMType]VMDriverConfigManager{
+			VMTypeKVM: {Enabled: true, Config: map[string]interface{}{}},
+		},
+		Scheduler: VMSchedulerConfig{Type: "default", Config: map[string]interface{}{}},
+	})
+	if err != nil {
+		t.Fatalf("NewVMManager: %v", err)
+	}
+	defer m.Shutdown()
+	vm, err := NewVM(VMConfig{ID: "mig-offline", Name: "mo", Type: VMTypeKVM, CPUShares: 1000, MemoryMB: 512})
+	if err != nil {
+		t.Fatalf("NewVM: %v", err)
+	}
+	vm.mutex.Lock()
+	vm.state = StateRunning
+	vm.mutex.Unlock()
+
+	drv := &uriRecordingDriver{}
+	resp, err := m.migrateVM(context.Background(), vm, drv, map[string]string{
+		"target_node": "node-b", "uri": "tcp:127.0.0.1:59998", "migration_type": "offline",
+	})
+	if err == nil || resp == nil || resp.Success {
+		t.Fatalf("resp=%+v err=%v, want rejection", resp, err)
+	}
+	if n := atomic.LoadInt32(&drv.calls); n != 0 {
+		t.Fatalf("driver.Migrate called %d times", n)
+	}
+	if st := vm.State(); st != StateRunning {
+		t.Fatalf("VM state %s after rejection, want running", st)
+	}
+}
+
 // Entry point 2: the KVM driver itself refuses bad URIs before dialing QMP
 // (there is no QMP socket here, so reaching QMP would fail with a dial error,
 // not a validation error).

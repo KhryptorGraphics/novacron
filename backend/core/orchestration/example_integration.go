@@ -35,6 +35,11 @@ func AdvancedOrchestrationDemo(logger *logrus.Logger) error {
 
 	// 2. Initialize Placement Engine
 	placementEngine := placement.NewDefaultPlacementEngine(logger)
+	// The demo has no fabric: it places on one sample node.
+	placementEngine.SetNodeSource(func(context.Context) ([]*placement.Node, error) {
+		capacity := placement.NodeCapacity{CPU: 16, Memory: 32768, Storage: 1000}
+		return []*placement.Node{{ID: "demo-node", Capacity: capacity, Available: capacity, State: placement.NodeStateReady, Health: 1}}, nil
+	})
 	logger.Info("Placement engine initialized")
 
 	// 3. Initialize Auto-Scaling

@@ -147,13 +147,10 @@ func TestRegisterPublicRoutesSupportsCanonicalEmailLogin(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT username FROM users WHERE email = $1`)).
 		WithArgs("user@example.com").
 		WillReturnRows(sqlmock.NewRows([]string{"username"}).AddRow("user"))
-	mock.ExpectQuery(regexp.QuoteMeta(`
-		SELECT id, username, email, password_hash, role, status, created_at, updated_at, organization_id
-		FROM users WHERE username = $1
-	`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM users WHERE username = $1`)).
 		WithArgs("user").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "email", "password_hash", "role", "status", "created_at", "updated_at", "organization_id"}).
-			AddRow("7", "user", "user@example.com", string(passwordHash), "admin", "active", now, now, "00000000-0000-0000-0000-000000000001"))
+		WillReturnRows(sqlmock.NewRows(userRowColumns).
+			AddRow("7", "user", "user@example.com", string(passwordHash), "admin", "active", now, now, "00000000-0000-0000-0000-000000000001", nil, nil, nil, nil))
 	expectSessionInsert(mock, "7", testSessionID)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"email":"user@example.com","password":"correct-horse-battery-staple"}`))
@@ -289,6 +286,8 @@ func TestRegisterSecureAPIRoutesCreatesVMOnCompatibilityRoute(t *testing.T) {
 	// this node's selfNodeID() (VM belongs to the creating node) — AnyArg since
 	// it depends on NOVACRON_NODE_ID, matching canonical_routes_test.go.
 	registerSecureAPIRoutes(apiCompat, db, nil, t.TempDir())
+	expectDrainState(mock, selfNodeID(), "")
+	expectDrainState(mock, selfNodeID(), "")
 	mock.ExpectExec(`INSERT INTO vms`).
 		WithArgs(
 			sqlmock.AnyArg(), // uuid id
@@ -683,8 +682,7 @@ func TestBuildCanonicalServerSupportsLiveStartup(t *testing.T) {
 			ShutdownTimeout: 5 * time.Second,
 		},
 		VM: config.VMConfig{
-			StoragePath:     t.TempDir(),
-			HypervisorAddrs: []string{"localhost:9000"},
+			StoragePath: t.TempDir(),
 		},
 	}
 
@@ -740,13 +738,10 @@ func TestBuildCanonicalServerSupportsLiveStartup(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT username FROM users WHERE email = $1`)).
 		WithArgs("admin@example.com").
 		WillReturnRows(sqlmock.NewRows([]string{"username"}).AddRow("admin"))
-	mock.ExpectQuery(regexp.QuoteMeta(`
-		SELECT id, username, email, password_hash, role, status, created_at, updated_at, organization_id
-		FROM users WHERE username = $1
-	`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM users WHERE username = $1`)).
 		WithArgs("admin").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "email", "password_hash", "role", "status", "created_at", "updated_at", "organization_id"}).
-			AddRow("7", "admin", "admin@example.com", string(passwordHash), "admin", "active", now, now, "00000000-0000-0000-0000-000000000001"))
+		WillReturnRows(sqlmock.NewRows(userRowColumns).
+			AddRow("7", "admin", "admin@example.com", string(passwordHash), "admin", "active", now, now, "00000000-0000-0000-0000-000000000001", nil, nil, nil, nil))
 	expectSessionInsert(mock, "7", testSessionID)
 	// Every authenticated request below (compliance, websocket, three GraphQL
 	// calls) now hits the fail-closed users/sessions lookup.
@@ -1200,18 +1195,19 @@ func TestLoginRateLimiterConcurrentAttempts(t *testing.T) {
 	}
 }
 
-// TestAdminUserStatementsAgainstPostgres drives the admin user list and update
-// handlers on a migrated database: ?search= and ?role= narrow the count and
-// the page alone and together, and an update changes only the fields sent.
+// TestAdminUserStatementsAgainstPostgres drives the admin user handlers on a
+// migrated database: ?search= and ?role= narrow the count and the page alone
+// and together, an update changes only the fields sent, and create, update and
+// role assignment store any catalog role and refuse unknown ones.
 func TestAdminUserStatementsAgainstPostgres(t *testing.T) {
 	db := openTestDB(t)
 	for _, u := range []struct{ name, role string }{
 		{"sqltest-alice", "admin"},
 		{"sqltest-bob", "operator"},
-		{"sqltest-carol", "viewer"},
+		{"sqltest-carol", "readonly"},
 		{"other-dave", "operator"},
 	} {
-		if _, err := db.Exec(`INSERT INTO users (username, email, password_hash, role, status) VALUES ($1::text, $1::text || '@example.test', 'x', $2::user_role, 'active')`,
+		if _, err := db.Exec(`INSERT INTO users (username, email, password_hash, role, status) VALUES ($1::text, $1::text || '@example.test', 'x', $2, 'active')`,
 			u.name, u.role); err != nil {
 			t.Fatalf("seed user: %v", err)
 		}
@@ -1265,10 +1261,10 @@ func TestAdminUserStatementsAgainstPostgres(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &u)
 		return rec.Code, u
 	}
-	if code, u := update(`{"role":"super-admin"}`); code != http.StatusOK || u.Role != "admin" || u.Username != "sqltest-bob" || u.Status != "active" {
+	if code, u := update(`{"role":"super-admin"}`); code != http.StatusOK || u.Role != "super-admin" || u.Username != "sqltest-bob" || u.Status != "active" {
 		t.Fatalf("role update: %d %+v", code, u)
 	}
-	if code, u := update(`{"email":"bob2@example.test","active":false}`); code != http.StatusOK || u.Email != "bob2@example.test" || u.Status != "inactive" || u.Role != "admin" {
+	if code, u := update(`{"email":"bob2@example.test","active":false}`); code != http.StatusOK || u.Email != "bob2@example.test" || u.Status != "inactive" || u.Role != "super-admin" {
 		t.Fatalf("email/status update: %d %+v", code, u)
 	}
 	if code, u := update(`{"username":"sqltest-robert"}`); code != http.StatusOK || u.Username != "sqltest-robert" || u.Email != "bob2@example.test" {
@@ -1276,5 +1272,49 @@ func TestAdminUserStatementsAgainstPostgres(t *testing.T) {
 	}
 	if code, _ := update(`{}`); code != http.StatusBadRequest {
 		t.Fatalf("empty update: %d, want 400", code)
+	}
+	if code, _ := update(`{"role":"ghost"}`); code != http.StatusBadRequest {
+		t.Fatalf("unknown role update: %d, want 400", code)
+	}
+
+	if _, err := db.Exec(`INSERT INTO roles (id, name) VALUES ('auditor', 'Auditor')`); err != nil {
+		t.Fatalf("seed custom role: %v", err)
+	}
+	create := func(body string) (int, canonicalAdminUser) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		createCanonicalAdminUser(db)(rec, httptest.NewRequest(http.MethodPost, "/api/admin/users", strings.NewReader(body)))
+		var u canonicalAdminUser
+		_ = json.Unmarshal(rec.Body.Bytes(), &u)
+		return rec.Code, u
+	}
+	code, erin := create(`{"username":"sqltest-erin","email":"erin@example.test","password":"password123","role":"Auditor"}`)
+	if code != http.StatusCreated || erin.Role != "auditor" {
+		t.Fatalf("create with custom role: %d %+v", code, erin)
+	}
+	if code, _ := create(`{"username":"sqltest-frank","email":"frank@example.test","password":"password123","role":"ghost"}`); code != http.StatusBadRequest {
+		t.Fatalf("create with unknown role: %d, want 400", code)
+	}
+	assign := func(body string) int {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/admin/users/"+erin.ID+"/roles", strings.NewReader(body))
+		req = mux.SetURLVars(req, map[string]string{"id": erin.ID})
+		rec := httptest.NewRecorder()
+		assignCanonicalAdminUserRoles(db)(rec, req)
+		return rec.Code
+	}
+	for body, want := range map[string]int{
+		`{"roles":["user"]}`:             http.StatusOK,
+		`{"roles":["admin","operator"]}`: http.StatusBadRequest,
+		`{"roles":[]}`:                   http.StatusBadRequest,
+		`{"roles":["ghost"]}`:            http.StatusBadRequest,
+	} {
+		if code := assign(body); code != want {
+			t.Fatalf("assign %s: %d, want %d", body, code, want)
+		}
+	}
+	var role string
+	if err := db.QueryRow(`SELECT role FROM users WHERE id = $1`, erin.ID).Scan(&role); err != nil || role != "user" {
+		t.Fatalf("stored role %q, err %v; want user", role, err)
 	}
 }

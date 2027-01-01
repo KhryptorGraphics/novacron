@@ -789,6 +789,18 @@ func (m *VMManager) forgetVM(vmID string) {
 	log.Printf("Retired migrated-away VM %s from source node", vmID)
 }
 
+// ValidMigrationType reports whether migrateVM performs the requested kind of
+// migration: "" and "live" move the running guest over shared storage, "block"
+// also copies its disk. There is no cold migration, so "offline" (and anything
+// else) is refused instead of being run live.
+func ValidMigrationType(migrationType string) bool {
+	switch migrationType {
+	case "", "live", "block":
+		return true
+	}
+	return false
+}
+
 // migrateVM migrates a VM to another node
 func (m *VMManager) migrateVM(ctx context.Context, vm *VM, driver VMDriver, params map[string]string) (*VMOperationResponse, error) {
 	log.Printf("Migrate operation requested for VM %s", vm.ID())
@@ -800,6 +812,14 @@ func (m *VMManager) migrateVM(ctx context.Context, vm *VM, driver VMDriver, para
 			ErrorMessage: fmt.Sprintf("VM driver does not support migration"),
 			VM:           vm,
 		}, nil
+	}
+
+	// A passthrough guest cannot move: QEMU blocks migration of vfio-pci
+	// devices, and the destination would take its own hardware at the same BDFs
+	// away from its host.
+	if len(vm.config.PCIPassthroughDevices) > 0 {
+		err := fmt.Errorf("%w: VM %s holds host devices and cannot be migrated", ErrPCIPassthrough, vm.ID())
+		return &VMOperationResponse{Success: false, ErrorMessage: err.Error(), VM: vm}, err
 	}
 
 	// Get target node from params
@@ -814,6 +834,10 @@ func (m *VMManager) migrateVM(ctx context.Context, vm *VM, driver VMDriver, para
 
 	// Get migration type from params (default to "live" if supported)
 	migrationType := params["migration_type"]
+	if !ValidMigrationType(migrationType) {
+		err := fmt.Errorf("unsupported migration_type %q", migrationType)
+		return &VMOperationResponse{Success: false, ErrorMessage: err.Error(), VM: vm}, err
+	}
 	if migrationType == "" {
 		migrationType = "live"
 	}

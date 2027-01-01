@@ -17,6 +17,7 @@ type volumeStore interface {
 	CreateVolume(ctx context.Context, opts corestorage.VolumeCreateOptions) (*corestorage.VolumeInfo, error)
 	ListVolumes(ctx context.Context) ([]*corestorage.VolumeInfo, error)
 	UpdateVolumeTier(ctx context.Context, volumeID, tier string) (*corestorage.VolumeInfo, error)
+	DeleteVolume(ctx context.Context, volumeID string) error
 }
 
 // NewResolver creates a new GraphQL resolver
@@ -89,19 +90,12 @@ func (r *Resolver) CreateVolume(ctx context.Context, args struct{ Input CreateVo
 		return nil, err
 	}
 
-	metadata := map[string]string{
-		"tier": tier,
-	}
-	if args.Input.VMID != nil && *args.Input.VMID != "" {
-		metadata["vm_id"] = *args.Input.VMID
-	}
-
 	volume, err := store.CreateVolume(ctx, corestorage.VolumeCreateOptions{
 		Name:     args.Input.Name,
 		Type:     corestorage.VolumeTypeFile,
 		Size:     graphQLVolumeSizeToBytes(args.Input.Size),
 		Format:   corestorage.VolumeFormatRAW,
-		Metadata: metadata,
+		Metadata: map[string]string{"tier": tier},
 	})
 	if err != nil {
 		return nil, err
@@ -110,7 +104,19 @@ func (r *Resolver) CreateVolume(ctx context.Context, args struct{ Input CreateVo
 	return convertStorageVolume(volume), nil
 }
 
-// ChangeVolumeTier changes the storage tier of a volume
+// DeleteVolume deletes a volume and its backing file, returning its id.
+func (r *Resolver) DeleteVolume(ctx context.Context, args struct{ ID string }) (string, error) {
+	store, err := r.requireVolumeStore()
+	if err != nil {
+		return "", err
+	}
+	if err := store.DeleteVolume(ctx, args.ID); err != nil {
+		return "", err
+	}
+	return args.ID, nil
+}
+
+// ChangeVolumeTier relabels a volume's tier; its file stays where it is.
 func (r *Resolver) ChangeVolumeTier(ctx context.Context, args struct {
 	ID   string
 	Tier string
@@ -145,7 +151,6 @@ func convertStorageVolume(volume *corestorage.VolumeInfo) *StorageVolume {
 		Name:      volume.Name,
 		Size:      bytesToGraphQLVolumeSize(volume.Size),
 		Tier:      graphqlStorageTier(volume),
-		VMID:      graphqlVolumeVMID(volume),
 		CreatedAt: volume.CreatedAt,
 		UpdatedAt: volume.UpdatedAt,
 	}
@@ -193,25 +198,8 @@ func graphqlStorageTier(volume *corestorage.VolumeInfo) string {
 	return "HOT"
 }
 
-func graphqlVolumeVMID(volume *corestorage.VolumeInfo) string {
-	if volume.AttachedToVM != "" {
-		return volume.AttachedToVM
-	}
-	if vmID := readVolumeField(volume.Metadata, "vm_id"); vmID != "" {
-		return vmID
-	}
-	return readVolumeField(volume.Labels, "vm_id")
-}
-
 func readVolumeTier(values map[string]string) string {
-	return readVolumeField(values, "tier")
-}
-
-func readVolumeField(values map[string]string, key string) string {
-	if values == nil {
-		return ""
-	}
-	return strings.ToLower(strings.TrimSpace(values[key]))
+	return strings.ToLower(strings.TrimSpace(values["tier"]))
 }
 
 func graphQLVolumeSizeToBytes(size int) int64 {

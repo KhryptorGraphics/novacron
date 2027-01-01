@@ -72,6 +72,9 @@ func TestNodeToNodeCallsUseTargetNodeCredential(t *testing.T) {
 			_ = workUnitCheckpointState(mgr, t.TempDir(), &workUnitRecord{ID: vmID, NodeID: "peer-x"})
 		}},
 		{"migration registration confirm", func(*testing.T) { _ = confirmMigratedDest(ctx, peers, "peer-x", addr, vmID) }},
+		{"node maintenance", func(*testing.T) {
+			(&drainCoordinator{vmManager: mgr}).forwardToPeer(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil), "peer-x", "")
+		}},
 	}
 	for _, tc := range calls {
 		t.Run(tc.name, func(t *testing.T) {

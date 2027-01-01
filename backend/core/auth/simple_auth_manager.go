@@ -93,8 +93,7 @@ func (m *SimpleAuthManager) Authenticate(username, password string) (*User, stri
 // CreateUser creates a new user.
 // tenantID is accepted for caller compatibility but is NOT persisted: the
 // canonical users table (database/migrations/000001_init_schema.up.sql) has no
-// tenancy column. Role is mapped onto the user_role enum ('admin','operator',
-// 'viewer').
+// tenancy column. Role is mapped onto the built-in admin, operator or viewer.
 func (m *SimpleAuthManager) CreateUser(username, email, password, role, tenantID string) (*User, error) {
 	// Hash password
 	passwordHash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
@@ -139,8 +138,8 @@ func (m *SimpleAuthManager) CreateUser(username, email, password, role, tenantID
 	}, nil
 }
 
-// canonicalUserRole maps incoming role labels onto the canonical user_role
-// enum values ('admin','operator','viewer'); anything unrecognized is rejected
+// canonicalUserRole maps incoming role labels onto the built-in roles 'admin',
+// 'operator' and 'viewer'; anything unrecognized is rejected
 // (ok=false) instead of silently collapsing to 'viewer'.
 func canonicalUserRole(role string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(role)) {
@@ -155,30 +154,32 @@ func canonicalUserRole(role string) (string, bool) {
 	}
 }
 
+// selectUser reads the columns scanUser scans. The organization name comes
+// from a primary-key subquery, so a lookup stays one statement and one row.
+const selectUser = `
+	SELECT id, username, email, password_hash, role, status, created_at, updated_at, organization_id,
+	       first_name, last_name, phone,
+	       (SELECT name FROM organizations WHERE organizations.id = users.organization_id)
+	FROM users `
+
 // GetUser gets a user by ID
 func (m *SimpleAuthManager) GetUser(userID string) (*User, error) {
-	return m.scanUser(m.db.QueryRow(`
-		SELECT id, username, email, password_hash, role, status, created_at, updated_at, organization_id
-		FROM users WHERE id = $1
-	`, userID))
+	return m.scanUser(m.db.QueryRow(selectUser+`WHERE id = $1`, userID))
 }
 
 // getUserByUsername gets a user by username
 func (m *SimpleAuthManager) getUserByUsername(username string) (*User, error) {
-	return m.scanUser(m.db.QueryRow(`
-		SELECT id, username, email, password_hash, role, status, created_at, updated_at, organization_id
-		FROM users WHERE username = $1
-	`, username))
+	return m.scanUser(m.db.QueryRow(selectUser+`WHERE username = $1`, username))
 }
 
-// scanUser builds a User from a canonical users row: uuid id, user_role enum,
-// user_status enum, organization_id (nullable, in canonical schema). Tenancy
+// scanUser builds a User from a canonical users row: uuid id, role (a
+// roles.id), user_status enum, organization_id (nullable). Tenancy
 // is the seeded default org until org management APIs move users out.
 func (m *SimpleAuthManager) scanUser(row *sql.Row) (*User, error) {
 	var user User
 	var role, status string
 	var createdAt, updatedAt time.Time
-	var orgID sql.NullString
+	var orgID, firstName, lastName, phone, orgName sql.NullString
 
 	err := row.Scan(
 		&user.ID,
@@ -190,6 +191,10 @@ func (m *SimpleAuthManager) scanUser(row *sql.Row) (*User, error) {
 		&createdAt,
 		&updatedAt,
 		&orgID,
+		&firstName,
+		&lastName,
+		&phone,
+		&orgName,
 	)
 
 	if err != nil {
@@ -199,6 +204,10 @@ func (m *SimpleAuthManager) scanUser(row *sql.Row) (*User, error) {
 		return nil, fmt.Errorf("failed to get user: %w", err)
 	}
 
+	user.FirstName = firstName.String
+	user.LastName = lastName.String
+	user.Phone = phone.String
+	user.OrganizationName = orgName.String
 	user.CreatedAt = createdAt
 	user.UpdatedAt = updatedAt
 	user.Status = UserStatus(status)

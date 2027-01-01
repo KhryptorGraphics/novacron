@@ -10,7 +10,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -96,6 +100,9 @@ type AuditLogger interface {
 	LogConfigChange(ctx context.Context, actor, resource string, oldValue, newValue interface{}) error
 	QueryEvents(ctx context.Context, filter *AuditFilter) ([]*AuditEvent, error)
 	Query(ctx context.Context, filter AuditFilter) ([]AuditEvent, error)
+	// ForEachEvent calls fn with each event matching filter, oldest first,
+	// without collecting them, and stops at fn's first error.
+	ForEachEvent(ctx context.Context, filter AuditFilter, fn func(*AuditEvent) error) error
 	VerifyIntegrity(ctx context.Context, startTime, endTime time.Time) (*IntegrityReport, error)
 }
 
@@ -132,7 +139,7 @@ type IntegrityReport struct {
 type AuditStorage interface {
 	Store(ctx context.Context, event AuditEvent) error
 	Query(ctx context.Context, filter AuditFilter) ([]AuditEvent, error)
-	Archive(ctx context.Context, before time.Time) error
+	ForEach(ctx context.Context, filter AuditFilter, fn func(*AuditEvent) error) error
 }
 
 // AlertingService for security alerts
@@ -340,6 +347,11 @@ func (a *DefaultAuditLogger) QueryEvents(ctx context.Context, filter *AuditFilte
 	return result, nil
 }
 
+// ForEachEvent streams matching events from storage, oldest first.
+func (a *DefaultAuditLogger) ForEachEvent(ctx context.Context, filter AuditFilter, fn func(*AuditEvent) error) error {
+	return a.storage.ForEach(ctx, filter, fn)
+}
+
 // VerifyIntegrity verifies the integrity of audit logs
 func (a *DefaultAuditLogger) VerifyIntegrity(ctx context.Context, startTime, endTime time.Time) (*IntegrityReport, error) {
 	report := &IntegrityReport{
@@ -524,6 +536,21 @@ func (l *SimpleAuditLogger) VerifyIntegrity(ctx context.Context, startTime, endT
 	}, nil
 }
 
+// ForEachEvent calls fn with each matching event, oldest first.
+func (l *SimpleAuditLogger) ForEachEvent(ctx context.Context, filter AuditFilter, fn func(*AuditEvent) error) error {
+	events, err := l.QueryEvents(ctx, &filter)
+	if err != nil {
+		return err
+	}
+	slices.SortStableFunc(events, func(a, b *AuditEvent) int { return a.Timestamp.Compare(b.Timestamp) })
+	for _, event := range events {
+		if err := fn(event); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // QueryEvents queries audit events
 func (l *SimpleAuditLogger) QueryEvents(ctx context.Context, filter *AuditFilter) ([]*AuditEvent, error) {
 	l.mu.RLock()
@@ -632,24 +659,32 @@ func NewDatabaseAuditStorage(db *sql.DB) *DatabaseAuditStorage {
 	return &DatabaseAuditStorage{db: db}
 }
 
-// Store persists audit event to database
+// Store persists an event in audit_logs (database/migrations 000001 and
+// 000028). The event ID must be a UUID; resource_type holds Resource and
+// created_at holds Timestamp.
 func (d *DatabaseAuditStorage) Store(ctx context.Context, event AuditEvent) error {
 	detailsJSON, err := json.Marshal(event.Details)
 	if err != nil {
 		return fmt.Errorf("failed to marshal details: %w", err)
 	}
 
-	query := `
+	var ipAddress interface{} // NULL unless a parseable address (column is INET)
+	for _, candidate := range []string{event.IPAddress, event.ClientIP} {
+		if net.ParseIP(candidate) != nil {
+			ipAddress = candidate
+			break
+		}
+	}
+
+	_, err = d.db.ExecContext(ctx, `
 		INSERT INTO audit_logs (
-			id, timestamp, event_type, actor, resource, action, result,
+			id, created_at, event_type, actor, resource_type, action, result,
 			ip_address, user_agent, request_id, details, error_msg, sensitivity,
 			tenant_id, session_id, user_id, user_role, resource_id
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
-	`
-
-	_, err = d.db.ExecContext(ctx, query,
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+			NULLIF($16::text, ''), $17, NULLIF($18::text, ''))`,
 		event.ID, event.Timestamp, event.EventType, event.Actor,
-		event.Resource, event.Action, event.Result, event.IPAddress,
+		event.Resource, event.Action, event.Result, ipAddress,
 		event.UserAgent, event.RequestID, detailsJSON, event.ErrorMsg,
 		event.Sensitivity, event.TenantID, event.SessionID, event.UserID,
 		event.UserRole, event.ResourceID,
@@ -658,40 +693,125 @@ func (d *DatabaseAuditStorage) Store(ctx context.Context, event AuditEvent) erro
 	return err
 }
 
-// Query retrieves audit events from database
+// Query retrieves the events matching filter, newest first. A zero Limit means
+// no limit; unset fields do not narrow the result.
 func (d *DatabaseAuditStorage) Query(ctx context.Context, filter AuditFilter) ([]AuditEvent, error) {
-	query := `
-		SELECT id, timestamp, event_type, actor, resource, action, result,
-		       ip_address, user_agent, request_id, details, error_msg, sensitivity,
-		       tenant_id, session_id, user_id, user_role, resource_id
-		FROM audit_logs
-		WHERE timestamp >= $1 AND timestamp <= $2
-		ORDER BY timestamp DESC
-		LIMIT $3 OFFSET $4
-	`
+	var events []AuditEvent
+	err := d.each(ctx, filter, "DESC", func(event *AuditEvent) error {
+		events = append(events, *event)
+		return nil
+	})
+	return events, err
+}
 
-	startTime := time.Now().Add(-24 * time.Hour)
+// ForEach calls fn with each event matching filter, oldest first, reading one
+// row at a time, and stops at fn's first error.
+func (d *DatabaseAuditStorage) ForEach(ctx context.Context, filter AuditFilter, fn func(*AuditEvent) error) error {
+	return d.each(ctx, filter, "ASC", fn)
+}
+
+// Prune deletes the events recorded before cutoff, at most batch rows per
+// statement, except those of the keep types. It returns how many it deleted.
+func (d *DatabaseAuditStorage) Prune(ctx context.Context, cutoff time.Time, batch int, keep ...AuditEventType) (int64, error) {
+	args := []interface{}{cutoff.UTC(), batch}
+	where := "created_at < $1"
+	if len(keep) > 0 {
+		placeholders := make([]string, len(keep))
+		for i, eventType := range keep {
+			args = append(args, string(eventType))
+			placeholders[i] = "$" + strconv.Itoa(len(args))
+		}
+		where += " AND event_type NOT IN (" + strings.Join(placeholders, ", ") + ")"
+	}
+	statement := "DELETE FROM audit_logs WHERE id IN (SELECT id FROM audit_logs WHERE " + where + " LIMIT $2)"
+
+	var total int64
+	for {
+		result, err := d.db.ExecContext(ctx, statement, args...)
+		if err != nil {
+			return total, err
+		}
+		deleted, err := result.RowsAffected()
+		if err != nil {
+			return total, err
+		}
+		total += deleted
+		if deleted < int64(batch) {
+			return total, nil
+		}
+	}
+}
+
+// each runs filter's query in the given created_at order ("ASC" or "DESC").
+func (d *DatabaseAuditStorage) each(ctx context.Context, filter AuditFilter, order string, fn func(*AuditEvent) error) error {
+	// Only fixed column names reach the SQL text; values are parameters.
+	var conditions []string
+	var args []interface{}
+	bind := func(value interface{}) string {
+		args = append(args, value)
+		return "$" + strconv.Itoa(len(args))
+	}
+	equals := func(column, value string) {
+		if value != "" {
+			conditions = append(conditions, column+" = "+bind(value))
+		}
+	}
+	oneOf := func(column string, values []string) {
+		if len(values) == 0 {
+			return
+		}
+		placeholders := make([]string, len(values))
+		for i, value := range values {
+			placeholders[i] = bind(value)
+		}
+		conditions = append(conditions, column+" IN ("+strings.Join(placeholders, ", ")+")")
+	}
+
 	if filter.StartTime != nil {
-		startTime = *filter.StartTime
+		conditions = append(conditions, "created_at >= "+bind(*filter.StartTime))
 	}
-
-	endTime := time.Now()
 	if filter.EndTime != nil {
-		endTime = *filter.EndTime
+		conditions = append(conditions, "created_at <= "+bind(*filter.EndTime))
 	}
+	equals("user_id", filter.UserID)
+	equals("action", filter.Action)
+	equals("resource_type", filter.Resource)
+	equals("tenant_id", filter.TenantID)
+	eventTypes := make([]string, len(filter.EventTypes))
+	for i, eventType := range filter.EventTypes {
+		eventTypes[i] = string(eventType)
+	}
+	oneOf("event_type", eventTypes)
+	results := make([]string, len(filter.Results))
+	for i, result := range filter.Results {
+		results[i] = string(result)
+	}
+	oneOf("result", results)
+	oneOf("actor", filter.Actors)
+	oneOf("resource_type", filter.Resources)
 
-	limit := 100
+	query := `
+		SELECT id, created_at, event_type, actor, COALESCE(resource_type, ''), action, result,
+		       COALESCE(host(ip_address), ''), user_agent, request_id, details, error_msg, sensitivity,
+		       tenant_id, session_id, COALESCE(user_id, ''), user_role, COALESCE(resource_id, '')
+		FROM audit_logs`
+	if len(conditions) > 0 {
+		query += " WHERE " + strings.Join(conditions, " AND ")
+	}
+	query += " ORDER BY created_at " + order
 	if filter.Limit > 0 {
-		limit = filter.Limit
+		query += " LIMIT " + bind(filter.Limit)
+	}
+	if filter.Offset > 0 {
+		query += " OFFSET " + bind(filter.Offset)
 	}
 
-	rows, err := d.db.QueryContext(ctx, query, startTime, endTime, limit, filter.Offset)
+	rows, err := d.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
 
-	var events []AuditEvent
 	for rows.Next() {
 		var event AuditEvent
 		var detailsJSON []byte
@@ -704,29 +824,21 @@ func (d *DatabaseAuditStorage) Query(ctx context.Context, filter AuditFilter) ([
 			&event.UserRole, &event.ResourceID,
 		)
 		if err != nil {
-			return nil, err
+			return err
 		}
 
 		if len(detailsJSON) > 0 {
-			json.Unmarshal(detailsJSON, &event.Details)
+			if err := json.Unmarshal(detailsJSON, &event.Details); err != nil {
+				return fmt.Errorf("failed to decode details of audit event %s: %w", event.ID, err)
+			}
 		}
 
-		events = append(events, event)
+		if err := fn(&event); err != nil {
+			return err
+		}
 	}
 
-	return events, nil
-}
-
-// Archive moves old audit logs to archive storage
-func (d *DatabaseAuditStorage) Archive(ctx context.Context, before time.Time) error {
-	// Move old records to archive table
-	query := `
-		INSERT INTO audit_logs_archive
-		SELECT * FROM audit_logs WHERE timestamp < $1;
-		DELETE FROM audit_logs WHERE timestamp < $1;
-	`
-	_, err := d.db.ExecContext(ctx, query, before)
-	return err
+	return rows.Err()
 }
 
 // Global audit logger

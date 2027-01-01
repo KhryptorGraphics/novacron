@@ -204,7 +204,7 @@ func TestMigrateRouteReportsUnknownArchWarning(t *testing.T) {
 	registerVMMigrateRouteWithPreflight(router, db, func(context.Context, string, string, map[string]string) error {
 		moved = true
 		return nil
-	}, newMigrationPreflight(mgr))
+	}, newMigrationPreflight(nil, mgr))
 
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, adminCtx(mustJSONRequest(t, http.MethodPost, "/vms/vm-x/migrate", map[string]string{"target_node": "peer-legacy"})))
@@ -236,7 +236,7 @@ func TestMigrateRouteGateRunsBeforeExecutor(t *testing.T) {
 	registerVMMigrateRouteWithPreflight(router, db, func(context.Context, string, string, map[string]string) error {
 		called = true
 		return nil
-	}, newMigrationPreflight(mgr))
+	}, newMigrationPreflight(nil, mgr))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, adminCtx(mustJSONRequest(t, http.MethodPost, "/vms/vm-x/migrate", map[string]string{"target_node": "peer-foreign"})))
 	if rec.Code != http.StatusUnprocessableEntity || called {
@@ -394,7 +394,6 @@ func TestDrainSkipsCrossArchPeers(t *testing.T) {
 	const nodeID = "node-a"
 	t.Setenv("NOVACRON_NODE_ID", nodeID)
 	expectDrainStart := func(mock sqlmock.Sqlmock) {
-		// nodeKnown short-circuits for this node's own id: no EXISTS probe.
 		mock.ExpectQuery("SELECT drain_state FROM cluster_nodes").WithArgs(nodeID).WillReturnRows(sqlmock.NewRows([]string{"drain_state"}))
 		mock.ExpectExec("INSERT INTO cluster_nodes").WithArgs(nodeID, nodeDrainDraining).WillReturnResult(sqlmock.NewResult(1, 1))
 		mock.ExpectQuery("SELECT id, memory_mb, state FROM vms").WithArgs(nodeID).

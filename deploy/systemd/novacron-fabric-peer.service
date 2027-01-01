@@ -15,9 +15,8 @@ Group=novacron
 SupplementaryGroups=kvm
 WorkingDirectory=/opt/novacron
 # The fabric peer role is served by the same api-server binary — the repo has
-# one binary for both roles. 9000 matches the repo's own fabric convention
-# (config.VMConfig.HypervisorAddrs defaults to localhost:9000) and keeps a
-# compute-only node from colliding with a control plane on the same host.
+# one binary for both roles. Port 9000 keeps a compute-only node from
+# colliding with a control plane on the same host.
 # EnvironmentFile wins, so /etc/novacron/novacron.env still has the last word.
 Environment=API_PORT=9000
 # Process VMs run under bubblewrap; see novacron-api-server.service.

@@ -18,14 +18,12 @@ func TestResolverVolumeLifecycleUsesStorageManager(t *testing.T) {
 	}
 
 	resolver := NewResolverWithVolumeStore(store)
-	vmID := "vm-123"
 
 	created, err := resolver.CreateVolume(context.Background(), struct{ Input CreateVolumeInput }{
 		Input: CreateVolumeInput{
 			Name: "graphql-volume",
 			Size: 10,
 			Tier: "HOT",
-			VMID: &vmID,
 		},
 	})
 	if err != nil {
@@ -40,9 +38,6 @@ func TestResolverVolumeLifecycleUsesStorageManager(t *testing.T) {
 	}
 	if created.Tier != "HOT" {
 		t.Fatalf("expected tier HOT, got %s", created.Tier)
-	}
-	if created.VMID != vmID {
-		t.Fatalf("expected vm id %s, got %s", vmID, created.VMID)
 	}
 
 	volumes, err := resolver.Volumes(context.Background(), struct{ Pagination *PaginationInput }{})

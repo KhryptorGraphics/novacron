@@ -469,6 +469,52 @@ func TestMarketplaceOfferUpdateOtherOrg(t *testing.T) {
 	}
 }
 
+func TestMarketplaceBrowseLeavesOutNodesInMaintenance(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock: %v", err)
+	}
+	defer db.Close()
+	drained := fabricNode("node-2", 8192, 0, 50, true)
+	drained.DrainState = nodeDrainDrained
+	fakeFabric(t, fabricNode("node-1", 8192, 0, 50, true), drained)
+	const onDrained = "00000000-0000-0000-0000-0000000000f2"
+	rows := func() *sqlmock.Rows {
+		r := sqlmock.NewRows(offerRowColumns())
+		offerRow(r, mpOffer, mpOrgA, "active", "node-1", "active")
+		return offerRow(r, onDrained, mpOrgA, "active", "node-2", "active")
+	}
+	router := newMarketplaceRouter(t, db, "operator", mpUserA)
+	list := func(path string) map[string]map[string]interface{} {
+		t.Helper()
+		code, body := mpCall(t, router, http.MethodGet, path, "")
+		if code != http.StatusOK {
+			t.Fatalf("%s = %d %v", path, code, body)
+		}
+		byID := map[string]map[string]interface{}{}
+		offers, _ := body["offers"].([]interface{})
+		for _, o := range offers {
+			offer := o.(map[string]interface{})
+			byID[offer["id"].(string)], _ = offer["node"].(map[string]interface{})
+		}
+		return byID
+	}
+
+	mock.ExpectQuery("WHERE f.status = 'active' AND op.status = 'active'").WillReturnRows(rows())
+	if got := list("/api/marketplace/offers"); len(got) != 1 || got[mpOffer] == nil {
+		t.Fatalf("browse = %v, want only the offer on the node in service", got)
+	}
+	expectCaller(mock, mpUserA, mpOrgA)
+	mock.ExpectQuery("WHERE f.operator_organization_id = \\$1").WillReturnRows(rows())
+	if got := list("/api/marketplace/offers?mine=1"); len(got) != 2 ||
+		got[onDrained]["drain_state"] != nodeDrainDrained || got[mpOffer]["drain_state"] != nil {
+		t.Fatalf("own offers = %v, want both, the drained node's marked", got)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMarketplaceBrowseFiltersAndSorts(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
@@ -501,5 +547,23 @@ func TestMarketplaceBrowseFiltersAndSorts(t *testing.T) {
 	}
 	if code, _ := mpCall(t, newMarketplaceRouter(t, db, "viewer", mpUserA), http.MethodGet, "/api/marketplace/offers?max_price=abc", ""); code != http.StatusBadRequest {
 		t.Fatalf("bad max_price = %d, want 400", code)
+	}
+}
+
+// An unmeasured half of a link is left out of the offer JSON, not sent as 0.
+func TestMeasuredLinkOmitsUnmeasuredFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		link       *linkProfile
+	}{
+		{"rtt only", `{"rtt_ms":2.5}`, &linkProfile{RTTMS: 2.5}},
+		{"throughput only", `{"throughput_bps":940000000}`,
+			&linkProfile{RTTMS: 2.5, RTTStale: true, Outbound: &linkDirection{ThroughputBps: 9.4e8}}},
+		{"nothing fresh", `null`, &linkProfile{RTTStale: true}},
+	} {
+		got, err := json.Marshal(measuredLink(nodeProfile{Link: tc.link}))
+		if err != nil || string(got) != tc.want {
+			t.Errorf("%s: link = %s (%v), want %s", tc.name, got, err, tc.want)
+		}
 	}
 }

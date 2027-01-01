@@ -2,12 +2,20 @@ package autoscaling
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/khryptorgraphics/novacron/backend/core/orchestration/events"
 	"github.com/sirupsen/logrus"
+)
+
+var (
+	// ErrInvalidThresholds reports scaling thresholds that cannot work.
+	ErrInvalidThresholds = errors.New("invalid scaling thresholds")
+	// ErrTargetNotFound reports a target ID that is not registered.
+	ErrTargetNotFound = errors.New("target not found")
 )
 
 // DefaultAutoScaler implements the AutoScaler interface
@@ -24,10 +32,11 @@ type DefaultAutoScaler struct {
 	predictionHorizon  int // minutes
 
 	// State
-	running bool
-	ctx     context.Context
-	cancel  context.CancelFunc
-	targets map[string]*AutoScalerTarget // targetID -> target config
+	running   bool
+	startedAt time.Time // when monitoring last started
+	ctx       context.Context
+	cancel    context.CancelFunc
+	targets   map[string]*AutoScalerTarget // targetID -> target config
 
 	// Metrics
 	decisionsCount   uint64
@@ -54,7 +63,7 @@ func NewDefaultAutoScaler(logger *logrus.Logger, eventBus events.EventBus) *Defa
 		logger:             logger,
 		eventBus:           eventBus,
 		metricsCollector:   NewDefaultMetricsCollector(logger),
-		predictor:          NewARIMAPredictor(ARIMAOrder{P: 3, D: 1, Q: 2}),
+		predictor:          NewTrendPredictor(),
 		decisionEngine:     NewDefaultScalingDecisionEngine(logger),
 		monitoringInterval: 30 * time.Second,
 		predictionHorizon:  30, // 30 minutes
@@ -95,11 +104,9 @@ func (as *DefaultAutoScaler) StartMonitoring() error {
 		return fmt.Errorf("failed to subscribe to metrics: %w", err)
 	}
 
-	// Train initial model with historical data if available
-	go as.trainInitialModel()
-
 	// Start monitoring loop
 	as.running = true
+	as.startedAt = time.Now()
 	go as.monitoringLoop()
 
 	as.logger.WithFields(logrus.Fields{
@@ -136,23 +143,23 @@ func (as *DefaultAutoScaler) StopMonitoring() error {
 	return nil
 }
 
-// GetScalingDecision gets a scaling decision based on current metrics
+// GetScalingDecision recommends a scaling action for a target. Nothing is
+// scaled: there is no actuator. The samples behind it are those of the metrics
+// source (the host the autoscaler runs on), whatever the target is.
 func (as *DefaultAutoScaler) GetScalingDecision(targetID string) (*ScalingDecision, error) {
-	as.mu.RLock()
-	target, exists := as.targets[targetID]
-	as.mu.RUnlock()
-
+	target, exists := as.target(targetID)
 	if !exists {
-		return nil, fmt.Errorf("target %s not found", targetID)
+		return nil, fmt.Errorf("%w: %s", ErrTargetNotFound, targetID)
 	}
 
 	if !target.Enabled {
 		return &ScalingDecision{
-			TargetID:     targetID,
-			DecisionTime: time.Now(),
-			Action:       ScalingActionNoAction,
-			Reason:       "Auto-scaling disabled for this target",
-			Confidence:   1.0,
+			RecommendationOnly: true,
+			TargetID:           targetID,
+			DecisionTime:       time.Now(),
+			Action:             ScalingActionNoAction,
+			Reason:             "Auto-scaling disabled for this target",
+			Confidence:         1.0,
 		}, nil
 	}
 
@@ -162,29 +169,22 @@ func (as *DefaultAutoScaler) GetScalingDecision(targetID string) (*ScalingDecisi
 		return nil, fmt.Errorf("failed to collect current metrics: %w", err)
 	}
 
-	// Get prediction
-	prediction, err := as.GetPrediction(targetID, as.predictionHorizon)
-	if err != nil {
-		as.logger.WithError(err).Warn("Failed to get prediction, using current metrics only")
-		// Create a simple prediction based on current metrics
-		prediction = &ResourcePrediction{
-			TargetID:        targetID,
-			PredictionTime:  time.Now(),
-			HorizonMinutes:  as.predictionHorizon,
-			PredictedCPU:    currentMetrics.CPUUsage,
-			PredictedMemory: currentMetrics.MemoryUsage,
-			PredictedLoad:   currentMetrics.CPUUsage,
-			Confidence:      0.5,
-			TrendDirection:  TrendStable,
-			SeasonalFactor:  1.0,
-			AnomalyScore:    0.0,
-		}
+	prediction, forecastErr := as.predict(currentMetrics, targetID, as.predictionHorizon)
+	if forecastErr != nil {
+		as.logger.WithError(forecastErr).Debug("No forecast, deciding from current metrics")
 	}
 
-	// Make scaling decision
-	decision, err := as.decisionEngine.MakeDecision(prediction, currentMetrics)
+	// A copy labelled with the target keeps cooldown and replicas per target;
+	// the collected sample stays as the history stores it.
+	sample := *currentMetrics
+	sample.TargetID = targetID
+
+	decision, err := as.decisionEngine.MakeDecision(prediction, &sample, target.Thresholds)
 	if err != nil {
 		return nil, fmt.Errorf("failed to make scaling decision: %w", err)
+	}
+	if forecastErr != nil {
+		decision.Reason += "; from current values only, no forecast: " + forecastErr.Error()
 	}
 
 	// Update metrics
@@ -208,19 +208,39 @@ func (as *DefaultAutoScaler) GetScalingDecision(targetID string) (*ScalingDecisi
 	return decision, nil
 }
 
-// GetPrediction gets a prediction for future resource needs
+// GetPrediction forecasts resource use for a target. The forecast is of the
+// metrics source (the host the autoscaler runs on), whatever the target is.
 func (as *DefaultAutoScaler) GetPrediction(targetID string, horizonMinutes int) (*ResourcePrediction, error) {
+	if _, exists := as.target(targetID); !exists {
+		return nil, fmt.Errorf("%w: %s", ErrTargetNotFound, targetID)
+	}
+
 	// Get current metrics
 	currentMetrics, err := as.metricsCollector.CollectMetrics()
 	if err != nil {
 		return nil, fmt.Errorf("failed to collect current metrics: %w", err)
 	}
 
-	// Generate prediction
-	prediction, err := as.predictor.Predict(currentMetrics, horizonMinutes)
+	return as.predict(currentMetrics, targetID, horizonMinutes)
+}
+
+func (as *DefaultAutoScaler) target(targetID string) (*AutoScalerTarget, bool) {
+	as.mu.RLock()
+	defer as.mu.RUnlock()
+	target, exists := as.targets[targetID]
+	return target, exists
+}
+
+func (as *DefaultAutoScaler) predict(current *MetricsData, targetID string, horizonMinutes int) (*ResourcePrediction, error) {
+	prediction, err := as.predictor.Predict(current, horizonMinutes)
 	if err != nil {
-		return nil, fmt.Errorf("prediction failed: %w", err)
+		return nil, err
 	}
+	prediction.TargetID = targetID
+	if prediction.Metadata == nil {
+		prediction.Metadata = map[string]interface{}{}
+	}
+	prediction.Metadata["samples_from"] = current.TargetID
 
 	// Update metrics
 	as.mu.Lock()
@@ -258,24 +278,25 @@ func (as *DefaultAutoScaler) HandleMetrics(metrics *MetricsData) error {
 		"memory_usage": metrics.MemoryUsage,
 	}).Debug("Processing new metrics")
 
+	defaults := as.decisionEngine.GetThresholds()
+
 	// Snapshot under the read lock. AddTarget and RemoveTarget write as.targets
 	// from request goroutines while the collector calls HandleMetrics.
 	as.mu.RLock()
-	enabled := make([]string, 0, len(as.targets))
+	breached := make([]string, 0, len(as.targets))
 	for targetID, target := range as.targets {
-		if target.Enabled {
-			enabled = append(enabled, targetID)
+		thresholds := target.Thresholds
+		if thresholds == nil {
+			thresholds = defaults
+		}
+		if target.Enabled && (metrics.CPUUsage > thresholds.CPUScaleUpThreshold*1.2 ||
+			metrics.MemoryUsage > thresholds.MemoryScaleUpThreshold*1.2) {
+			breached = append(breached, targetID)
 		}
 	}
 	as.mu.RUnlock()
 
-	thresholds := as.decisionEngine.GetThresholds()
-	if metrics.CPUUsage <= thresholds.CPUScaleUpThreshold*1.2 &&
-		metrics.MemoryUsage <= thresholds.MemoryScaleUpThreshold*1.2 {
-		return nil
-	}
-
-	for _, targetID := range enabled {
+	for _, targetID := range breached {
 		if err := as.publishScalingEvent(EventTypeThresholdsBreach, targetID, nil, nil); err != nil {
 			as.logger.WithError(err).Error("Failed to publish threshold breach event")
 		}
@@ -284,7 +305,8 @@ func (as *DefaultAutoScaler) HandleMetrics(metrics *MetricsData) error {
 	return nil
 }
 
-// AddTarget adds a new auto-scaling target
+// AddTarget adds an auto-scaling target, or replaces the one with its ID. Its
+// thresholds apply to it alone; without them the defaults do.
 func (as *DefaultAutoScaler) AddTarget(target *AutoScalerTarget) error {
 	if target == nil {
 		return fmt.Errorf("target cannot be nil")
@@ -294,20 +316,22 @@ func (as *DefaultAutoScaler) AddTarget(target *AutoScalerTarget) error {
 		return fmt.Errorf("target ID cannot be empty")
 	}
 
+	if target.Thresholds != nil {
+		if err := validateThresholds(target.Thresholds); err != nil {
+			return err
+		}
+	}
+
 	as.mu.Lock()
 	defer as.mu.Unlock()
 
-	target.CreatedAt = time.Now()
 	target.UpdatedAt = time.Now()
+	target.CreatedAt = target.UpdatedAt
+	if replaced, exists := as.targets[target.ID]; exists {
+		target.CreatedAt = replaced.CreatedAt
+	}
 
 	as.targets[target.ID] = target
-
-	// Set target-specific thresholds if provided
-	if target.Thresholds != nil {
-		if err := as.decisionEngine.SetThresholds(target.Thresholds); err != nil {
-			return fmt.Errorf("failed to set target thresholds: %w", err)
-		}
-	}
 
 	as.logger.WithFields(logrus.Fields{
 		"target_id":   target.ID,
@@ -328,6 +352,7 @@ func (as *DefaultAutoScaler) RemoveTarget(targetID string) error {
 	}
 
 	delete(as.targets, targetID)
+	as.decisionEngine.ForgetTarget(targetID)
 
 	as.logger.WithField("target_id", targetID).Info("Auto-scaling target removed")
 
@@ -354,26 +379,34 @@ func (as *DefaultAutoScaler) GetStatus() *AutoScalerStatus {
 	as.mu.RLock()
 	defer as.mu.RUnlock()
 
+	var uptime time.Duration
+	if as.running {
+		uptime = time.Since(as.startedAt)
+	}
+
 	return &AutoScalerStatus{
-		Running:          as.running,
-		TargetsCount:     len(as.targets),
-		DecisionsCount:   as.decisionsCount,
-		PredictionsCount: as.predictionsCount,
-		LastDecisionTime: as.lastDecisionTime,
-		ModelInfo:        as.predictor.GetModelInfo(),
-		Uptime:           0, // Simplified for now
+		Running:            as.running,
+		RecommendationOnly: true,
+		TargetsCount:       len(as.targets),
+		DecisionsCount:     as.decisionsCount,
+		PredictionsCount:   as.predictionsCount,
+		LastDecisionTime:   as.lastDecisionTime,
+		ModelInfo:          as.predictor.GetModelInfo(),
+		Uptime:             uptime,
 	}
 }
 
 // AutoScalerStatus represents the status of the auto-scaler
 type AutoScalerStatus struct {
-	Running          bool          `json:"running"`
-	TargetsCount     int           `json:"targets_count"`
-	DecisionsCount   uint64        `json:"decisions_count"`
-	PredictionsCount uint64        `json:"predictions_count"`
-	LastDecisionTime time.Time     `json:"last_decision_time"`
-	ModelInfo        ModelInfo     `json:"model_info"`
-	Uptime           time.Duration `json:"uptime"`
+	Running bool `json:"running"`
+	// RecommendationOnly is always true: there is no scaling actuator.
+	RecommendationOnly bool          `json:"recommendation_only"`
+	TargetsCount       int           `json:"targets_count"`
+	DecisionsCount     uint64        `json:"decisions_count"`
+	PredictionsCount   uint64        `json:"predictions_count"`
+	LastDecisionTime   time.Time     `json:"last_decision_time"`
+	ModelInfo          ModelInfo     `json:"model_info"`
+	Uptime             time.Duration `json:"uptime"`
 }
 
 // Private methods
@@ -395,6 +428,8 @@ func (as *DefaultAutoScaler) monitoringLoop() {
 func (as *DefaultAutoScaler) performMonitoringCycle() {
 	as.logger.Debug("Performing auto-scaling monitoring cycle")
 
+	as.trainModel()
+
 	// Check each enabled target
 	as.mu.RLock()
 	targets := make([]*AutoScalerTarget, 0, len(as.targets))
@@ -414,34 +449,29 @@ func (as *DefaultAutoScaler) performMonitoringCycle() {
 	}
 }
 
-func (as *DefaultAutoScaler) trainInitialModel() {
-	as.logger.Info("Training initial prediction model")
-
-	// Get historical data for training
+// trainModel refits the predictor to the samples of the last day. It does
+// nothing until there are enough of them.
+func (as *DefaultAutoScaler) trainModel() {
 	end := time.Now()
-	start := end.Add(-24 * time.Hour) // Last 24 hours
-
-	historicalData, err := as.metricsCollector.GetHistoricalMetrics(start, end)
+	history, err := as.metricsCollector.GetHistoricalMetrics(end.Add(-24*time.Hour), end)
 	if err != nil {
-		as.logger.WithError(err).Warn("Failed to get historical data for initial training")
+		as.logger.WithError(err).Warn("Failed to get historical data for training")
 		return
 	}
 
-	if len(historicalData) < 10 {
-		as.logger.Warn("Insufficient historical data for initial training")
-		return
-	}
-
-	if err := as.predictor.Train(historicalData); err != nil {
-		as.logger.WithError(err).Error("Failed to train initial prediction model")
+	if err := as.predictor.Train(history); err != nil {
+		if errors.Is(err, ErrInsufficientData) {
+			as.logger.WithError(err).Debug("Prediction model not trained")
+		} else {
+			as.logger.WithError(err).Error("Failed to train prediction model")
+		}
 		return
 	}
 
 	as.logger.WithFields(logrus.Fields{
-		"data_points": len(historicalData),
+		"data_points": len(history),
 		"accuracy":    as.predictor.GetAccuracy(),
-		"model_info":  as.predictor.GetModelInfo().ModelType,
-	}).Info("Initial prediction model trained successfully")
+	}).Debug("Prediction model trained")
 
 	// Publish model retrained event
 	if err := as.publishScalingEvent(EventTypeModelRetrained, "global", nil, nil); err != nil {

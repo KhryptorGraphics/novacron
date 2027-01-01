@@ -52,30 +52,36 @@ type MetricsCollector interface {
 	StopCollection() error
 }
 
-// Predictor defines interface for ML prediction algorithms
+// Predictor forecasts resource use from collected samples.
 type Predictor interface {
-	// Train trains the prediction model with historical data
+	// Train fits the model to historical data. It returns ErrInsufficientData
+	// until there is enough of it.
 	Train(data []*MetricsData) error
-	
-	// Predict predicts future values based on current trends
+
+	// Predict forecasts the values horizonMinutes after current.
 	Predict(current *MetricsData, horizonMinutes int) (*ResourcePrediction, error)
-	
+
 	// GetAccuracy returns the current model accuracy
 	GetAccuracy() float64
-	
+
 	// GetModelInfo returns information about the current model
 	GetModelInfo() ModelInfo
 }
 
-// ScalingDecisionEngine makes scaling decisions based on predictions and policies
+// ScalingDecisionEngine recommends scaling actions from forecasts and
+// thresholds. It keeps cooldown and replica state per current.TargetID.
 type ScalingDecisionEngine interface {
-	// MakeDecision makes a scaling decision
-	MakeDecision(prediction *ResourcePrediction, current *MetricsData) (*ScalingDecision, error)
-	
-	// SetThresholds sets the scaling thresholds
+	// MakeDecision recommends an action for current.TargetID. A nil prediction
+	// decides from the current values alone; nil thresholds use the defaults.
+	MakeDecision(prediction *ResourcePrediction, current *MetricsData, thresholds *ScalingThresholds) (*ScalingDecision, error)
+
+	// ForgetTarget drops the cooldown and replica state of a removed target.
+	ForgetTarget(targetID string)
+
+	// SetThresholds sets the default thresholds
 	SetThresholds(thresholds *ScalingThresholds) error
-	
-	// GetThresholds returns current scaling thresholds
+
+	// GetThresholds returns the default thresholds
 	GetThresholds() *ScalingThresholds
 }
 
@@ -101,11 +107,8 @@ type ResourcePrediction struct {
 	HorizonMinutes   int                      `json:"horizon_minutes"`
 	PredictedCPU     float64                  `json:"predicted_cpu"`
 	PredictedMemory  float64                  `json:"predicted_memory"`
-	PredictedLoad    float64                  `json:"predicted_load"`
 	Confidence       float64                  `json:"confidence"`
 	TrendDirection   TrendDirection           `json:"trend_direction"`
-	SeasonalFactor   float64                  `json:"seasonal_factor"`
-	AnomalyScore     float64                  `json:"anomaly_score"`
 	Metadata         map[string]interface{}   `json:"metadata,omitempty"`
 }
 
@@ -116,16 +119,22 @@ const (
 	TrendIncreasing TrendDirection = "increasing"
 	TrendDecreasing TrendDirection = "decreasing"
 	TrendStable     TrendDirection = "stable"
-	TrendVolatile   TrendDirection = "volatile"
 )
 
-// ScalingDecision represents a decision to scale resources
+// ScalingDecision is a scaling recommendation. NovaCron has no scaling
+// actuator, so nothing is created or removed because of one.
 type ScalingDecision struct {
+	// RecommendationOnly is always true: the decision was not carried out.
+	RecommendationOnly bool `json:"recommendation_only"`
+
 	TargetID       string                 `json:"target_id"`
 	DecisionTime   time.Time              `json:"decision_time"`
 	Action         ScalingAction          `json:"action"`
-	CurrentScale   int                    `json:"current_scale"`
-	TargetScale    int                    `json:"target_scale"`
+	// CurrentScale and TargetScale are replica counts. Both are 0, and left out
+	// of the JSON, when the metrics source measures no count: the action then
+	// gives the direction only.
+	CurrentScale   int                    `json:"current_scale,omitempty"`
+	TargetScale    int                    `json:"target_scale,omitempty"`
 	Reason         string                 `json:"reason"`
 	Confidence     float64                `json:"confidence"`
 	CooldownUntil  time.Time              `json:"cooldown_until,omitempty"`

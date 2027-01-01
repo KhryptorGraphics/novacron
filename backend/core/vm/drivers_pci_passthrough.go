@@ -1,16 +1,19 @@
 package vm
 
 // PCI passthrough for the KVM driver: validate VMConfig.PCIPassthroughDevices
-// (BDF list, max 8) at Create, bind every requested BDF — plus every non-NVMe
-// peer in its IOMMU group, all-or-none — to vfio-pci at launch, emit one
+// (BDF list, max 8) at Create, bind every requested BDF — plus its IOMMU-group
+// peers, except NVMe controllers and PCI bridges — to vfio-pci at launch
+// (all-or-none; only devices in NOVACRON_PCI_ALLOWLIST), emit one
 // `-device vfio-pci,host=<BDF>` per requested device, release the bindings on
 // VM stop, and keep a cross-process in-use ledger (pci-inuse.json, flock'ed)
-// so Teardown only ever unbinds what THIS api-server process bound this run.
+// so Teardown only unbinds what this driver, or the earlier process whose VMs
+// it took over, moved.
 
 import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -25,6 +28,15 @@ import (
 // maxPCIPassthroughDevices caps how many BDFs a single VM may pass through;
 // enforced at Create (see normalizePCIPassthroughDevices).
 const maxPCIPassthroughDevices = 8
+
+// pciAllowlistEnv names, comma-separated, the host BDFs this node may move to
+// vfio-pci. Taking a device away from its host driver can take the host down,
+// so an empty list means passthrough is disabled.
+const pciAllowlistEnv = "NOVACRON_PCI_ALLOWLIST"
+
+// ErrPCIPassthrough marks a passthrough request that is refused: a bad BDF, a
+// device outside the allowlist, or migrating a VM that holds host devices.
+var ErrPCIPassthrough = errors.New("pci passthrough")
 
 // Sysfs/host layout. Package vars so tests can point them at a copied fake
 // tree under t.TempDir() (real sysfs is read-mostly + write-to-bind, neither
@@ -44,10 +56,15 @@ var pciWriteSys = func(path, data string) error {
 // pciBDFRe matches a canonical PCI bus/device/function address, 0000:01:00.0.
 var pciBDFRe = regexp.MustCompile(`^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$`)
 
-// pciClassNVMe is the PCI class code for NVMe storage controllers. Group
-// peers with this class are NEVER unbound from the host (they may be the boot
-// disk); the all-or-none group rule applies to every other affected device.
-const pciClassNVMe = "0x010802"
+// pciClassNVMe is the PCI class code for NVMe storage controllers and
+// pciClassBridge the class prefix of PCI bridges. Group members of either kind
+// are NEVER unbound from the host: an NVMe controller may be the boot disk, and
+// vfio-pci cannot claim a bridge (VFIO accepts a group whose bridges stay on
+// their host driver). The all-or-none group rule applies to every other device.
+const (
+	pciClassNVMe   = "0x010802"
+	pciClassBridge = "0x06"
+)
 
 // gpuPassthroughOverrideEnv lets an operator force the GPU/passthrough
 // capability advertisement off (any of 0/false/no/off/disabled).
@@ -81,22 +98,63 @@ func normalizePCIPassthroughDevices(devices []string) ([]string, error) {
 		return nil, nil
 	}
 	if len(devices) > maxPCIPassthroughDevices {
-		return nil, fmt.Errorf("pci passthrough: %d devices requested, max is %d", len(devices), maxPCIPassthroughDevices)
+		return nil, fmt.Errorf("%w: %d devices requested, max is %d", ErrPCIPassthrough, len(devices), maxPCIPassthroughDevices)
 	}
 	seen := make(map[string]bool, len(devices))
 	out := make([]string, 0, len(devices))
 	for _, raw := range devices {
 		bdf := strings.ToLower(strings.TrimSpace(raw))
 		if !pciBDFRe.MatchString(bdf) {
-			return nil, fmt.Errorf("pci passthrough: %q is not a valid BDF (want dddd:bb:dd.f, e.g. 0000:01:00.0)", raw)
+			return nil, fmt.Errorf("%w: %q is not a valid BDF (want dddd:bb:dd.f, e.g. 0000:01:00.0)", ErrPCIPassthrough, raw)
 		}
 		if seen[bdf] {
-			return nil, fmt.Errorf("pci passthrough: duplicate device %s", bdf)
+			return nil, fmt.Errorf("%w: duplicate device %s", ErrPCIPassthrough, bdf)
 		}
 		seen[bdf] = true
 		out = append(out, bdf)
 	}
 	return out, nil
+}
+
+// pciAllowlist is the set of BDFs NOVACRON_PCI_ALLOWLIST names.
+func pciAllowlist() map[string]bool {
+	allowed := map[string]bool{}
+	for _, entry := range strings.Split(os.Getenv(pciAllowlistEnv), ",") {
+		if bdf := strings.ToLower(strings.TrimSpace(entry)); bdf != "" {
+			allowed[bdf] = true
+		}
+	}
+	return allowed
+}
+
+// AllowedPCIDevices canonicalizes a requested passthrough list
+// (normalizePCIPassthroughDevices) and requires every BDF to be in this node's
+// NOVACRON_PCI_ALLOWLIST. An empty request is nil; errors wrap
+// ErrPCIPassthrough.
+func AllowedPCIDevices(devices []string) ([]string, error) {
+	out, err := normalizePCIPassthroughDevices(devices)
+	if err != nil || len(out) == 0 {
+		return out, err
+	}
+	allowed := pciAllowlist()
+	if len(allowed) == 0 {
+		return nil, fmt.Errorf("%w: disabled on this node (%s is empty)", ErrPCIPassthrough, pciAllowlistEnv)
+	}
+	for _, bdf := range out {
+		if !allowed[bdf] {
+			return nil, fmt.Errorf("%w: device %s is not in this node's %s", ErrPCIPassthrough, bdf, pciAllowlistEnv)
+		}
+	}
+	return out, nil
+}
+
+// pciDriver is the kernel driver bound to a device, "" when none is.
+func pciDriver(bdf string) string {
+	link, err := os.Readlink(filepath.Join(pciSysfsBusDir, "devices", bdf, "driver"))
+	if err != nil {
+		return ""
+	}
+	return filepath.Base(link)
 }
 
 // gpuPassthroughSupported reports the capability advertisement: true unless an
@@ -175,15 +233,21 @@ func (d *KVMDriverEnhanced) withPCILedger(fn func(map[string]pciBindingRecord) (
 	return os.Rename(tmp, d.pciStateFile())
 }
 
-// bindPCIDevices binds every requested BDF (and every non-NVMe device sharing
-// its IOMMU group) to vfio-pci, recording ownership in the ledger. Atomic:
-// any failure unbinds/undoes everything this call did — a VM launches with
-// its full groups passthrough-ready or not at all. The returned error names
-// the offending BDF.
+// bindPCIDevices binds every requested BDF (and the other devices of its IOMMU
+// group, except NVMe controllers and bridges) to vfio-pci, recording ownership
+// in the ledger. Atomic: any failure unbinds/undoes everything this call did —
+// a VM launches with its full groups passthrough-ready or not at all. The
+// returned error names the offending BDF.
 func (d *KVMDriverEnhanced) bindPCIDevices(vmID string, devices []string) error {
 	if len(devices) == 0 {
 		return nil
 	}
+	// Checked again at every launch: the allowlist may have changed since
+	// Create, and not every VMConfig reaches the driver through the API.
+	if _, err := AllowedPCIDevices(devices); err != nil {
+		return err
+	}
+	allowed := pciAllowlist()
 	if err := pciHostCheck(); err != nil {
 		return err
 	}
@@ -237,16 +301,24 @@ func (d *KVMDriverEnhanced) bindPCIDevices(vmID string, devices []string) error 
 			return rollback(fmt.Errorf("pci passthrough: cannot list IOMMU group %s for %s: %w", group, bdf, err))
 		}
 
-		// Bind the WHOLE group (all-or-none) except NVMe-class peers, which are
-		// left alone — unbinding a host NVMe controller can take out the boot disk.
+		// Bind the WHOLE group (all-or-none) except the classes that must stay
+		// on the host (see pciClassNVMe). Every device this would take from its
+		// host driver is checked against the allowlist before any is touched.
+		var members []string
 		for _, e := range entries {
 			peer := e.Name()
-			peerDir := filepath.Join(pciSysfsBusDir, "devices", peer)
-			if raw, err := os.ReadFile(filepath.Join(peerDir, "class")); err == nil {
-				if strings.EqualFold(strings.TrimSpace(string(raw)), pciClassNVMe) {
+			if raw, err := os.ReadFile(filepath.Join(pciSysfsBusDir, "devices", peer, "class")); err == nil {
+				class := strings.ToLower(strings.TrimSpace(string(raw)))
+				if class == pciClassNVMe || strings.HasPrefix(class, pciClassBridge) {
 					continue
 				}
 			}
+			if !allowed[peer] && pciDriver(peer) != "vfio-pci" {
+				return rollback(fmt.Errorf("%w: %s shares IOMMU group %s with %s and is not in %s", ErrPCIPassthrough, peer, group, bdf, pciAllowlistEnv))
+			}
+			members = append(members, peer)
+		}
+		for _, peer := range members {
 			if err := d.bindOnePCIDevice(vmID, peer, group, &bound); err != nil {
 				return rollback(fmt.Errorf("pci passthrough: failed to bind %s (group %s, requested by %s): %w", peer, group, bdf, err))
 			}
@@ -261,14 +333,11 @@ func (d *KVMDriverEnhanced) bindPCIDevices(vmID string, devices []string) error 
 func (d *KVMDriverEnhanced) bindOnePCIDevice(vmID, bdf, group string, bound *[]pciBindingRecord) error {
 	devDir := filepath.Join(pciSysfsBusDir, "devices", bdf)
 
-	prev := ""
-	if link, err := os.Readlink(filepath.Join(devDir, "driver")); err == nil {
-		prev = filepath.Base(link)
-		if prev == "vfio-pci" {
-			// Already on vfio-pci: recorded in the ledger by our reservation step;
-			// already-bound is a stable state, not a bind we must roll back.
-			return nil
-		}
+	prev := pciDriver(bdf)
+	if prev == "vfio-pci" {
+		// Already on vfio-pci: recorded in the ledger by our reservation step;
+		// already-bound is a stable state, not a bind we must roll back.
+		return nil
 	}
 
 	// Teach vfio-pci the vendor/device IDs so it claims the device on bind.
@@ -281,7 +350,7 @@ func (d *KVMDriverEnhanced) bindOnePCIDevice(vmID, bdf, group string, bound *[]p
 			return err
 		}
 	}
-if prev != "" {
+	if prev != "" {
 		if err := pciWriteSys(filepath.Join(pciSysfsBusDir, "drivers", prev, "unbind"), bdf); err != nil {
 			return err
 		}
@@ -333,9 +402,40 @@ func (d *KVMDriverEnhanced) sweepPCILedger(vmID string) ([]pciBindingRecord, err
 	return owned, err
 }
 
-// releasePCIDevices unbinds every ledger entry for vmID — but ONLY those whose
-// Owner is this driver process (an adopted VM bound by a previous api-server
-// run is left untouched). Errors are logged, never fatal to VM stop.
+// reclaimPCIBindings takes over the ledger records an earlier driver process
+// left for VMs of this directory (an api-server restart). A re-adopted VM's
+// devices are then released by this process when it stops; a VM whose qemu is
+// gone gives them back now, since a kept record would refuse them to every later
+// launch.
+func (d *KVMDriverEnhanced) reclaimPCIBindings() {
+	if _, err := os.Stat(d.pciStateFile()); err != nil {
+		return
+	}
+	dead := map[string]bool{}
+	if err := d.withPCILedger(func(rec map[string]pciBindingRecord) (map[string]pciBindingRecord, error) {
+		for bdf, r := range rec {
+			if _, err := os.Stat(filepath.Join(d.vmBasePath, r.VMID)); err != nil {
+				continue // not a VM of this driver
+			}
+			r.Owner = d.pciOwnerNonce
+			rec[bdf] = r
+			if _, adopted := d.vms[r.VMID]; !adopted {
+				dead[r.VMID] = true
+			}
+		}
+		return rec, nil
+	}); err != nil {
+		log.Printf("PCI passthrough: cannot take over the ledger after a restart: %v", err)
+		return
+	}
+	for vmID := range dead {
+		d.releasePCIDevices(vmID)
+	}
+}
+
+// releasePCIDevices unbinds every ledger entry for vmID — but ONLY those this
+// driver process owns (it bound them, or took them over with the VM, see
+// reclaimPCIBindings). Errors are logged, never fatal to VM stop.
 func (d *KVMDriverEnhanced) releasePCIDevices(vmID string) {
 	owned, err := d.sweepPCILedger(vmID)
 	if err != nil {
@@ -343,6 +443,9 @@ func (d *KVMDriverEnhanced) releasePCIDevices(vmID string) {
 		return
 	}
 	for _, r := range owned {
+		if r.IOMMUGroup == "" {
+			continue // a bare reservation: the device was on vfio-pci before, so it stays there
+		}
 		if err := pciWriteSys(filepath.Join(pciSysfsBusDir, "drivers", "vfio-pci", "unbind"), r.BDF); err != nil {
 			log.Printf("PCI passthrough: unbind %s (VM %s) failed: %v", r.BDF, vmID, err)
 			continue

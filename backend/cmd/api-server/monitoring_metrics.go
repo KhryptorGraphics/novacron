@@ -2,7 +2,10 @@ package main
 
 import (
 	"bufio"
+	"context"
+	"database/sql"
 	"fmt"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -13,6 +16,130 @@ import (
 )
 
 const netSampleWindow = 120 * time.Millisecond
+
+const (
+	// The ranges GET /monitoring/metrics?timeRange= accepts, in seconds;
+	// node_metrics keeps 7 days by default (NOVACRON_METRICS_RETENTION).
+	minHistoryRange = 60
+	maxHistoryRange = 7 * 24 * 60 * 60
+	// A history answer has about this many points at most.
+	historyPoints = 120
+	// The collector samples every 30 s, so a one-minute bucket is not left
+	// empty by timer jitter.
+	minHistoryBucket = 60
+)
+
+// sqlNodeMetricHistory averages one node's samples since $2 into buckets of $3
+// seconds. The network rate (bytes/s) is the growth of the cumulative counters
+// between consecutive samples; it is NULL after a counter reset (reboot) and
+// across a collection gap.
+const sqlNodeMetricHistory = `SELECT floor(extract(epoch FROM timestamp) / $3::bigint)::bigint * $3::bigint AS bucket,
+		AVG(cpu_usage), AVG(memory_percent), AVG(disk_percent), AVG(net_rate)
+	FROM (
+		SELECT timestamp, cpu_usage, memory_percent, disk_percent,
+			CASE WHEN network_rx_bytes + network_tx_bytes >= LAG(network_rx_bytes + network_tx_bytes) OVER w
+					AND timestamp - LAG(timestamp) OVER w BETWEEN INTERVAL '1 second' AND INTERVAL '5 minutes'
+				THEN (network_rx_bytes + network_tx_bytes - LAG(network_rx_bytes + network_tx_bytes) OVER w)
+					/ extract(epoch FROM timestamp - LAG(timestamp) OVER w)
+			END AS net_rate
+		FROM node_metrics
+		WHERE node_id = $1 AND timestamp >= $2
+		WINDOW w AS (ORDER BY timestamp)
+	) samples
+	GROUP BY bucket
+	ORDER BY bucket`
+
+// metricPoint is one bucket of history; a nil value was not measured.
+type metricPoint struct {
+	Timestamp    time.Time `json:"timestamp"`
+	CPUUsage     *float64  `json:"cpuUsage"`     // percent
+	MemoryUsage  *float64  `json:"memoryUsage"`  // percent
+	DiskUsage    *float64  `json:"diskUsage"`    // percent
+	NetworkUsage *float64  `json:"networkUsage"` // MiB/s, rx+tx
+}
+
+type metricHistory struct {
+	RangeSeconds  int           `json:"rangeSeconds"`
+	BucketSeconds int           `json:"bucketSeconds"`
+	Points        []metricPoint `json:"points"`
+}
+
+// historyBucketSeconds is the bucket width, in whole minutes, that answers a
+// range with about historyPoints points.
+func historyBucketSeconds(rangeSeconds int) int {
+	per := (rangeSeconds + historyPoints - 1) / historyPoints
+	return max(minHistoryBucket, (per+minHistoryBucket-1)/minHistoryBucket*minHistoryBucket)
+}
+
+// nodeMetricHistory reads the node's stored samples of the rangeSeconds before
+// now as one point per bucket, oldest first. A bucket without samples is a
+// point with nil values, so gaps in the record stay visible.
+func nodeMetricHistory(ctx context.Context, db *sql.DB, nodeID string, rangeSeconds int, now time.Time) (metricHistory, error) {
+	width := int64(historyBucketSeconds(rangeSeconds))
+	since := now.Add(-time.Duration(rangeSeconds) * time.Second)
+	first := since.Unix() / width * width
+	last := now.Unix() / width * width
+	history := metricHistory{RangeSeconds: rangeSeconds, BucketSeconds: int(width), Points: make([]metricPoint, (last-first)/width+1)}
+	for i := range history.Points {
+		history.Points[i].Timestamp = time.Unix(first+int64(i)*width, 0).UTC()
+	}
+
+	rows, err := db.QueryContext(ctx, sqlNodeMetricHistory, nodeID, since.UTC(), width)
+	if err != nil {
+		return history, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var bucket int64
+		var cpu, mem, disk, netRate sql.NullFloat64
+		if err := rows.Scan(&bucket, &cpu, &mem, &disk, &netRate); err != nil {
+			return history, err
+		}
+		i := (bucket - first) / width
+		if i < 0 || i >= int64(len(history.Points)) {
+			continue
+		}
+		p := &history.Points[i]
+		p.CPUUsage = historyValue(cpu, 1)
+		p.MemoryUsage = historyValue(mem, 1)
+		p.DiskUsage = historyValue(disk, 1)
+		p.NetworkUsage = historyValue(netRate, 1.0/(1024*1024))
+	}
+	return history, rows.Err()
+}
+
+func historyValue(v sql.NullFloat64, scale float64) *float64 {
+	if !v.Valid {
+		return nil
+	}
+	f := round2(v.Float64 * scale)
+	return &f
+}
+
+// monitoringMetricsHandler answers GET /monitoring/metrics: this host's
+// current sample and, with ?timeRange=<seconds>, its stored history.
+func monitoringMetricsHandler(db *sql.DB, storagePath string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		raw := r.URL.Query().Get("timeRange")
+		if raw == "" {
+			writeJSON(w, http.StatusOK, hostMetrics(storagePath))
+			return
+		}
+		seconds, err := strconv.Atoi(raw)
+		if err != nil || seconds < minHistoryRange || seconds > maxHistoryRange {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("timeRange must be a number of seconds from %d to %d", minHistoryRange, maxHistoryRange))
+			return
+		}
+		history, err := nodeMetricHistory(r.Context(), db, selfNodeID(), seconds, time.Now())
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to query metric history")
+			return
+		}
+		body := hostMetrics(storagePath)
+		body["history"] = history
+		writeJSON(w, http.StatusOK, body)
+	}
+}
 
 // hostMetrics returns REAL host resource metrics read from the Linux /proc
 // filesystem and a statfs of the storage path. The four current* keys are
@@ -28,7 +155,7 @@ func hostMetrics(storagePath string) map[string]interface{} {
 		"currentCpuUsage":     nil, // percent, busy
 		"currentMemoryUsage":  nil, // percent, used
 		"currentDiskUsage":    nil, // percent, used, of storage path
-		"currentNetworkUsage": nil, // MB/s, rx+tx across non-loopback ifaces
+		"currentNetworkUsage": nil, // MiB/s, rx+tx across non-loopback ifaces
 	}
 
 	// Single sampling window shared by CPU and network deltas.

@@ -110,14 +110,19 @@ when nothing else on the host is using it. `STATUS.md` records the latest runs.
 Not generally available; read `STATUS.md` first — it is the authoritative dated
 state record and supersedes `docs/archive/**` (fabricated figures; do not cite).
 
-- **GPU/PCI passthrough: implemented in the KVM driver, untested here.**
-  `backend/core/vm/drivers_pci_passthrough.go` binds each device listed in a
-  VM's `pci_devices` (`VMConfig.PCIPassthroughDevices`, at most 8) to
-  `vfio-pci` together with its IOMMU group, all or none, and releases the
-  bindings on stop. It is opt-in per VM: no device list, no passthrough. No
-  `api-server` route accepts a device list yet, it has not been run on this
-  project's hosts, and `NOVACRON_GPU_PASSTHROUGH=0` turns the advertised
-  capability off.
+- **GPU/PCI passthrough: opt-in per node and per VM, never run on hardware.**
+  An admin passes host devices to a KVM guest with `pci_devices` (BDFs, at most
+  8) on `POST /api/v1/vms`, `novacron vm create --pci-device`, the create
+  dialog, or the Go and Python SDKs. Every BDF must be in the creating node's
+  `NOVACRON_PCI_ALLOWLIST` (empty, the default, disables passthrough). At start
+  the KVM driver (`backend/core/vm/drivers_pci_passthrough.go`) moves each
+  device and the other devices of its IOMMU group (which must be listed too;
+  NVMe controllers and PCI bridges stay on the host) to `vfio-pci`, all or
+  none, and releases them on stop. A passthrough VM cannot be migrated, and a
+  backup restore does not carry the devices over. Only tests against a fake
+  sysfs tree cover the binding. The shipped systemd unit cannot rebind devices
+  (see `deploy/README.md`). `NOVACRON_GPU_PASSTHROUGH=0` only hides the
+  advertised capability.
 - **Tenancy is enforced in the server.** `vms.organization_id` is written on
   create, and VM, job, transfer, work-unit, migration, network and backup
   routes resolve visibility through `requireOrgScope` / `orgVisible`

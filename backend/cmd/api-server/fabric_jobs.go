@@ -141,6 +141,9 @@ func registerFabricJobRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *core_
 				writeJSONError(w, http.StatusServiceUnavailable, err.Error())
 				return
 			}
+			if writeOutOfService(w, err) {
+				return
+			}
 			writeInternalError(w, "job could not be started", err)
 			return
 		}
@@ -168,6 +171,7 @@ func registerFabricJobRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *core_
 				"node_id": j.NodeID, "vm_id": j.VMID,
 				"created_at": j.CreatedAt.UTC().Format(time.RFC3339),
 				"error":      j.Error,
+				"placed_by":  j.PlacedBy,
 			}
 			if j.StatusStale {
 				item["status_stale"] = true
@@ -196,6 +200,7 @@ func registerFabricJobRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *core_
 			"status": status, "node_id": job.NodeID, "vm_id": job.VMID,
 			"created_at": job.CreatedAt.UTC().Format(time.RFC3339),
 			"error":      job.Error,
+			"placed_by":  job.PlacedBy,
 		}
 		if reason := jobExitReason(vmManager, job.NodeID, job.VMID); reason != "" {
 			payload["exit_reason"] = reason
@@ -329,7 +334,7 @@ func createAndStartJobVM(ctx context.Context, db *sql.DB, vmManager *core_vm.VMM
 			return "", fmt.Errorf("failed to create job VM locally: %w", err)
 		}
 		_ = state
-		if err := vmManager.StartVM(ctx, vmID); err != nil {
+		if err := startNodeVM(ctx, db, vmManager, vmID); err != nil {
 			// Roll back the orphaned VM so a failed start leaves no debris.
 			_ = vmManager.DeleteVM(context.Background(), vmID)
 			if db != nil {
@@ -386,6 +391,9 @@ func placeFabricJob(db *sql.DB, vmManager *core_vm.VMManager, storagePath string
 		if !ok || !n.Reachable {
 			return NodeCapacity{}, nil, fmt.Errorf("%w: %q", errPinnedNodeUnreachable, pin)
 		}
+		if err := nodeInService(db, pin, n.DrainState); err != nil {
+			return NodeCapacity{}, nil, err
+		}
 		return n.NodeCapacity, &placementDecision{
 			Decision: "pinned",
 			Reason:   fmt.Sprintf("node %s pinned by caller", pin),
@@ -393,7 +401,7 @@ func placeFabricJob(db *sql.DB, vmManager *core_vm.VMManager, storagePath string
 	}
 
 	if src := strings.TrimSpace(spec.InputsNodeID); src != "" {
-		if n, ok := byID[src]; ok && n.Reachable && n.memAvailMB() >= int64(spec.MemoryMB) {
+		if n, ok := byID[src]; ok && n.Reachable && !outOfService(n.DrainState) && n.memAvailMB() >= int64(spec.MemoryMB) {
 			return n.NodeCapacity, &placementDecision{
 				Decision: "locality",
 				Reason:   fmt.Sprintf("inputs live on %s; running there moves zero bytes", src),
@@ -404,7 +412,7 @@ func placeFabricJob(db *sql.DB, vmManager *core_vm.VMManager, storagePath string
 	memMB := int64(spec.MemoryMB)
 	candidates := make([]nodeProfile, 0, len(nodes))
 	for _, n := range nodes {
-		if n.Reachable && n.MemTotalMB > 0 && n.memAvailMB() >= memMB {
+		if n.Reachable && !outOfService(n.DrainState) && n.MemTotalMB > 0 && n.memAvailMB() >= memMB {
 			candidates = append(candidates, n)
 		}
 	}
@@ -419,8 +427,8 @@ func placeFabricJob(db *sql.DB, vmManager *core_vm.VMManager, storagePath string
 		}, nil
 	}
 
-	// Cost-optimal: bytes_to_move / measured link bps + estimated run time
-	// proxy (memory size as a stand-in when no measured runtime exists).
+	// Cost-optimal: time to move bytes_to_move at the link rate + estimated run
+	// time proxy (memory size as a stand-in when no measured runtime exists).
 	type scored struct {
 		n    nodeProfile
 		cost float64 // seconds
@@ -438,13 +446,14 @@ func placeFabricJob(db *sql.DB, vmManager *core_vm.VMManager, storagePath string
 	}, nil
 }
 
-// estimatedMoveCostS is bytes/outbound_bps plus a fixed run-time proxy.
+// estimatedMoveCostS is the seconds to move bytes_to_move at the outbound link
+// rate (bits per second) plus a fixed run-time proxy.
 func estimatedMoveCostS(n nodeProfile, spec fabricJobSpec) float64 {
 	bytes := float64(spec.BytesToMove)
 	linkBps := outboundBpsEstimate(n)
 	transfer := 0.0
 	if bytes > 0 {
-		transfer = bytes / linkBps
+		transfer = bytes * 8 / linkBps
 	}
 	// Run-time proxy: guest memory footprint / 1 GiB/s baseline.
 	run := float64(spec.MemoryMB) / 1024.0
@@ -938,7 +947,7 @@ func postInternalVM(nodeID, addr, path string, payload map[string]string) error 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return fmt.Errorf("%s: %s: %s", path, resp.Status, strings.TrimSpace(string(b)))
+		return fmt.Errorf("%s: %w", path, newPeerRejection(resp.StatusCode, b))
 	}
 	return nil
 }
@@ -964,13 +973,18 @@ func registerFabricNodeRPCs(root *mux.Router, db *sql.DB, vmManager *core_vm.VMM
 			ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 			defer cancel()
 			if err := fn(ctx, req.VMID); err != nil {
+				if writeOutOfService(w, err) {
+					return
+				}
 				writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("%s %s: %v", action, req.VMID, err))
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]interface{}{action: true, "vm_id": req.VMID})
 		}
 	}
-	root.HandleFunc("/internal/fabric/vm-start", vmOp("started", vmManager.StartVM)).Methods(http.MethodPost)
+	root.HandleFunc("/internal/fabric/vm-start", vmOp("started", func(ctx context.Context, vmID string) error {
+		return startNodeVM(ctx, db, vmManager, vmID)
+	})).Methods(http.MethodPost)
 	root.HandleFunc("/internal/fabric/vm-stop", func(w http.ResponseWriter, r *http.Request) {
 		if !internalSecretOK(r) {
 			writeJSONError(w, http.StatusForbidden, "forbidden")

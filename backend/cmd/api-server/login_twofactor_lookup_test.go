@@ -54,8 +54,8 @@ func TestLoginReadsTwoFactorStateOnce(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"username"}).AddRow("user"))
 	mock.ExpectQuery(regexp.QuoteMeta(`FROM users WHERE username = $1`)).
 		WithArgs("user").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "email", "password_hash", "role", "status", "created_at", "updated_at", "organization_id"}).
-			AddRow("7", "user", "user@example.com", string(hash), "admin", "active", now, now, "00000000-0000-0000-0000-000000000001"))
+		WillReturnRows(sqlmock.NewRows(userRowColumns).
+			AddRow("7", "user", "user@example.com", string(hash), "admin", "active", now, now, "00000000-0000-0000-0000-000000000001", nil, nil, nil, nil))
 	mock.ExpectQuery(regexp.QuoteMeta(sqlTwoFactorLookup)).WithArgs("7").WillReturnError(sql.ErrNoRows)
 	expectSessionInsert(mock, "7", testSessionID)
 	// Sentinel: a repeated lookup would be matched (and counted) here.

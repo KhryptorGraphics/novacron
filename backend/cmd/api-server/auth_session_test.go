@@ -26,7 +26,8 @@ const (
 	testUserID     = "7"
 )
 
-var userRowColumns = []string{"id", "username", "email", "password_hash", "role", "status", "created_at", "updated_at", "organization_id"}
+// userRowColumns is what SimpleAuthManager scans for one user.
+var userRowColumns = []string{"id", "username", "email", "password_hash", "role", "status", "created_at", "updated_at", "organization_id", "first_name", "last_name", "phone", "name"}
 
 func testUser() *auth.User {
 	return &auth.User{
@@ -63,13 +64,11 @@ func expectAuthLookup(mock sqlmock.Sqlmock, userID, sessionID string, updatedAt 
 }
 
 func expectGetUser(mock sqlmock.Sqlmock, user *auth.User) {
-	mock.ExpectQuery(regexp.QuoteMeta(`
-		SELECT id, username, email, password_hash, role, status, created_at, updated_at, organization_id
-		FROM users WHERE id = $1
-	`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM users WHERE id = $1`)).
 		WithArgs(user.ID).
 		WillReturnRows(sqlmock.NewRows(userRowColumns).
-			AddRow(user.ID, user.Username, user.Email, "x", user.RoleIDs[0], string(user.Status), user.CreatedAt, user.UpdatedAt, user.TenantID))
+			AddRow(user.ID, user.Username, user.Email, "x", user.RoleIDs[0], string(user.Status), user.CreatedAt, user.UpdatedAt, user.TenantID,
+				user.FirstName, user.LastName, user.Phone, user.OrganizationName))
 }
 
 func expectFetchSession(mock sqlmock.Sqlmock, sessionID, userID string) {
@@ -524,14 +523,17 @@ func TestListSessionsHandlerScopedToCaller(t *testing.T) {
 	router, mock, authManager := newAuthSessionTestRouter(t)
 	now := time.Now().UTC()
 	past := now.Add(-time.Hour)
+	columns := []string{"id", "created_at", "expires_at", "last_accessed_at", "host", "user_agent"}
+	alice := testUser()
+	alice.ID = "alice"
 
-	expectAuthLookup(mock, "alice", "", past, "active", false)
+	expectAuthLookup(mock, "alice", testSessionID, past, "active", true)
 	mock.ExpectQuery(regexp.QuoteMeta(sqlListUserSessions)).WithArgs("alice").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at", "expires_at", "last_accessed_at"}).
-			AddRow(testSessionID, now, now.Add(time.Hour), now).
-			AddRow(testSessionID2, past, now.Add(time.Hour), nil))
+		WillReturnRows(sqlmock.NewRows(columns).
+			AddRow(testSessionID2, now, now.Add(time.Hour), now, nil, nil).
+			AddRow(testSessionID, past, now.Add(time.Hour), nil, "192.0.2.7", "agent/1"))
 	req := httptest.NewRequest(http.MethodGet, "/api/auth/sessions?user_id=bob", nil)
-	req.Header.Set("Authorization", signedBearerToken(t, authManager, "alice", "default", "admin"))
+	req.Header.Set("Authorization", "Bearer "+mustSessionToken(t, authManager, alice, testSessionID))
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -539,13 +541,16 @@ func TestListSessionsHandlerScopedToCaller(t *testing.T) {
 	}
 	var sessions []SessionResponse
 	decodeJSONBody(t, rec, &sessions)
-	if len(sessions) != 2 || sessions[0].ID != testSessionID || sessions[1].LastAccessedAt != sessions[1].CreatedAt {
+	if len(sessions) != 2 || sessions[0].ID != testSessionID2 || sessions[0].Current || sessions[0].IPAddress != "" {
 		t.Fatalf("unexpected sessions: %#v", sessions)
+	}
+	if own := sessions[1]; !own.Current || own.IPAddress != "192.0.2.7" || own.UserAgent != "agent/1" || own.LastAccessedAt != own.CreatedAt {
+		t.Fatalf("caller's session: %#v", own)
 	}
 
 	expectAuthLookup(mock, "bob", "", past, "active", false)
 	mock.ExpectQuery(regexp.QuoteMeta(sqlListUserSessions)).WithArgs("bob").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at", "expires_at", "last_accessed_at"}))
+		WillReturnRows(sqlmock.NewRows(columns))
 	req = httptest.NewRequest(http.MethodGet, "/api/auth/sessions", nil)
 	req.Header.Set("Authorization", signedBearerToken(t, authManager, "bob", "default", "viewer"))
 	rec = httptest.NewRecorder()
@@ -557,6 +562,50 @@ func TestListSessionsHandlerScopedToCaller(t *testing.T) {
 	decodeJSONBody(t, rec, &sessions)
 	if len(sessions) != 0 {
 		t.Fatalf("expected bob to see no sessions, got %#v", sessions)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet sql expectations: %v", err)
+	}
+}
+
+// TestRevokeSessionHandlers: revoking is scoped to the caller (no matching
+// row, another user's session included, is 404), a non-UUID id never reaches
+// the database, and revoke-others keeps the caller's session.
+func TestRevokeSessionHandlers(t *testing.T) {
+	router, mock, authManager := newAuthSessionTestRouter(t)
+	user := testUser()
+	token := mustSessionToken(t, authManager, user, testSessionID)
+	send := func(method, path string, want int) string {
+		t.Helper()
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s: want %d, got %d (%s)", method, path, want, rec.Code, rec.Body)
+		}
+		return strings.TrimSpace(rec.Body.String())
+	}
+	live := func() { expectAuthLookup(mock, testUserID, testSessionID, user.UpdatedAt, "active", true) }
+
+	live()
+	mock.ExpectExec(regexp.QuoteMeta(sqlRevokeUserSession)).WithArgs(testSessionID2, testUserID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	send(http.MethodDelete, "/api/auth/sessions/"+testSessionID2, http.StatusOK)
+
+	live()
+	mock.ExpectExec(regexp.QuoteMeta(sqlRevokeUserSession)).WithArgs(testSessionID2, testUserID).
+		WillReturnResult(sqlmock.NewResult(0, 0))
+	send(http.MethodDelete, "/api/auth/sessions/"+testSessionID2, http.StatusNotFound)
+
+	live()
+	send(http.MethodDelete, "/api/auth/sessions/not-a-session", http.StatusNotFound)
+
+	live()
+	mock.ExpectExec(regexp.QuoteMeta(sqlRevokeOtherSessions)).WithArgs(testUserID, testSessionID).
+		WillReturnResult(sqlmock.NewResult(0, 3))
+	if body := send(http.MethodPost, "/api/auth/sessions/revoke-others", http.StatusOK); body != `{"revoked":3}` {
+		t.Fatalf("revoke-others body: %s", body)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet sql expectations: %v", err)

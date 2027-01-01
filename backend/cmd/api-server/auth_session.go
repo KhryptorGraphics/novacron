@@ -75,10 +75,22 @@ const (
 		WHERE (refresh_token_hash = $1 OR previous_refresh_token_hash = $1) AND revoked_at IS NULL
 	`
 	sqlListUserSessions = `
-		SELECT id, created_at, expires_at, last_accessed_at
+		SELECT id, created_at, expires_at, last_accessed_at, host(ip_address), user_agent
 		FROM sessions
 		WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > NOW()
 		ORDER BY created_at DESC
+	`
+	// sqlRevokeUserSession ends one live session of user $2 only: another
+	// user's id matches no row.
+	sqlRevokeUserSession = `
+		UPDATE sessions SET revoked_at = NOW()
+		WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > NOW()
+	`
+	// sqlRevokeOtherSessions ends every live session of user $1 except $2, the
+	// one asking ('' for a token without a session: all of them).
+	sqlRevokeOtherSessions = `
+		UPDATE sessions SET revoked_at = NOW()
+		WHERE user_id = $1 AND id IS DISTINCT FROM NULLIF($2, '')::uuid AND revoked_at IS NULL AND expires_at > NOW()
 	`
 	sqlLookupSessionByRefreshHash = `
 		SELECT id, user_id, created_at, revoked_at, expires_at, (refresh_token_hash = $1) AS is_current
@@ -311,7 +323,9 @@ func revokeSessionByRefreshToken(ctx context.Context, db *sql.DB, rawRefreshToke
 	return n > 0, nil
 }
 
-func listUserSessions(ctx context.Context, db *sql.DB, userID string) ([]SessionResponse, error) {
+// listUserSessions returns userID's live sessions, newest first, marking
+// currentSessionID (the caller's own) as current.
+func listUserSessions(ctx context.Context, db *sql.DB, userID, currentSessionID string) ([]SessionResponse, error) {
 	rows, err := db.QueryContext(ctx, sqlListUserSessions, userID)
 	if err != nil {
 		return nil, err
@@ -323,13 +337,17 @@ func listUserSessions(ctx context.Context, db *sql.DB, userID string) ([]Session
 		var id string
 		var createdAt, expiresAt time.Time
 		var lastAccessed sql.NullTime
-		if err := rows.Scan(&id, &createdAt, &expiresAt, &lastAccessed); err != nil {
+		var ipAddress, userAgent sql.NullString
+		if err := rows.Scan(&id, &createdAt, &expiresAt, &lastAccessed, &ipAddress, &userAgent); err != nil {
 			return nil, err
 		}
 		resp := SessionResponse{
 			ID:        id,
 			CreatedAt: createdAt.UTC().Format(time.RFC3339),
 			ExpiresAt: expiresAt.UTC().Format(time.RFC3339),
+			IPAddress: ipAddress.String,
+			UserAgent: userAgent.String,
+			Current:   id == currentSessionID,
 		}
 		resp.LastAccessedAt = resp.CreatedAt
 		if lastAccessed.Valid {
@@ -509,6 +527,12 @@ type SessionResponse struct {
 	CreatedAt         string `json:"createdAt"`
 	LastAccessedAt    string `json:"lastAccessedAt"`
 	SelectedClusterID string `json:"selectedClusterId,omitempty"`
+	// IPAddress and UserAgent are those of the sign-in request; only the
+	// session list loads them.
+	IPAddress string `json:"ipAddress,omitempty"`
+	UserAgent string `json:"userAgent,omitempty"`
+	// Current marks the session the request is authenticated with.
+	Current bool `json:"current"`
 }
 
 // meResponsePayload mirrors CurrentUserResponse in frontend/src/lib/auth.ts.
@@ -562,6 +586,7 @@ func sessionResponse(sess sessionMeta, selectedClusterID string) SessionResponse
 		CreatedAt:         sess.CreatedAt.UTC().Format(time.RFC3339),
 		LastAccessedAt:    sess.LastAccessedAt.UTC().Format(time.RFC3339),
 		SelectedClusterID: selectedClusterID,
+		Current:           true,
 	}
 }
 
@@ -619,6 +644,8 @@ func registerAuthSessionRoutes(router *mux.Router, authManager *auth.SimpleAuthM
 	router.Handle("/api/auth/refresh", refreshHandler(authManager, db, vmManager, twoFactorService)).Methods(http.MethodPost)
 	router.Handle("/api/auth/logout", logoutHandler(authManager, db)).Methods(http.MethodPost)
 	router.Handle("/api/auth/sessions", protect(listSessionsHandler(db))).Methods(http.MethodGet)
+	router.Handle("/api/auth/sessions/revoke-others", protect(revokeOtherSessionsHandler(db))).Methods(http.MethodPost)
+	router.Handle("/api/auth/sessions/{id}", protect(revokeOwnSessionHandler(db))).Methods(http.MethodDelete)
 	router.Handle("/api/cluster/admissions", protect(admissionsHandler(authManager, vmManager))).Methods(http.MethodGet)
 	router.Handle("/api/cluster/admissions/select", protect(selectClusterHandler(authManager, db, vmManager, twoFactorService))).Methods(http.MethodPost)
 }
@@ -790,12 +817,69 @@ func listSessionsHandler(db *sql.DB) http.Handler {
 			writeJSONError(w, http.StatusUnauthorized, "authentication required")
 			return
 		}
-		sessions, err := listUserSessions(r.Context(), db, userID)
+		sessions, err := listUserSessions(r.Context(), db, userID, contextSessionID(r))
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "failed to list sessions")
 			return
 		}
 		writeJSON(w, http.StatusOK, sessions)
+	})
+}
+
+// revokeOwnSessionHandler ends one of the caller's own live sessions; its
+// access and refresh tokens stop working at once. Any other id (another
+// user's, unknown, already revoked or expired) is 404, so the route never
+// confirms that someone else's session exists.
+func revokeOwnSessionHandler(db *sql.DB) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		userID := contextUserID(r)
+		if userID == "" {
+			writeJSONError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		sessionID, err := uuid.Parse(mux.Vars(r)["id"])
+		if err != nil {
+			writeJSONError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		res, err := db.ExecContext(r.Context(), sqlRevokeUserSession, sessionID.String(), userID)
+		if err != nil {
+			writeInternalError(w, "failed to revoke session", err)
+			return
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			writeInternalError(w, "failed to revoke session", err)
+			return
+		}
+		if n == 0 {
+			writeJSONError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"success": true})
+	})
+}
+
+// revokeOtherSessionsHandler ends every live session of the caller except the
+// one making the request.
+func revokeOtherSessionsHandler(db *sql.DB) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		userID := contextUserID(r)
+		if userID == "" {
+			writeJSONError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		res, err := db.ExecContext(r.Context(), sqlRevokeOtherSessions, userID, contextSessionID(r))
+		if err != nil {
+			writeInternalError(w, "failed to revoke sessions", err)
+			return
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			writeInternalError(w, "failed to revoke sessions", err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int64{"revoked": n})
 	})
 }
 

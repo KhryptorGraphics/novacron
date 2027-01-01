@@ -38,6 +38,17 @@ func TestEstimatedMoveCostPrefersFastLink(t *testing.T) {
 	}
 }
 
+// TestEstimatedMoveCostUsesBitsPerSecond: link rates are bits per second, so
+// 125 MB at a measured 100 Mbit/s takes 10 s, plus 1 s of run proxy.
+func TestEstimatedMoveCostUsesBitsPerSecond(t *testing.T) {
+	t.Setenv("NOVACRON_NODE_ID", "local")
+	peer := nodeProfile{NodeCapacity: NodeCapacity{NodeID: "peer"},
+		Link: &linkProfile{Outbound: &linkDirection{ThroughputBps: 100e6}}}
+	if got := estimatedMoveCostS(peer, fabricJobSpec{BytesToMove: 125_000_000, MemoryMB: 1024}); got != 11 {
+		t.Fatalf("cost = %v s, want 11", got)
+	}
+}
+
 // TestOutboundBpsEstimateUsesDirectionAndFallback rejects inbound substitution,
 // ignores stale outbound rates, and keeps unknown peers conservative.
 func TestOutboundBpsEstimateUsesDirectionAndFallback(t *testing.T) {
@@ -285,7 +296,7 @@ func TestFabricJobSubmissionUsesFreshOutboundMeasurement(t *testing.T) {
 		t.Fatalf("decode job submission: %v", err)
 	}
 	if got.NodeID != "peer-a" || got.Placement.Decision != "cost" ||
-		got.Placement.Reason != "lowest estimated cost (0.662s): transfer 1073741824 bytes over outbound measured 2000.0 Mbps link" {
+		got.Placement.Reason != "lowest estimated cost (4.420s): transfer 1073741824 bytes over outbound measured 2000.0 Mbps link" {
 		t.Fatalf("placement = %+v, want peer-a chosen from 2 Gbps outbound (not 4 Mbps inbound)", got)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {

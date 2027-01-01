@@ -115,6 +115,10 @@ type VMConfig struct {
 	ProcessLimits         *ProcessLimits               `yaml:"process_limits,omitempty" json:"process_limits,omitempty"`
 	Tags                  map[string]string            `yaml:"tags" json:"tags"`
 	PredictivePrefetching *PredictivePrefetchingConfig `yaml:"predictive_prefetching,omitempty" json:"predictive_prefetching,omitempty"`
+	// DiskPath is set by the KVM driver only when a guest's disk is not
+	// disk.qcow2 in its VM directory (a shared-storage migration destination),
+	// so a restarted node can reload it. A value passed to Create is discarded.
+	DiskPath string `yaml:"disk_path,omitempty" json:"disk_path,omitempty"`
 
 	// Advanced KVM opt-in knobs (all zero/nil for a default VM, so buildQEMUArgs
 	// emits identical -smp/-m/-numa). These replace the older Config.Tags string

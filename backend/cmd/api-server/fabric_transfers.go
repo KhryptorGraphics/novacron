@@ -233,8 +233,9 @@ func (s *transferStore) admit(t *fabricTransfer) *fabricTransfer {
 	return t
 }
 
-// estimateEtaLocked computes the waiting transfer's ETA from the active
-// transfer's remaining work at the measured rate (nil when unmeasurable).
+// estimateEtaLocked computes the waiting transfer's ETA in seconds: the active
+// transfer's remaining bytes plus its own at the measured link rate, which is
+// in bits per second (nil when unmeasurable).
 func (s *transferStore) estimateEtaLocked(active, waiting *fabricTransfer) *float64 {
 	bps := active.Decision.LinkBps
 	if bps <= 0 {
@@ -244,7 +245,7 @@ func (s *transferStore) estimateEtaLocked(active, waiting *fabricTransfer) *floa
 	if remaining < 0 {
 		remaining = 0
 	}
-	secs := float64(remaining+waiting.BytesEstimated) / bps
+	secs := float64(remaining+waiting.BytesEstimated) * 8 / bps
 	return &secs
 }
 
@@ -301,6 +302,33 @@ func (s *transferStore) start(t *fabricTransfer) {
 			s.start(next)
 		}
 	}()
+}
+
+// cancelQueued fails every transfer still waiting for its link that match
+// selects, so it never starts; a running one is left to finish.
+func (s *transferStore) cancelQueued(match func(*fabricTransfer) bool, reason string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	cancelled := 0
+	for _, la := range s.byLink {
+		waiting := la.waiting[:0]
+		for _, t := range la.waiting {
+			if !match(t) {
+				waiting = append(waiting, t)
+				continue
+			}
+			t.Status, t.Error, t.FinishedAt = transferFailed, reason, &now
+			t.EtaSeconds, t.QueuePosition = nil, 0
+			cancelled++
+		}
+		la.waiting = waiting
+		for i, w := range la.waiting {
+			w.QueuePosition = i + 1
+			w.EtaSeconds = s.estimateEtaLocked(la.active, w)
+		}
+	}
+	return cancelled
 }
 
 // get returns a snapshot copy (safe to serialize outside the lock).
@@ -429,6 +457,10 @@ func registerFabricTransferRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *
 			writeJSONError(w, http.StatusBadRequest, "job_id applies to kind=job transfers, which are not implemented")
 			return
 		}
+		if refusal := checkMigrationType(req.MigrationType); refusal != nil {
+			refusal.write(w)
+			return
+		}
 		// Enforce tenancy: the caller must have visibility into the VM.
 		// requireOrgScope returns (orgID, isAdmin, visible). For non-admin,
 		// visible=false means the VM is outside their org scope — hide existence.
@@ -461,15 +493,16 @@ func registerFabricTransferRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *
 		}
 
 		// The measured direction used here is local -> target. The same live
-		// profile carries the target's reported arch for the gate below.
+		// profile carries the target's reported arch and drain state for the
+		// gates below.
 		var linkBps float64
 		linkMeasured := false
-		var targetArch string
+		var targetArch, targetDrain string
 		for _, n := range nodeProfiles(vmManager, storagePath, db) {
 			if n.NodeID != req.TargetNode {
 				continue
 			}
-			targetArch = n.Arch
+			targetArch, targetDrain = n.Arch, n.DrainState
 			if n.Link != nil && n.Link.Outbound != nil &&
 				!n.Link.Outbound.Stale && n.Link.Outbound.ThroughputBps > 0 {
 				linkBps = n.Link.Outbound.ThroughputBps
@@ -482,6 +515,10 @@ func registerFabricTransferRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *
 		archWarning, mismatch := decideMigrationArch(req.TargetNode, targetArch)
 		if mismatch != nil {
 			mismatch.write(w)
+			return
+		}
+		// A node in maintenance takes no inbound migrations.
+		if refuseOutOfService(w, db, req.TargetNode, targetDrain) {
 			return
 		}
 

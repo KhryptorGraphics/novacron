@@ -544,13 +544,13 @@ func profileLinkDirection(measurement *linkMeasurement, now time.Time) *linkDire
 // A DB error degrades to capacities without profiles (the fabric keeps
 // working; only profile freshness is lost).
 func nodeProfiles(vmManager *core_vm.VMManager, storagePath string, db *sql.DB) []nodeProfile {
-	return withLinkProfiles(allNodeCapacities(vmManager, storagePath), db)
+	return withLinkProfiles(loggedOwnDrainState(db, allNodeCapacities(vmManager, storagePath)), db)
 }
 
 // inventoryNodeProfiles is nodeProfiles for read-only views: peers not yet
 // observed are reported unreachable instead of being waited for.
 func inventoryNodeProfiles(vmManager *core_vm.VMManager, storagePath string, db *sql.DB) []nodeProfile {
-	return withLinkProfiles(inventoryNodeCapacities(vmManager, storagePath), db)
+	return withLinkProfiles(loggedOwnDrainState(db, inventoryNodeCapacities(vmManager, storagePath)), db)
 }
 
 func withLinkProfiles(caps []NodeCapacity, db *sql.DB) []nodeProfile {

@@ -152,6 +152,7 @@ func TestCreateVMLocalStampsOrganization(t *testing.T) {
 			}
 			defer db.Close()
 
+			expectDrainState(mock, selfNodeID(), "")
 			expectLearnOrg(mock, tc.wantArg)
 			mock.ExpectExec("INSERT INTO vms").
 				WithArgs(sqlmock.AnyArg(), "org-vm", "stopped", 1, 512, 1,
@@ -216,6 +217,8 @@ func TestClusterCreateStampsCallerOrganization(t *testing.T) {
 
 			// The org argument must land in the organization_id slot (11th) --
 			// the owner columns right before it stay empty for this token.
+			expectDrainState(mock, selfNodeID(), "")
+			expectDrainState(mock, selfNodeID(), "")
 			expectLearnOrg(mock, tc.wantArg)
 			mock.ExpectExec("INSERT INTO vms").
 				WithArgs(sqlmock.AnyArg(), "org-create", "stopped", 1, 512, 1,

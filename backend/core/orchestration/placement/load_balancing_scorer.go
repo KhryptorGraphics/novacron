@@ -367,7 +367,11 @@ func (l *LoadBalancingScorer) calculatePreferenceTypeScore(preference Preference
 		// This is different from bin-packing which might prefer same zone
 		return 1.0 // Equal preference for all zones in load balancing
 	case PreferenceTypeHighBandwidth:
-		// Prefer nodes with high available network capacity
+		// Prefer nodes with high available network capacity; a node whose
+		// bandwidth is unknown scores nothing.
+		if node.Capacity.NetworkMbps <= 0 {
+			return 0.0
+		}
 		utilization := float64(node.Capacity.NetworkMbps-node.Available.NetworkMbps) / float64(node.Capacity.NetworkMbps)
 		return 1.0 - utilization // Lower utilization is better
 	case PreferenceTypeLowCost:

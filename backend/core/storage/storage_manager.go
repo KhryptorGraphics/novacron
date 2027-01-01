@@ -129,7 +129,8 @@ func (sm *StorageManager) CreateVolume(ctx context.Context, opts VolumeCreateOpt
 	return &volumeCopy, nil
 }
 
-// DeleteVolume deletes a storage volume
+// DeleteVolume removes a volume's file and metadata. It returns once they are
+// gone, so the next list no longer shows the volume.
 func (sm *StorageManager) DeleteVolume(ctx context.Context, volumeID string) error {
 	sm.mutex.Lock()
 	defer sm.mutex.Unlock()
@@ -143,29 +144,17 @@ func (sm *StorageManager) DeleteVolume(ctx context.Context, volumeID string) err
 		return fmt.Errorf("cannot delete volume %s: currently in use", volumeID)
 	}
 
-	// Mark as deleting
-	volume.Status = VolumeStatusDeleting
-	volume.UpdatedAt = time.Now()
+	// The data file goes first: a .meta left without its file is skipped at
+	// load, while a file left without its .meta would be stranded.
+	if err := os.Remove(volume.Path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to delete volume file: %w", err)
+	}
+	if err := os.Remove(volume.Path + ".meta"); err != nil && !os.IsNotExist(err) {
+		log.Printf("Failed to delete volume metadata %s: %v", volume.Path+".meta", err)
+	}
+	delete(sm.volumes, volumeID)
 
-	// Delete the actual file
-	go func() {
-		if err := os.Remove(volume.Path); err != nil {
-			log.Printf("Failed to delete volume file %s: %v", volume.Path, err)
-		}
-
-		// Remove metadata file
-		metadataPath := volume.Path + ".meta"
-		if err := os.Remove(metadataPath); err != nil {
-			log.Printf("Failed to delete volume metadata %s: %v", metadataPath, err)
-		}
-
-		sm.mutex.Lock()
-		delete(sm.volumes, volumeID)
-		sm.mutex.Unlock()
-
-		log.Printf("Successfully deleted volume %s", volume.Name)
-	}()
-
+	log.Printf("Deleted volume %s", volume.Name)
 	return nil
 }
 

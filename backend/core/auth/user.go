@@ -50,6 +50,12 @@ type User struct {
 	// LastName is the last name of the user
 	LastName string `json:"lastName,omitempty"`
 
+	// Phone is the phone number stored on the account
+	Phone string `json:"phone,omitempty"`
+
+	// OrganizationName is the name of the user's organization (computed field)
+	OrganizationName string `json:"organizationName,omitempty"`
+
 	// Status is the status of the user
 	Status UserStatus `json:"status"`
 

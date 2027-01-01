@@ -219,7 +219,7 @@ const vmAudienceLookupTimeout = 2 * time.Second
 // realtimeEventBridge subscribes to real, reachable orchestration events and
 // republishes them as alerts-channel messages: healing health/recovery
 // events, heartbeat-detected node failure/recovery (peerLiveness), and
-// triggered (scale_up/scale_down) autoscaler decisions — no_action decisions
+// scale_up/scale_down autoscaler recommendations — no_action decisions
 // (decision_made only) are not alerts. Healing targets are VMs: their alerts
 // go to the VM's organization (vmAudience); node and autoscaler alerts are
 // infrastructure.
@@ -304,9 +304,12 @@ func (b *realtimeEventBridge) handleScalingTriggered(e *events.OrchestrationEven
 	if decision == nil {
 		return
 	}
-	publishAndStoreAlert(b.ws, "security_alert", "low",
-		fmt.Sprintf("Scaling %s: %s -> %d", decision.Action, e.Target, decision.TargetScale),
-		decision.Reason, "autoscaler", "firing")
+	title := fmt.Sprintf("Scaling recommended (%s): %s", decision.Action, e.Target)
+	if decision.TargetScale > 0 { // 0 when replicas are not counted
+		title += fmt.Sprintf(" -> %d", decision.TargetScale)
+	}
+	publishAndStoreAlert(b.ws, "security_alert", "low", title,
+		decision.Reason+" (recommendation only, nothing was scaled)", "autoscaler", "firing")
 }
 
 func (b *realtimeEventBridge) handleNodeFailure(e *events.OrchestrationEvent) {

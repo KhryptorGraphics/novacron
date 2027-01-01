@@ -8,14 +8,10 @@ import "testing"
 func validBaseConfig(secret string) *Config {
 	return &Config{
 		Auth: AuthConfig{
-			Secret:            secret,
-			PasswordMinLength: 8,
+			Secret: secret,
 		},
 		Database: DatabaseConfig{
 			URL: "postgresql://postgres:postgres@localhost:5432/novacron",
-		},
-		VM: VMConfig{
-			HypervisorAddrs: []string{"localhost:9000"},
 		},
 		Logging: LoggingConfig{
 			Level: "info",

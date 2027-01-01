@@ -2,6 +2,7 @@ package placement
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -10,11 +11,102 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+// testNodes are two ready nodes, the second twice the size of the first.
+func testNodes() []*Node {
+	return []*Node{
+		{
+			ID:        "node-1",
+			Capacity:  NodeCapacity{CPU: 16, Memory: 32768, Storage: 1000, NetworkMbps: 10000},
+			Available: NodeCapacity{CPU: 12, Memory: 24576, Storage: 800, NetworkMbps: 8000},
+			State:     NodeStateReady,
+			Health:    0.95,
+			Cost:      0.10,
+		},
+		{
+			ID:        "node-2",
+			Capacity:  NodeCapacity{CPU: 32, Memory: 65536, Storage: 2000, NetworkMbps: 20000},
+			Available: NodeCapacity{CPU: 28, Memory: 49152, Storage: 1500, NetworkMbps: 15000},
+			State:     NodeStateReady,
+			Health:    0.98,
+			Cost:      0.20,
+		},
+	}
+}
+
+func newTestEngine(logger *logrus.Logger) *DefaultPlacementEngine {
+	engine := NewDefaultPlacementEngine(logger)
+	engine.SetNodeSource(func(context.Context) ([]*Node, error) { return testNodes(), nil })
+	return engine
+}
+
+func TestPlacementEngine_PlacesOnlyOnSourceNodes(t *testing.T) {
+	request := &PlacementRequest{VMID: "vm", VMSpec: VMSpec{CPU: 1, Memory: 1024, Storage: 10}}
+	ctx := context.Background()
+
+	_, err := NewDefaultPlacementEngine(logrus.New()).PlaceVM(ctx, request)
+	assert.ErrorContains(t, err, "no node source is configured")
+
+	engine := NewDefaultPlacementEngine(logrus.New())
+	engine.SetNodeSource(func(context.Context) ([]*Node, error) { return nil, nil })
+	_, err = engine.PlaceVM(ctx, request)
+	assert.ErrorContains(t, err, "no available nodes found")
+
+	unreachable := errors.New("inventory unavailable")
+	engine.SetNodeSource(func(context.Context) ([]*Node, error) { return nil, unreachable })
+	_, err = engine.PlaceVM(ctx, request)
+	assert.ErrorIs(t, err, unreachable)
+}
+
+func TestPlacementEngine_ExcludeNodes(t *testing.T) {
+	engine := newTestEngine(logrus.New())
+	request := &PlacementRequest{VMID: "vm", VMSpec: VMSpec{CPU: 1, Memory: 1024, Storage: 10}}
+	ctx := context.Background()
+
+	for _, excluded := range []string{"node-1", "node-2"} {
+		request.ExcludeNodes = []string{excluded}
+		decision, err := engine.PlaceVM(ctx, request)
+		require.NoError(t, err)
+		assert.NotEqual(t, excluded, decision.SelectedNode)
+		assert.Empty(t, decision.Alternatives, "an excluded node must not be offered as an alternative")
+	}
+
+	request.ExcludeNodes = []string{"node-1", "node-2"}
+	_, err := engine.PlaceVM(ctx, request)
+	assert.ErrorContains(t, err, "no available nodes found")
+}
+
+func TestPlacementEngine_StrategyDecidesTheNode(t *testing.T) {
+	capacity := NodeCapacity{CPU: 16, Memory: 32768, Storage: 1000}
+	engine := NewDefaultPlacementEngine(logrus.New())
+	engine.SetNodeSource(func(context.Context) ([]*Node, error) {
+		return []*Node{
+			{ID: "idle", Capacity: capacity, Available: capacity, State: NodeStateReady, Health: 1},
+			{ID: "half-full", Capacity: capacity, Available: NodeCapacity{CPU: 8, Memory: 16384, Storage: 500}, State: NodeStateReady, Health: 1},
+		}, nil
+	})
+	request := &PlacementRequest{VMID: "vm", VMSpec: VMSpec{CPU: 2, Memory: 4096, Storage: 50}}
+	ctx := context.Background()
+
+	for strategy, node := range map[PlacementStrategy]string{
+		StrategyBalanced:     "idle",
+		StrategyConsolidated: "half-full",
+	} {
+		request.Strategy = strategy
+		decision, err := engine.PlaceVM(ctx, request)
+		require.NoError(t, err)
+		assert.Equal(t, node, decision.SelectedNode, "strategy %s", strategy)
+	}
+
+	request.Strategy = "cost_optimized"
+	_, err := engine.PlaceVM(ctx, request)
+	assert.ErrorIs(t, err, ErrUnsupportedStrategy)
+}
+
 func TestDefaultPlacementEngine_PlaceVM(t *testing.T) {
 	logger := logrus.New()
 	logger.SetLevel(logrus.DebugLevel)
 	
-	engine := NewDefaultPlacementEngine(logger)
+	engine := newTestEngine(logger)
 	
 	request := &PlacementRequest{
 		VMID: "test-vm-1",
@@ -42,7 +134,7 @@ func TestDefaultPlacementEngine_PlaceVM_InsufficientResources(t *testing.T) {
 	logger := logrus.New()
 	logger.SetLevel(logrus.DebugLevel)
 	
-	engine := NewDefaultPlacementEngine(logger)
+	engine := newTestEngine(logger)
 	
 	// Request more resources than any node has
 	request := &PlacementRequest{
@@ -299,7 +391,6 @@ func TestHeuristicScorer_ScoreNodes(t *testing.T) {
 			Memory:  4096,
 			Storage: 100,
 		},
-		Strategy: StrategyCostOptimized,
 	}
 	
 	scores, err := scorer.ScoreNodes(context.Background(), request, nodes)
@@ -310,16 +401,16 @@ func TestHeuristicScorer_ScoreNodes(t *testing.T) {
 	assert.True(t, scores[0].Feasible)
 	assert.True(t, scores[1].Feasible)
 	
-	// For cost-optimized heuristic, cheaper node should score better
+	// Of two otherwise equal nodes the cheaper one should score better
 	expensiveScore := scores[0].Score
 	cheapScore := scores[1].Score
 	
-	assert.Greater(t, cheapScore, expensiveScore, "Heuristic with cost optimization should prefer cheaper nodes")
+	assert.Greater(t, cheapScore, expensiveScore, "Heuristic should prefer cheaper nodes")
 }
 
 func TestPlacementRequest_WithConstraints(t *testing.T) {
 	logger := logrus.New()
-	engine := NewDefaultPlacementEngine(logger)
+	engine := newTestEngine(logger)
 	
 	request := &PlacementRequest{
 		VMID: "test-vm-constrained",
@@ -362,7 +453,7 @@ func TestPlacementRequest_WithConstraints(t *testing.T) {
 
 func TestPlacementRequest_WithPreferences(t *testing.T) {
 	logger := logrus.New()
-	engine := NewDefaultPlacementEngine(logger)
+	engine := newTestEngine(logger)
 	
 	request := &PlacementRequest{
 		VMID: "test-vm-preferences",
@@ -381,7 +472,7 @@ func TestPlacementRequest_WithPreferences(t *testing.T) {
 				Weight: 1.0,
 			},
 		},
-		Strategy: StrategyCostOptimized,
+		Strategy: StrategyConsolidated,
 	}
 	
 	ctx := context.Background()
@@ -394,7 +485,7 @@ func TestPlacementRequest_WithPreferences(t *testing.T) {
 
 func TestPlacementRequest_WithGPURequirements(t *testing.T) {
 	logger := logrus.New()
-	engine := NewDefaultPlacementEngine(logger)
+	engine := newTestEngine(logger)
 	
 	request := &PlacementRequest{
 		VMID: "test-vm-gpu",
@@ -408,13 +499,13 @@ func TestPlacementRequest_WithGPURequirements(t *testing.T) {
 				MemoryMB: 16384,
 			},
 		},
-		Strategy: StrategyPerformance,
+		Strategy: StrategyConsolidated,
 	}
 	
 	ctx := context.Background()
 	_, err := engine.PlaceVM(ctx, request)
 	
-	// Should fail since mock nodes don't have GPUs
+	// Should fail since the test nodes have no GPUs
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no feasible nodes found")
 }
@@ -466,7 +557,7 @@ func TestNodeScore_Breakdown(t *testing.T) {
 
 func TestPlacementDecision_Alternatives(t *testing.T) {
 	logger := logrus.New()
-	engine := NewDefaultPlacementEngine(logger)
+	engine := newTestEngine(logger)
 	
 	request := &PlacementRequest{
 		VMID: "test-vm-alternatives",
@@ -484,7 +575,7 @@ func TestPlacementDecision_Alternatives(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, decision)
 	
-	// Should have alternatives since we have multiple mock nodes
+	// Should have alternatives since the source lists two nodes
 	assert.NotEmpty(t, decision.Alternatives)
 	
 	// Each alternative should have required fields
@@ -497,7 +588,7 @@ func TestPlacementDecision_Alternatives(t *testing.T) {
 
 func TestPlacementEngine_Confidence(t *testing.T) {
 	logger := logrus.New()
-	engine := NewDefaultPlacementEngine(logger)
+	engine := newTestEngine(logger)
 	
 	request := &PlacementRequest{
 		VMID: "test-vm-confidence",

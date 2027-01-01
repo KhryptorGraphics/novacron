@@ -57,7 +57,7 @@ The NovaCron ML/AI engine has **60% of Phase 2 implementation complete** with st
 **Implementation Status: 55% Complete**
 
 ✅ **Completed Components:**
-- Workload optimizer (100+ placement factors)
+- Workload optimizer
 - Multi-objective optimization (performance, resource, power, constraints)
 - GradientBoosting + LightGBM models
 - Constraint satisfaction checking
@@ -81,7 +81,7 @@ The NovaCron ML/AI engine has **60% of Phase 2 implementation complete** with st
 - With blockers: **8+ weeks** (high risk)
 
 **Confidence:** 🟡 **Medium-Low (60%)**
-- Algorithm sophisticated (100+ factors)
+- Algorithm sophisticated
 - Validation methodology unclear
 - Integration path uncertain
 

@@ -13,6 +13,15 @@ import (
 	"github.com/khryptorgraphics/novacron/backend/core/orchestration/placement"
 )
 
+// withNode gives the engine's placement engine one large node without GPUs.
+func withNode(engine *orchestration.DefaultOrchestrationEngine) {
+	engine.Placement().(*placement.DefaultPlacementEngine).SetNodeSource(
+		func(context.Context) ([]*placement.Node, error) {
+			capacity := placement.NodeCapacity{CPU: 32, Memory: 65536, Storage: 2000}
+			return []*placement.Node{{ID: "node-a", Capacity: capacity, Available: capacity, State: placement.NodeStateReady, Health: 1}}, nil
+		})
+}
+
 // Example demonstrates how to use the orchestration engine
 func ExampleOrchestrationEngine() {
 	logger := logrus.New()
@@ -146,6 +155,7 @@ func TestOrchestrationEngine_PlacementDecision(t *testing.T) {
 	logger.SetLevel(logrus.ErrorLevel)
 
 	engine := orchestration.NewDefaultOrchestrationEngine(logger)
+	withNode(engine)
 
 	// Test VM placement decision
 	vmSpec := placement.VMSpec{
@@ -204,6 +214,7 @@ func TestOrchestrationEngine_PolicyMatching(t *testing.T) {
 
 	err := engine.RegisterPolicy(policy)
 	require.NoError(t, err)
+	withNode(engine)
 
 	// Test VM spec that matches the policy
 	vmSpec := placement.VMSpec{
@@ -222,8 +233,8 @@ func TestOrchestrationEngine_PolicyMatching(t *testing.T) {
 		},
 	}
 
-	// This will fail because mock nodes don't have GPUs, but we can test the policy matching
-	_, err = engine.MakeVMPlacementDecision(context.Background(), vmSpec, placement.StrategyPerformance)
+	// This will fail because the node has no GPUs, but we can test the policy matching
+	_, err = engine.MakeVMPlacementDecision(context.Background(), vmSpec, placement.StrategyBalanced)
 	assert.Error(t, err) // Expected to fail due to no GPU nodes
 	assert.Contains(t, err.Error(), "no feasible nodes found")
 }

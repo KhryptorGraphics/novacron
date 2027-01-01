@@ -95,8 +95,8 @@ func TestLoginFailsClosedWhen2FALookupFails(t *testing.T) {
 	hash, _ := bcrypt.GenerateFromPassword([]byte("Correct-Horse-9"), bcrypt.MinCost)
 	now := time.Now().UTC()
 	mock.ExpectQuery(`FROM users WHERE username = \$1`).WithArgs("carol").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "email", "password_hash", "role", "status", "created_at", "updated_at", "organization_id"}).
-			AddRow("u-carol", "carol", "carol@example.com", string(hash), "admin", "active", now, now, defaultOrganizationID))
+		WillReturnRows(sqlmock.NewRows(userRowColumns).
+			AddRow("u-carol", "carol", "carol@example.com", string(hash), "admin", "active", now, now, defaultOrganizationID, nil, nil, nil, nil))
 	mock.ExpectQuery(`FROM user_two_factor`).WithArgs("u-carol").WillReturnError(errors.New("driver: bad connection"))
 
 	req := mustJSONRequest(t, http.MethodPost, "/api/auth/login", map[string]string{"username": "carol", "password": "Correct-Horse-9"})

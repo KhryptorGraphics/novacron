@@ -20,6 +20,7 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
+	"github.com/lib/pq"
 	"github.com/pquerna/otp/totp"
 	"github.com/sirupsen/logrus"
 
@@ -47,6 +48,11 @@ func newStubVMManager(t *testing.T) *core_vm.VMManager {
 			"qemu_path": "missing-qemu-for-stub-test",
 			"vm_path":   t.TempDir(),
 		},
+	}
+	// Job lookups (drain, starts) read the process driver's directory.
+	vmCfg.Drivers[core_vm.VMTypeProcess] = core_vm.VMDriverConfigManager{
+		Enabled: true,
+		Config:  map[string]interface{}{"base_path": t.TempDir()},
 	}
 	m, err := core_vm.NewVMManager(vmCfg)
 	if err != nil {
@@ -96,6 +102,8 @@ func TestCanonicalVMRoutesDriveManagerState(t *testing.T) {
 	// created, not-yet-started VM), never a hardcoded "creating". cpu_cores is
 	// the REAL vCPU count now: a request without vcpus persists 1 (was: the
 	// 1024 CPUShares scheduling weight).
+	expectDrainState(mock, selfNodeID(), "")
+	expectDrainState(mock, selfNodeID(), "")
 	mock.ExpectExec("INSERT INTO vms").
 		WithArgs(sqlmock.AnyArg(), "vm-a", "stopped", 1, 0, 0, sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), "").
 		WillReturnResult(sqlmock.NewResult(1, 1))
@@ -308,13 +316,10 @@ func TestCanonicalTwoFactorLoginFlow(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT username FROM users WHERE email = $1`)).
 		WithArgs("user@example.com").
 		WillReturnRows(sqlmock.NewRows([]string{"username"}).AddRow("user"))
-	mock.ExpectQuery(regexp.QuoteMeta(`
-		SELECT id, username, email, password_hash, role, status, created_at, updated_at, organization_id
-		FROM users WHERE username = $1
-	`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM users WHERE username = $1`)).
 		WithArgs("user").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "email", "password_hash", "role", "status", "created_at", "updated_at", "organization_id"}).
-			AddRow("7", "user", "user@example.com", string(passwordHash), "admin", "active", now, now, "00000000-0000-0000-0000-000000000001"))
+		WillReturnRows(sqlmock.NewRows(userRowColumns).
+			AddRow("7", "user", "user@example.com", string(passwordHash), "admin", "active", now, now, "00000000-0000-0000-0000-000000000001", nil, nil, nil, nil))
 
 	loginReq := mustJSONRequest(t, http.MethodPost, "/api/auth/login", map[string]interface{}{
 		"email":    "user@example.com",
@@ -339,13 +344,10 @@ func TestCanonicalTwoFactorLoginFlow(t *testing.T) {
 		t.Fatal("expected temp_token in 2FA login challenge")
 	}
 
-	mock.ExpectQuery(regexp.QuoteMeta(`
-		SELECT id, username, email, password_hash, role, status, created_at, updated_at, organization_id
-		FROM users WHERE id = $1
-	`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM users WHERE id = $1`)).
 		WithArgs("7").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "email", "password_hash", "role", "status", "created_at", "updated_at", "organization_id"}).
-			AddRow("7", "user", "user@example.com", string(passwordHash), "admin", "active", now, now, "00000000-0000-0000-0000-000000000001"))
+		WillReturnRows(sqlmock.NewRows(userRowColumns).
+			AddRow("7", "user", "user@example.com", string(passwordHash), "admin", "active", now, now, "00000000-0000-0000-0000-000000000001", nil, nil, nil, nil))
 	expectSessionInsert(mock, "7", testSessionID)
 
 	// The enable code's time step is spent: a TOTP code is accepted once.
@@ -1005,13 +1007,10 @@ func TestCanonicalLiveServerSmoke(t *testing.T) {
 	mock.ExpectQuery(regexp.QuoteMeta(`SELECT username FROM users WHERE email = $1`)).
 		WithArgs("admin@example.com").
 		WillReturnRows(sqlmock.NewRows([]string{"username"}).AddRow("admin"))
-	mock.ExpectQuery(regexp.QuoteMeta(`
-		SELECT id, username, email, password_hash, role, status, created_at, updated_at, organization_id
-		FROM users WHERE username = $1
-	`)).
+	mock.ExpectQuery(regexp.QuoteMeta(`FROM users WHERE username = $1`)).
 		WithArgs("admin").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "email", "password_hash", "role", "status", "created_at", "updated_at", "organization_id"}).
-			AddRow("7", "admin", "admin@example.com", string(passwordHash), "admin", "active", now, now, "00000000-0000-0000-0000-000000000001"))
+		WillReturnRows(sqlmock.NewRows(userRowColumns).
+			AddRow("7", "admin", "admin@example.com", string(passwordHash), "admin", "active", now, now, "00000000-0000-0000-0000-000000000001", nil, nil, nil, nil))
 	expectSessionInsert(mock, "7", testSessionID)
 
 	loginReq, err := http.NewRequest(http.MethodPost, server.URL+"/api/auth/login", strings.NewReader(`{"email":"admin@example.com","password":"correct-horse-battery-staple"}`))
@@ -1283,6 +1282,19 @@ func TestCanonicalSecurityWebSocketAliasesUpgrade(t *testing.T) {
 			t.Fatalf("dial %s: %v", route, err)
 		}
 		_ = conn.Close()
+
+		// A browser cannot set Authorization: it offers the token as a
+		// subprotocol and fails the socket unless the server selects "bearer".
+		token := strings.TrimPrefix(signedBearerToken(t, authManager, "7", "default", "admin"), "Bearer ")
+		browser := websocket.Dialer{Subprotocols: []string{"bearer", token}}
+		conn, _, err = browser.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatalf("browser dial %s: %v", route, err)
+		}
+		if got := conn.Subprotocol(); got != "bearer" {
+			t.Fatalf("browser dial %s selected subprotocol %q, want bearer", route, got)
+		}
+		_ = conn.Close()
 	}
 }
 
@@ -1330,6 +1342,8 @@ func TestCanonicalVMCreatePersistsVCPUs(t *testing.T) {
 
 	// Explicit vcpus=2: cpu_cores arg must be 2, and cpu_shares stays in
 	// metadata only (arg 5 is os_type; the metadata JSON is the last arg).
+	expectDrainState(mock, selfNodeID(), "")
+	expectDrainState(mock, selfNodeID(), "")
 	mock.ExpectExec("INSERT INTO vms").
 		WithArgs(sqlmock.AnyArg(), "vcpu-vm", "stopped", 2, 512, 1, sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), "").
 		WillReturnResult(sqlmock.NewResult(1, 1))
@@ -1426,10 +1440,9 @@ func TestCanonicalVMGetExposesVCPUs(t *testing.T) {
 	}
 }
 
-// TestCanonicalAdminUserUpdateRejectsInvalidRole proves strict role validation:
-// an unknown label is rejected 400 with the canonical alias hint, and NO UPDATE
-// is executed (no sqlmock expectation is registered — a stray UPDATE would
-// fail the run). Previously a typo like "ghost" silently became "viewer".
+// TestCanonicalAdminUserUpdateRejectsInvalidRole: a role the catalog does not
+// hold is refused by users_role_fkey and answered 400, never stored as a
+// different role.
 func TestCanonicalAdminUserUpdateRejectsInvalidRole(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
@@ -1445,6 +1458,9 @@ func TestCanonicalAdminUserUpdateRejectsInvalidRole(t *testing.T) {
 	registerCanonicalAdminRoutes(router, authManager, db)
 
 	expectAuthLookup(mock, "7", "", time.Now().Add(-time.Hour), "active", false)
+	mock.ExpectQuery(regexp.QuoteMeta(sqlUpdateAdminUser)).
+		WithArgs("00000000-0000-0000-0000-000000000001", nil, nil, "ghost", nil).
+		WillReturnError(&pq.Error{Code: "23503", Constraint: "users_role_fkey"})
 	rec := httptest.NewRecorder()
 	req := mustJSONRequest(t, http.MethodPut, "/api/admin/users/00000000-0000-0000-0000-000000000001", map[string]interface{}{"role": "ghost"})
 	req.Header.Set("Authorization", signedBearerToken(t, authManager, "7", "default", "admin"))
@@ -1453,19 +1469,18 @@ func TestCanonicalAdminUserUpdateRejectsInvalidRole(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for role ghost, got %d (%s)", rec.Code, rec.Body.String())
 	}
-	want := "invalid role: ghost (valid: admin, operator, viewer; aliases: super-admin, user, readonly)"
-	if !strings.Contains(rec.Body.String(), want) {
-		t.Fatalf("expected error %q, got %s", want, rec.Body.String())
+	if !strings.Contains(rec.Body.String(), `unknown role \"ghost\"`) {
+		t.Fatalf("expected the unknown role in the error, got %s", rec.Body.String())
 	}
 
 	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatalf("unmet sql expectations (an unexpected UPDATE ran): %v", err)
+		t.Fatalf("unmet sql expectations: %v", err)
 	}
 }
 
-// TestCanonicalAdminUserUpdateAcceptsSuperAdminAlias proves the six accepted
-// labels still map: super-admin -> admin in the DB write.
-func TestCanonicalAdminUserUpdateAcceptsSuperAdminAlias(t *testing.T) {
+// TestCanonicalAdminUserUpdateStoresSuperAdmin: super-admin is written as
+// given, not collapsed to admin.
+func TestCanonicalAdminUserUpdateStoresSuperAdmin(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatalf("sqlmock: %v", err)
@@ -1481,9 +1496,9 @@ func TestCanonicalAdminUserUpdateAcceptsSuperAdminAlias(t *testing.T) {
 	// updateCanonicalAdminUser issues ONE QueryRow("UPDATE users ... RETURNING
 	// ...") — sqlmock models it as ExpectQuery, not ExpectExec.
 	mock.ExpectQuery(regexp.QuoteMeta(sqlUpdateAdminUser)).
-		WithArgs("00000000-0000-0000-0000-000000000001", nil, nil, "admin", nil).
+		WithArgs("00000000-0000-0000-0000-000000000001", nil, nil, "super-admin", nil).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "email", "role", "status", "created_at", "updated_at"}).
-			AddRow("00000000-0000-0000-0000-000000000001", "u", "u@e.com", "admin", "active", now, now))
+			AddRow("00000000-0000-0000-0000-000000000001", "u", "u@e.com", "super-admin", "active", now, now))
 	rec := httptest.NewRecorder()
 	req := mustJSONRequest(t, http.MethodPut, "/api/admin/users/00000000-0000-0000-0000-000000000001", map[string]interface{}{"role": "super-admin"})
 	req.Header.Set("Authorization", signedBearerToken(t, authManager, "7", "default", "admin"))

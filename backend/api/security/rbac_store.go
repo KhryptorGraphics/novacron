@@ -8,7 +8,27 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/lib/pq"
 )
+
+var (
+	// ErrSingleRole rejects an assignment of anything but exactly one role:
+	// users.role holds one.
+	ErrSingleRole = errors.New("exactly one role is required: a user holds a single role")
+	// ErrUnsupportedRole rejects a role the catalog does not hold.
+	ErrUnsupportedRole = errors.New("unsupported role")
+	// ErrBuiltinRole and ErrRoleAssigned refuse role deletions.
+	ErrBuiltinRole  = errors.New("built-in roles cannot be deleted: the server's role gates name them")
+	ErrRoleAssigned = errors.New("role is assigned to users: give them another role first")
+)
+
+// builtinRoles are the seeded roles the server's role gates and account
+// creation name.
+var builtinRoles = map[string]bool{
+	"admin": true, "operator": true, "readonly": true,
+	"super-admin": true, "user": true, "viewer": true,
+}
 
 type RoleDefinition struct {
 	ID          string   `json:"id"`
@@ -17,13 +37,12 @@ type RoleDefinition struct {
 	Permissions []string `json:"permissions"`
 }
 
-// RoleUpdate carries partial-update fields for UpdateRole. A zero value
-// (empty string / nil slice) leaves the corresponding column unchanged,
-// mirroring the canonicalAdminUpdateUserRequest convention used elsewhere in
-// this codebase (backend/cmd/api-server/main.go).
+// RoleUpdate carries partial-update fields for UpdateRole. An empty name, a
+// nil description and a nil permission list leave the column unchanged; an
+// empty description clears it.
 type RoleUpdate struct {
 	Name        string   `json:"name,omitempty"`
-	Description string   `json:"description,omitempty"`
+	Description *string  `json:"description,omitempty"`
 	Permissions []string `json:"permissions,omitempty"`
 }
 
@@ -151,8 +170,8 @@ func (s *PostgresRBACStore) CreateRole(ctx context.Context, role RoleDefinition)
 	return created, nil
 }
 
-// UpdateRole partially updates a role. Only non-zero fields in updates are
-// applied; at least one field is required.
+// UpdateRole partially updates a role (see RoleUpdate); at least one field is
+// required.
 func (s *PostgresRBACStore) UpdateRole(ctx context.Context, id string, updates RoleUpdate) (RoleDefinition, error) {
 	id = normalizeRoleName(id)
 	if id == "" {
@@ -165,8 +184,8 @@ func (s *PostgresRBACStore) UpdateRole(ctx context.Context, id string, updates R
 	if v := strings.TrimSpace(updates.Name); v != "" {
 		name = v
 	}
-	if v := strings.TrimSpace(updates.Description); v != "" {
-		description = v
+	if updates.Description != nil {
+		description = strings.TrimSpace(*updates.Description)
 	}
 	if updates.Permissions != nil {
 		permissionsJSON, err := json.Marshal(updates.Permissions)
@@ -200,14 +219,22 @@ func (s *PostgresRBACStore) UpdateRole(ctx context.Context, id string, updates R
 	return updated, nil
 }
 
+// DeleteRole removes a custom role no user holds (users.role references it).
 func (s *PostgresRBACStore) DeleteRole(ctx context.Context, id string) error {
 	id = normalizeRoleName(id)
 	if id == "" {
 		return errors.New("role id is required")
 	}
+	if builtinRoles[id] {
+		return ErrBuiltinRole
+	}
 
 	result, err := s.db.ExecContext(ctx, "DELETE FROM roles WHERE id = $1", id)
 	if err != nil {
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == "23503" { // users_role_fkey
+			return ErrRoleAssigned
+		}
 		return fmt.Errorf("failed to delete role: %w", err)
 	}
 
@@ -246,14 +273,14 @@ func (s *PostgresRBACStore) GetUserRoles(ctx context.Context, userID string) ([]
 }
 
 func (s *PostgresRBACStore) AssignUserRoles(ctx context.Context, userID string, roles []string) ([]string, error) {
-	if len(roles) == 0 {
-		return nil, errors.New("at least one role is required")
+	if len(roles) != 1 {
+		return nil, ErrSingleRole
 	}
 
 	role := normalizeRoleName(roles[0])
 	if _, err := s.getRole(ctx, role); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("unsupported role %q", roles[0])
+			return nil, fmt.Errorf("%w %q", ErrUnsupportedRole, roles[0])
 		}
 		return nil, err
 	}

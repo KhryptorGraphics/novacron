@@ -196,6 +196,8 @@ func TestOrgScopeTwoOrgCreateReadDeleteRoundTrip(t *testing.T) {
 	// --- CREATE as org A user ---
 	// The INSERT uses a scalar subquery for organization_id; sqlmock matches
 	// it inside ExpectExec, not as a separate ExpectQuery.
+	expectDrainState(mock, selfNodeID(), "")
+	expectDrainState(mock, selfNodeID(), "")
 	expectLearnOrg(mock, orgA)
 	mock.ExpectExec(`INSERT INTO vms`).
 		WithArgs(

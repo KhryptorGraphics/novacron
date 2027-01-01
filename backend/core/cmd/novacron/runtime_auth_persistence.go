@@ -664,7 +664,7 @@ func (s *runtimeUserStore) GetRoles(userID string) ([]*coreauth.Role, error) {
 	for _, roleID := range user.RoleIDs {
 		roleID = runtimeNormalizeRoleID(roleID)
 		switch roleID {
-		case "admin":
+		case "admin", "super-admin":
 			roles = append(roles, coreauth.SystemRoles["admin"])
 		case "operator":
 			roles = append(roles, &coreauth.Role{
@@ -1295,16 +1295,15 @@ func runtimeLookupOrganizationUUID(db *sql.DB, slug string) (sql.NullString, err
 	return sql.NullString{String: id, Valid: true}, nil
 }
 
+// runtimeNormalizeRoleID maps a role label onto a users.role id. users.role
+// references the roles catalog, so catalog ids (custom ones included) are kept
+// and only the legacy "member" label and an empty value become viewer.
 func runtimeNormalizeRoleID(roleID string) string {
-	switch strings.ToLower(strings.TrimSpace(roleID)) {
-	case "admin":
-		return "admin"
-	case "operator":
-		return "operator"
-	case "user", "member", "readonly", "viewer":
+	switch id := strings.ToLower(strings.TrimSpace(roleID)); id {
+	case "", "member":
 		return "viewer"
 	default:
-		return "viewer"
+		return id
 	}
 }
 

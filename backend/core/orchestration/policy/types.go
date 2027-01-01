@@ -54,8 +54,11 @@ type PolicyEvaluator interface {
 	// EvaluateCondition evaluates a single condition
 	EvaluateCondition(condition *RuleCondition, context *PolicyEvaluationContext) (bool, error)
 	
-	// EvaluateExpression evaluates a CEL expression
+	// EvaluateExpression evaluates a CEL expression that yields a boolean
 	EvaluateExpression(expression string, context *PolicyEvaluationContext) (interface{}, error)
+
+	// CompileExpression reports why a CEL expression cannot be evaluated
+	CompileExpression(expression string) error
 }
 
 // OrchestrationPolicy represents a comprehensive orchestration policy
@@ -260,6 +263,8 @@ type PolicyEvaluationResult struct {
 	RuleResults   []*RuleEvaluationResult   `json:"rule_results"`
 	Actions       []*RecommendedAction      `json:"actions,omitempty"`
 	Explanation   string                    `json:"explanation"`
+	// Errors lists what could not be evaluated; those parts count as not matched.
+	Errors        []string                  `json:"errors,omitempty"`
 	EvaluatedAt   time.Time                 `json:"evaluated_at"`
 	Duration      time.Duration             `json:"duration"`
 	Metadata      map[string]interface{}    `json:"metadata,omitempty"`
@@ -289,6 +294,8 @@ type ConditionResult struct {
 	Actual      interface{} `json:"actual"`
 	Matched     bool        `json:"matched"`
 	Explanation string      `json:"explanation"`
+	// Error is set when the condition could not be evaluated.
+	Error       string      `json:"error,omitempty"`
 }
 
 // RecommendedAction represents an action recommended by policy evaluation

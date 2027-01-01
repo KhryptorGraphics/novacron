@@ -134,7 +134,6 @@ func TestValidateHardeningRules(t *testing.T) {
 		{"template placeholder migration secret", func(c *Config) {
 			c.Fabric.MigrationSecret = "CHANGE_ME_GENERATE_WITH_OPENSSL_RAND_HEX_32"
 		}, "NOVACRON_MIGRATION_SECRET still holds a template placeholder"},
-		{"no hypervisors", func(c *Config) { c.VM.HypervisorAddrs = nil }, "HYPERVISOR_ADDRS"},
 		{"bootstrap email without file", func(c *Config) { c.Auth.BootstrapAdminEmail = "root@example.com" }, "NOVACRON_BOOTSTRAP_ADMIN_PASSWORD_FILE"},
 		{"bootstrap file without email", func(c *Config) { c.Auth.BootstrapAdminPasswordFile = "/etc/novacron/admin.password" }, "NOVACRON_BOOTSTRAP_ADMIN_EMAIL"},
 		{"short 2FA key", func(c *Config) { c.Auth.TwoFactorEncryptionKey = strings.Repeat("k", 31) }, "NOVACRON_2FA_ENCRYPTION_KEY"},

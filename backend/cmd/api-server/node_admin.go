@@ -2,10 +2,22 @@ package main
 
 // Node drain (lifecycle): POST /api/nodes/{id}/drain moves every drainable VM
 // off a node so it can be taken out of service; GET /api/nodes/{id} reports the
-// node's drain state and how many VMs still live on it.
+// node's drain state and how many VMs still live on it; POST
+// /api/nodes/{id}/activate returns it to service.
 //
 // Lifecycle: cluster_nodes.drain_state (migration 000013) is
-// active -> draining -> drained. Duplicate POSTs while draining get 409.
+// active -> draining -> drained -> (activate) active, and draining -> active.
+// Duplicate drain POSTs while draining get 409.
+//
+// A node that is draining or drained is out of service: it takes no new VMs and
+// no inbound migrations. A node's VMs and drain state live in its own database,
+// so a request naming a peer is answered by that peer (/internal/nodes/...),
+// and peers learn a node's state from its capacity RPC
+// (NodeCapacity.DrainState) and from its refusals.
+//
+// Fabric jobs and work units run as native processes, which cannot migrate: a
+// drain waits for the running ones, ignores the finished ones, and a node in
+// maintenance starts none.
 //
 // Drain is cooperative, not destructive: VMs are queued onto the SAME
 // admission-controlled transfer machinery the public /api/transfers endpoint
@@ -16,23 +28,29 @@ package main
 // instead of failing the whole drain; only when NO VM could be placed
 // anywhere does the drain fail (state rolls back to 'active', 503).
 //
-// Honest scope: the drain->drained watcher is in-process. If this api-server
-// restarts mid-drain, drain_state stays 'draining' (the row survives); the
-// next POST returns 409 and an operator can reset the row by hand. Migrations
-// themselves do survive: they are the transfer machinery's durable records.
+// Honest scope: the drain->drained watcher and the transfer queue are
+// in-process. If this api-server restarts mid-drain, drain_state stays
+// 'draining' (the row survives) until the node is activated.
 
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"runtime"
+	"slices"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 	core_vm "github.com/khryptorgraphics/novacron/backend/core/vm"
 )
 
@@ -42,6 +60,130 @@ const (
 	nodeDrainDraining = "draining"
 	nodeDrainDrained  = "drained"
 )
+
+// nodeOutOfServiceCode is the "code" of the 409 refusing work for a node in
+// maintenance; a dispatching node recognises a peer's refusal by it.
+const nodeOutOfServiceCode = "node_out_of_service"
+
+// outOfService reports whether a drain state takes a node out of service.
+func outOfService(state string) bool {
+	return state == nodeDrainDraining || state == nodeDrainDrained
+}
+
+// outOfServiceError refuses new work for a node in maintenance.
+type outOfServiceError struct {
+	NodeID string
+	State  string
+}
+
+func (e *outOfServiceError) Error() string {
+	return fmt.Sprintf("node %q is %s for maintenance and takes no new VMs or inbound migrations; choose another node or return it to service", e.NodeID, e.State)
+}
+
+func (e *outOfServiceError) write(w http.ResponseWriter) {
+	writeOutOfServiceRefusal(w, e.Error())
+}
+
+func writeOutOfServiceRefusal(w http.ResponseWriter, message string) {
+	writeJSON(w, http.StatusConflict, map[string]interface{}{"error": message, "code": nodeOutOfServiceCode})
+}
+
+// nodeInService refuses nodeID with an *outOfServiceError when it reported
+// itself out of service (reported; "" when unknown) or, for this node, its
+// database says so: a peer's state lives in the peer's database. A record that
+// cannot be read is an error, never "in service".
+func nodeInService(db *sql.DB, nodeID, reported string) error {
+	if outOfService(reported) {
+		return &outOfServiceError{NodeID: nodeID, State: reported}
+	}
+	if db == nil || nodeID != selfNodeID() {
+		return nil
+	}
+	state, err := nodeDrainState(db, nodeID)
+	if err != nil {
+		return fmt.Errorf("read drain state of node %s: %w", nodeID, err)
+	}
+	if outOfService(state) {
+		return &outOfServiceError{NodeID: nodeID, State: state}
+	}
+	return nil
+}
+
+// writeOutOfService answers a maintenance refusal (this node's, or a peer's
+// answer to a dispatched create) and reports whether err was one.
+func writeOutOfService(w http.ResponseWriter, err error) bool {
+	var local *outOfServiceError
+	if errors.As(err, &local) {
+		local.write(w)
+		return true
+	}
+	var peer *peerRejection
+	if errors.As(err, &peer) && peer.Code == nodeOutOfServiceCode {
+		writeOutOfServiceRefusal(w, peer.Message)
+		return true
+	}
+	return false
+}
+
+// refuseOutOfService answers the request when nodeID may not take new work
+// (409, or 500 when its state cannot be read) and reports whether it did.
+func refuseOutOfService(w http.ResponseWriter, db *sql.DB, nodeID, reported string) bool {
+	err := nodeInService(db, nodeID, reported)
+	if err == nil {
+		return false
+	}
+	if !writeOutOfService(w, err) {
+		writeInternalError(w, "failed to read node drain state", err)
+	}
+	return true
+}
+
+// withOwnDrainState marks this node's capacity with the maintenance state in
+// its database; a peer's comes with the peer's own report.
+func withOwnDrainState(db *sql.DB, caps []NodeCapacity) ([]NodeCapacity, error) {
+	self := selfNodeID()
+	i := slices.IndexFunc(caps, func(c NodeCapacity) bool { return c.NodeID == self })
+	if db == nil || i < 0 {
+		return caps, nil
+	}
+	state, err := nodeDrainState(db, self)
+	if err != nil {
+		return caps, fmt.Errorf("read drain state: %w", err)
+	}
+	if outOfService(state) {
+		caps[i].DrainState = state
+	}
+	return caps, nil
+}
+
+// loggedOwnDrainState is withOwnDrainState for ranking and inventory views: a
+// failed read is logged and the capacities stay as they are.
+func loggedOwnDrainState(db *sql.DB, caps []NodeCapacity) []NodeCapacity {
+	caps, err := withOwnDrainState(db, caps)
+	if err != nil {
+		log.Print(err)
+	}
+	return caps
+}
+
+// Drain transitions are compare-and-set, so the drain watcher and an activate
+// never override each other.
+const (
+	sqlFinishNodeDrain = `UPDATE cluster_nodes SET drain_state = 'drained', updated_at = NOW()
+		WHERE node_id = $1 AND drain_state = 'draining'`
+	sqlActivateNode = `UPDATE cluster_nodes SET drain_state = 'active', updated_at = NOW()
+		WHERE node_id = $1 AND drain_state IN ('draining', 'drained')`
+)
+
+// casNodeDrainState runs a transition and reports whether it applied.
+func casNodeDrainState(db *sql.DB, stmt, nodeID string) (bool, error) {
+	res, err := db.Exec(stmt, nodeID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
 
 // drainPollInterval is how often the drain coordinator re-checks whether the
 // node is empty. Exported (via struct field on newDrainCoordinatorForTest) so
@@ -53,6 +195,14 @@ type drainVM struct {
 	ID       string
 	MemoryMB int64
 	State    string
+	// Job marks a running fabric job or work unit.
+	Job bool
+}
+
+// blocksDrain reports whether the drain still waits on vm: a running job, or a
+// guest that has not left (an unplaced one, marked 'migrating', included).
+func (vm drainVM) blocksDrain() bool {
+	return vm.Job || vm.State == "running" || vm.State == "stopped" || vm.State == "migrating"
 }
 
 // drainCandidate is a peer that may accept VMs, with the measured facts the
@@ -158,14 +308,14 @@ func newDrainCoordinator(db *sql.DB, vmManager *core_vm.VMManager, storagePath s
 
 // migrationCandidatesFunc builds the reachable-peer candidate list drain and
 // healing migrations both place onto: nodeProfiles filtered to REACHABLE
-// peers other than excludeNode. Deliberately not allNodeCapacities/placeVM:
-// their list starts with the local node, whose own MigrationPeers() entry is
-// empty.
+// in-service peers other than excludeNode. Deliberately not
+// allNodeCapacities/placeVM: their list starts with the local node, whose own
+// MigrationPeers() entry is empty.
 func migrationCandidatesFunc(vmManager *core_vm.VMManager, storagePath string, db *sql.DB) func(excludeNode string) []drainCandidate {
 	return func(excludeNode string) []drainCandidate {
 		var out []drainCandidate
 		for _, n := range nodeProfiles(vmManager, storagePath, db) {
-			if !n.Reachable || n.NodeID == excludeNode {
+			if !n.Reachable || n.NodeID == excludeNode || outOfService(n.DrainState) {
 				continue
 			}
 			// Live migration is same-architecture only: a KNOWN mismatch is
@@ -192,18 +342,6 @@ func migrationCandidatesFunc(vmManager *core_vm.VMManager, storagePath string, d
 
 // --- DB helpers ------------------------------------------------------------
 
-// nodeKnown reports whether id names a cluster node: this node, a persisted
-// peer, or a node with a lifecycle row already.
-func nodeKnown(db *sql.DB, nodeID string) (bool, error) {
-	if nodeID == selfNodeID() {
-		return true, nil
-	}
-	var known bool
-	err := db.QueryRow(`SELECT EXISTS (SELECT 1 FROM cluster_peers WHERE node_id = $1)
-		OR EXISTS (SELECT 1 FROM cluster_nodes WHERE node_id = $1)`, nodeID).Scan(&known)
-	return known, err
-}
-
 // nodeDrainState reads the current drain state; absent row = active.
 func nodeDrainState(db *sql.DB, nodeID string) (string, error) {
 	var state string
@@ -222,11 +360,10 @@ func setNodeDrainState(db *sql.DB, nodeID, state string) error {
 	return err
 }
 
-// drainableVMs lists the VMs a drain must move: running or stopped guests on
-// the node.
-func drainableVMs(db *sql.DB, nodeID string) ([]drainVM, error) {
-	rows, err := db.Query(`SELECT id, memory_mb, state FROM vms
-		WHERE node_id = $1 AND state IN ('running','stopped')`, nodeID)
+// nodeVMs lists the VMs nodeID holds: every vms row but the finished jobs,
+// which are only the record of completed work.
+func (c *drainCoordinator) nodeVMs(nodeID string) ([]drainVM, error) {
+	rows, err := c.db.Query(`SELECT id, memory_mb, state FROM vms WHERE node_id = $1`, nodeID)
 	if err != nil {
 		return nil, err
 	}
@@ -237,18 +374,62 @@ func drainableVMs(db *sql.DB, nodeID string) ([]drainVM, error) {
 		if err := rows.Scan(&vm.ID, &vm.MemoryMB, &vm.State); err != nil {
 			return nil, err
 		}
+		isJob, running := jobProcess(c.vmManager, vm.ID)
+		if isJob && !running {
+			continue
+		}
+		vm.Job = isJob
 		out = append(out, vm)
 	}
 	return out, rows.Err()
 }
 
-// remainingDrainVMs counts VMs the watcher still waits on. 'migrating' counts
-// too: an unplaced-but-marked VM has not left the node.
-func remainingDrainVMs(db *sql.DB, nodeID string) (int, error) {
-	var n int
-	err := db.QueryRow(`SELECT COUNT(*) FROM vms
-		WHERE node_id = $1 AND state IN ('running','stopped','migrating')`, nodeID).Scan(&n)
-	return n, err
+// runningJobs counts the jobs among vms.
+func runningJobs(vms []drainVM) (n int) {
+	for _, vm := range vms {
+		if vm.Job {
+			n++
+		}
+	}
+	return n
+}
+
+// jobProcess reports whether vmID is a job VM (a fabric job or work unit run by
+// the process driver) and whether its process is running. It reads the driver's
+// files, which outlive an api-server restart; job VMs are not re-adopted into
+// the manager.
+func jobProcess(vmManager *core_vm.VMManager, vmID string) (isJob, running bool) {
+	if vmManager == nil {
+		return false, false
+	}
+	driver, err := vmManager.GetDriverForConfig(core_vm.VMConfig{Type: core_vm.VMTypeProcess})
+	if err != nil {
+		return false, false
+	}
+	state, err := driver.GetStatus(context.Background(), vmID)
+	if err != nil {
+		return false, false // no such process VM
+	}
+	return true, state == core_vm.StateRunning
+}
+
+// jobStartMu orders job starts against a drain: a start holds it shared from
+// its maintenance check to the spawn, a drain holds it exclusively while it
+// marks the node draining. So a drain sees every job started before it, and
+// none starts afterwards: a job it finds not running stays that way.
+var jobStartMu sync.RWMutex
+
+// startNodeVM is VMManager.StartVM, refused for a job while this node is in
+// maintenance.
+func startNodeVM(ctx context.Context, db *sql.DB, vmManager *core_vm.VMManager, vmID string) error {
+	if isJob, _ := jobProcess(vmManager, vmID); isJob {
+		jobStartMu.RLock()
+		defer jobStartMu.RUnlock()
+		if err := nodeInService(db, selfNodeID(), ""); err != nil {
+			return err
+		}
+	}
+	return vmManager.StartVM(ctx, vmID)
 }
 
 // markVMMigrating flags an unplaced VM so operators (and a retry) can see it
@@ -318,35 +499,45 @@ func queueMigrationTransfer(store *transferStore, vmManager *core_vm.VMManager, 
 	return snapshot.ID, nil
 }
 
+// drainTransferReason records why a drain queued a move; activate cancels the
+// queued ones by it.
+func drainTransferReason(nodeID string) string {
+	return fmt.Sprintf("node drain of %s — target auto-picked by median-bandwidth placement", nodeID)
+}
+
 // queueDrainTransfer admits one migration transfer for a drained VM: the
 // node-drain caller of queueMigrationTransfer.
 func (c *drainCoordinator) queueDrainTransfer(vm drainVM, targetNode string) (string, error) {
-	reason := fmt.Sprintf("node drain of %s — target auto-picked by median-bandwidth placement", selfNodeID())
-	return queueMigrationTransfer(c.transferStoreFor(), c.vmManager, vm.ID, vm.MemoryMB, targetNode, reason)
+	return queueMigrationTransfer(c.transferStoreFor(), c.vmManager, vm.ID, vm.MemoryMB, targetNode, drainTransferReason(selfNodeID()))
 }
 
 var errDrainDuplicate = fmt.Errorf("transfer already in flight for this vm")
 
-// settle performs ONE completion check: when no drainable (or
-// unplaced-but-marked) VM remains on the node the drain is done and the row
-// flips to drained. The watcher loops on this; tests call it directly so the
-// final transition is observable synchronously.
+// settle performs ONE completion check and reports whether watching is over:
+// no VM blocks the drain and the row went draining -> drained, or the row left
+// 'draining' meanwhile (an activate), which settle never overrides. The watcher
+// loops on this; tests call it directly so the final transition is observable
+// synchronously.
 func (c *drainCoordinator) settle(nodeID string) (bool, error) {
-	remaining, err := remainingDrainVMs(c.db, nodeID)
+	vms, err := c.nodeVMs(nodeID)
 	if err != nil {
 		return false, err
 	}
-	if remaining > 0 {
-		return false, nil
+	if slices.ContainsFunc(vms, drainVM.blocksDrain) {
+		state, err := nodeDrainState(c.db, nodeID)
+		if err != nil {
+			return false, err
+		}
+		return state != nodeDrainDraining, nil
 	}
-	if err := setNodeDrainState(c.db, nodeID, nodeDrainDrained); err != nil {
+	if _, err := casNodeDrainState(c.db, sqlFinishNodeDrain, nodeID); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-// watch polls until the node drains or the server shuts down. It logs and
-// stops on repeated DB errors instead of spinning.
+// watch polls until the drain is over or the server shuts down. It logs and
+// stops on a DB error instead of spinning.
 func (c *drainCoordinator) watch(ctx context.Context, nodeID string) {
 	for {
 		// Wait BEFORE checking: a just-queued drain always has VMs on the
@@ -362,7 +553,7 @@ func (c *drainCoordinator) watch(ctx context.Context, nodeID string) {
 			return
 		}
 		if done {
-			log.Printf("drain of node %s finished: drain_state=%s", nodeID, nodeDrainDrained)
+			log.Printf("drain of node %s is over", logSafe(nodeID))
 			return
 		}
 		select {
@@ -375,153 +566,349 @@ func (c *drainCoordinator) watch(ctx context.Context, nodeID string) {
 
 // --- HTTP surface ----------------------------------------------------------
 
-// registerNodeAdminRoutes wires the authed node-lifecycle endpoints, which
-// are admin/super-admin only (a drain moves every tenant's VMs off a node):
+// registerNodeAdminRoutes wires the node-lifecycle endpoints: the authed ones,
+// admin/super-admin only (a drain moves every tenant's VMs off a node), and the
+// node-to-node side a peer's requests arrive on.
 //
-//	GET  /nodes/{id}        node detail: drain_state + vm_count
-//	POST /nodes/{id}/drain  begin draining the node
-func registerNodeAdminRoutes(apiRouter *mux.Router, db *sql.DB, vmManager *core_vm.VMManager, storagePath string) {
-	registerNodeAdminRoutesWithCoordinator(apiRouter, newDrainCoordinator(db, vmManager, storagePath, nil))
+//	GET  /nodes/{id}           node detail: drain_state + vm_count
+//	POST /nodes/{id}/drain     begin draining the node
+//	POST /nodes/{id}/activate  return it to service
+func registerNodeAdminRoutes(root, apiRouter *mux.Router, db *sql.DB, vmManager *core_vm.VMManager, storagePath string) {
+	coord := newDrainCoordinator(db, vmManager, storagePath, nil)
+	registerNodeAdminRoutesWithCoordinator(apiRouter, coord)
+	registerNodeInternalRoutes(root, coord)
 }
 
 // registerNodeAdminRoutesWithCoordinator wires the handlers against a specific
 // coordinator — the seam tests use to inject placeable candidates and a
 // stubbed transfer store.
 func registerNodeAdminRoutesWithCoordinator(apiRouter *mux.Router, coord *drainCoordinator) {
-	db := coord.db
 	nodes := apiRouter.NewRoute().Subrouter()
 	nodes.Use(requireAnyRoleMiddleware("admin", "super-admin"))
-	nodes.HandleFunc("/nodes/{id}", func(w http.ResponseWriter, r *http.Request) {
-		nodeID := mux.Vars(r)["id"]
-		known, err := nodeKnown(db, nodeID)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed to query node")
-			return
-		}
-		if !known {
-			writeJSONError(w, http.StatusNotFound, "node not found")
-			return
-		}
-		state, err := nodeDrainState(db, nodeID)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed to query node drain state")
-			return
-		}
-		var vmCount int
-		if err := db.QueryRow(`SELECT COUNT(*) FROM vms WHERE node_id = $1`, nodeID).Scan(&vmCount); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed to count node VMs")
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"node_id":     nodeID,
-			"drain_state": state,
-			"vm_count":    vmCount,
-		})
-	}).Methods(http.MethodGet)
+	nodes.HandleFunc("/nodes/{id}", coord.ownOrPeer("", coord.serveStatus)).Methods(http.MethodGet)
+	nodes.HandleFunc("/nodes/{id}/drain", coord.ownOrPeer("drain", coord.serveDrain)).Methods(http.MethodPost)
+	nodes.HandleFunc("/nodes/{id}/activate", coord.ownOrPeer("activate", coord.serveActivate)).Methods(http.MethodPost)
+}
 
-	nodes.HandleFunc("/nodes/{id}/drain", func(w http.ResponseWriter, r *http.Request) {
-		nodeID := mux.Vars(r)["id"]
-
-		known, err := nodeKnown(db, nodeID)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed to query node")
-			return
-		}
-		if !known {
-			writeJSONError(w, http.StatusNotFound, "node not found")
-			return
-		}
-		state, err := nodeDrainState(db, nodeID)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed to query node drain state")
-			return
-		}
-		if state == nodeDrainDraining {
-			writeJSONError(w, http.StatusConflict, "node is already draining")
-			return
-		}
-		if err := setNodeDrainState(db, nodeID, nodeDrainDraining); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed to mark node draining")
-			return
-		}
-
-		vms, err := drainableVMs(db, nodeID)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed to list node VMs")
-			return
-		}
-		if len(vms) == 0 {
-			// Nothing to move: the drain is already finished.
-			if err := setNodeDrainState(db, nodeID, nodeDrainDrained); err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "failed to mark node drained")
+// registerNodeInternalRoutes wires the node-to-node side: a peer asks this node
+// about itself, or tells it to drain or return to service.
+func registerNodeInternalRoutes(root *mux.Router, coord *drainCoordinator) {
+	own := func(serve func(http.ResponseWriter)) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if !internalSecretOK(r) {
+				writeJSONError(w, http.StatusForbidden, "forbidden")
 				return
 			}
-			writeJSON(w, http.StatusAccepted, map[string]interface{}{
-				"node_id":         nodeID,
-				"drain_state":     nodeDrainDrained,
-				"migration_ids":   []string{},
-				"vms_total":       0,
-				"vms_queued":      0,
-				"vms_unplaced":    0,
-				"vms_duplicating": 0,
-			})
+			// A stale or mistyped peer entry must not act on the wrong node.
+			if nodeID := mux.Vars(r)["id"]; nodeID != selfNodeID() {
+				writeJSONError(w, http.StatusConflict,
+					fmt.Sprintf("this node is %q, not %q; check the peer registry", selfNodeID(), nodeID))
+				return
+			}
+			serve(w)
+		}
+	}
+	root.HandleFunc("/internal/nodes/{id}", own(coord.serveStatus)).Methods(http.MethodGet)
+	root.HandleFunc("/internal/nodes/{id}/drain", own(coord.serveDrain)).Methods(http.MethodPost)
+	root.HandleFunc("/internal/nodes/{id}/activate", own(coord.serveActivate)).Methods(http.MethodPost)
+}
+
+// ownOrPeer answers a request about this node with serve, and one about a peer
+// with that peer's own answer.
+func (c *drainCoordinator) ownOrPeer(action string, serve func(http.ResponseWriter)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if nodeID := mux.Vars(r)["id"]; nodeID != selfNodeID() {
+			c.forwardToPeer(w, r, nodeID, action)
 			return
 		}
+		serve(w)
+	}
+}
 
-		assignments, unplaced := planDrain(vms, coord.candidates(nodeID))
+// Budgets for a peer's answer about itself: a status read, and a drain or
+// activate (a drain probes candidates and queues every VM before answering).
+const (
+	peerNodeStatusTimeout = 5 * time.Second
+	peerNodeActionTimeout = 30 * time.Second
+)
+
+// forwardToPeer answers a request about peer nodeID with that peer's answer to
+// /internal/nodes/{id}[/action]. Its VMs and drain state exist only there, so a
+// peer that cannot be asked is a 409, never this node's guess.
+func (c *drainCoordinator) forwardToPeer(w http.ResponseWriter, r *http.Request, nodeID, action string) {
+	var addr string
+	if c.vmManager != nil {
+		addr = c.vmManager.MigrationPeers()[nodeID]
+	}
+	if addr == "" {
+		writeJSONError(w, http.StatusNotFound, "node not found")
+		return
+	}
+	method, path, timeout := http.MethodGet, "/internal/nodes/"+url.PathEscape(nodeID), peerNodeStatusTimeout
+	if action != "" {
+		method, path, timeout = http.MethodPost, path+"/"+action, peerNodeActionTimeout
+		extendWriteDeadline(w, timeout)
+		// Its state may change: placement must ask it again.
+		defer peerCapacities.forget(nodeID)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, netutil.PeerURL(addr, path), nil)
+	if err != nil {
+		writeInternalError(w, "failed to build the node request", err)
+		return
+	}
+	if err := setNodeCredential(req, nodeID); err != nil {
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf("%v; manage node %q from its own API", err, nodeID))
+		return
+	}
+	var body []byte
+	resp, err := netutil.PeerHTTPClient().Do(req)
+	if err == nil {
+		defer resp.Body.Close()
+		body, err = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	}
+	if err != nil {
+		log.Printf("node %s maintenance request failed: %s", logSafe(nodeID), logSafe(err.Error()))
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf(
+			"node %q did not answer; its VMs and maintenance state are recorded on it, so retry when it is reachable", nodeID))
+		return
+	}
+	switch status := resp.StatusCode; {
+	case status/100 == 2:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write(body)
+	case status == http.StatusForbidden:
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf("node %q refused this node's peer credential", nodeID))
+	case status == http.StatusNotFound:
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf("node %q does not serve remote maintenance; upgrade it or use its own API", nodeID))
+	default:
+		var answer struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(body, &answer)
+		message := sanitizePeerText(answer.Error)
+		if message == "" {
+			message = fmt.Sprintf("node %q answered %d", nodeID, status)
+		}
+		if status >= http.StatusInternalServerError && status != http.StatusServiceUnavailable {
+			status = http.StatusBadGateway
+		}
+		writeJSONError(w, status, message)
+	}
+}
+
+// serveStatus answers this node's drain state and VM count.
+func (c *drainCoordinator) serveStatus(w http.ResponseWriter) {
+	nodeID := selfNodeID()
+	state, err := nodeDrainState(c.db, nodeID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to query node drain state")
+		return
+	}
+	vms, err := c.nodeVMs(nodeID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to count node VMs")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"node_id":      nodeID,
+		"drain_state":  state,
+		"vm_count":     len(vms),
+		"jobs_running": runningJobs(vms),
+	})
+}
+
+// serveDrain starts draining this node.
+func (c *drainCoordinator) serveDrain(w http.ResponseWriter) {
+	nodeID := selfNodeID()
+	state, err := nodeDrainState(c.db, nodeID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to query node drain state")
+		return
+	}
+	if state == nodeDrainDraining {
+		writeJSONError(w, http.StatusConflict, "node is already draining")
+		return
+	}
+	jobStartMu.Lock()
+	err = setNodeDrainState(c.db, nodeID, nodeDrainDraining)
+	jobStartMu.Unlock()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to mark node draining")
+		return
+	}
+
+	vms, err := c.nodeVMs(nodeID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to list node VMs")
+		return
+	}
+	// Running and stopped guests move; running jobs are waited for.
+	jobs := runningJobs(vms)
+	guests := slices.DeleteFunc(vms, func(vm drainVM) bool {
+		return vm.Job || (vm.State != "running" && vm.State != "stopped")
+	})
+	if len(guests) == 0 && jobs == 0 {
+		// Nothing to move or wait for: the drain is already finished.
+		if _, err := casNodeDrainState(c.db, sqlFinishNodeDrain, nodeID); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to mark node drained")
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]interface{}{
+			"node_id":         nodeID,
+			"drain_state":     nodeDrainDrained,
+			"migration_ids":   []string{},
+			"vms_total":       0,
+			"vms_queued":      0,
+			"vms_unplaced":    0,
+			"vms_duplicating": 0,
+			"jobs_running":    0,
+		})
+		return
+	}
+
+	var assignments []drainAssignment
+	var unplaced []drainVM
+	if len(guests) > 0 {
+		assignments, unplaced = planDrain(guests, c.candidates(nodeID))
 		if len(assignments) == 0 {
 			// No peer could take ANY VM: the drain fails; roll the state back
 			// so the node is not stuck 'draining' forever and a retry is legal.
-			_ = setNodeDrainState(db, nodeID, nodeDrainActive)
+			_ = setNodeDrainState(c.db, nodeID, state)
 			writeJSONError(w, http.StatusServiceUnavailable,
-				fmt.Sprintf("drain failed: no peer had capacity for any of the %d VMs on this node (peers of a different CPU architecture are excluded: live migration is same-architecture only)", len(vms)))
+				fmt.Sprintf("drain failed: no peer had capacity for any of the %d VMs on this node (peers in maintenance are excluded, as are peers of a different CPU architecture: live migration is same-architecture only)", len(guests)))
 			return
 		}
+	}
 
-		migrationIDs := make([]string, 0, len(assignments))
-		duplicates := 0
-		for _, a := range assignments {
-			id, qerr := coord.queueDrainTransfer(a.VM, a.TargetNode)
-			if qerr == errDrainDuplicate {
-				duplicates++
-				continue
-			}
-			if qerr != nil {
-				log.Printf("drain %s: failed to queue vm %s -> %s: %v", nodeID, a.VM.ID, a.TargetNode, qerr)
-				unplaced = append(unplaced, a.VM)
-				continue
-			}
-			migrationIDs = append(migrationIDs, id)
+	migrationIDs := make([]string, 0, len(assignments))
+	duplicates := 0
+	for _, a := range assignments {
+		id, qerr := c.queueDrainTransfer(a.VM, a.TargetNode)
+		if qerr == errDrainDuplicate {
+			duplicates++
+			continue
 		}
-
-		// Unplaced VMs are parked in 'migrating' (not an error for the drain):
-		// the watcher keeps them visible until they leave.
-		for _, vm := range unplaced {
-			if err := markVMMigrating(db, vm.ID); err != nil {
-				// Honest failure: the marker could not be persisted, so the
-				// watcher (which counts 'migrating' rows too) would finish the
-				// drain while this VM still sits on the node. Fail instead.
-				_ = setNodeDrainState(db, nodeID, nodeDrainActive)
-				writeJSONError(w, http.StatusInternalServerError,
-					fmt.Sprintf("failed to mark unplaced vm %s migrating; drain aborted", vm.ID))
-				return
-			}
+		if qerr != nil {
+			log.Printf("drain %s: failed to queue vm %s -> %s: %v", logSafe(nodeID), a.VM.ID, a.TargetNode, qerr)
+			unplaced = append(unplaced, a.VM)
+			continue
 		}
+		migrationIDs = append(migrationIDs, id)
+	}
 
-		// Background ctx, not r.Context(): the request-scoped context is
-		// canceled when this handler returns, which would kill the watcher.
-		go coord.watch(context.Background(), nodeID)
+	// Unplaced VMs are parked in 'migrating' (not an error for the drain):
+	// the watcher keeps them visible until they leave.
+	for _, vm := range unplaced {
+		if err := markVMMigrating(c.db, vm.ID); err != nil {
+			// Honest failure: the marker could not be persisted, so the
+			// watcher (which counts 'migrating' rows too) would finish the
+			// drain while this VM still sits on the node. Fail instead.
+			_ = setNodeDrainState(c.db, nodeID, state)
+			writeJSONError(w, http.StatusInternalServerError,
+				fmt.Sprintf("failed to mark unplaced vm %s migrating; drain aborted", vm.ID))
+			return
+		}
+	}
 
-		writeJSON(w, http.StatusAccepted, map[string]interface{}{
-			"node_id":         nodeID,
-			"drain_state":     nodeDrainDraining,
-			"migration_ids":   migrationIDs,
-			"vms_total":       len(vms),
-			"vms_queued":      len(migrationIDs),
-			"vms_unplaced":    len(unplaced),
-			"vms_duplicating": duplicates,
-		})
-	}).Methods(http.MethodPost)
+	// Background ctx, not the request's: it is canceled when the handler
+	// returns, which would kill the watcher.
+	go c.watch(context.Background(), nodeID)
+
+	writeJSON(w, http.StatusAccepted, map[string]interface{}{
+		"node_id":         nodeID,
+		"drain_state":     nodeDrainDraining,
+		"migration_ids":   migrationIDs,
+		"vms_total":       len(guests),
+		"vms_queued":      len(migrationIDs),
+		"vms_unplaced":    len(unplaced),
+		"vms_duplicating": duplicates,
+		"jobs_running":    jobs,
+	})
+}
+
+// serveActivate returns this node to service.
+func (c *drainCoordinator) serveActivate(w http.ResponseWriter) {
+	nodeID := selfNodeID()
+	activated, err := casNodeDrainState(c.db, sqlActivateNode, nodeID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to return node to service")
+		return
+	}
+	if !activated {
+		writeJSONError(w, http.StatusConflict, "node is not draining or drained")
+		return
+	}
+	cancelled, restored := c.abandonDrain(nodeID)
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"node_id":              nodeID,
+		"drain_state":          nodeDrainActive,
+		"migrations_cancelled": cancelled,
+		"vms_restored":         restored,
+	})
+}
+
+// abandonDrain undoes what a drain of this node left behind: its queued moves
+// are cancelled (a running one finishes) and VMs it parked as 'migrating' get
+// their live state back.
+func (c *drainCoordinator) abandonDrain(nodeID string) (cancelled, restored int) {
+	store := c.transferStoreFor()
+	reason := drainTransferReason(nodeID)
+	cancelled = store.cancelQueued(func(t *fabricTransfer) bool { return t.Decision.Reason == reason },
+		"cancelled: the node was returned to service")
+	restored, err := restoreParkedVMs(c.db, c.vmManager, store, nodeID)
+	if err != nil {
+		log.Printf("activate %s: restore parked VMs: %v", logSafe(nodeID), err)
+	}
+	return cancelled, restored
+}
+
+// restoreParkedVMs gives every VM of nodeID that is marked 'migrating' while no
+// transfer moves it the state the manager holds for it.
+func restoreParkedVMs(db *sql.DB, vmManager *core_vm.VMManager, store *transferStore, nodeID string) (int, error) {
+	rows, err := db.Query(`SELECT id FROM vms WHERE node_id = $1 AND state = 'migrating'`, nodeID)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	restored := 0
+	for _, id := range ids {
+		state := parkedVMState(vmManager, id)
+		if state == "migrating" || transferInFlightFor(store, id) {
+			continue
+		}
+		if _, err := db.Exec(`UPDATE vms SET state = $2, updated_at = NOW() WHERE id = $1 AND state = 'migrating'`,
+			id, state); err != nil {
+			return restored, err
+		}
+		restored++
+	}
+	return restored, nil
+}
+
+// parkedVMState is the manager's state of a parked VM in the vm_state enum.
+func parkedVMState(vmManager *core_vm.VMManager, id string) string {
+	switch state := liveVMState(vmManager, id, "stopped"); core_vm.State(state) {
+	case core_vm.StateRunning, core_vm.StatePaused, core_vm.StateMigrating:
+		return state
+	case core_vm.StateFailed:
+		return "error"
+	default:
+		return "stopped"
+	}
 }
 
 // sqlMarkVMMigrating flags a drained VM's row while its transfer runs.

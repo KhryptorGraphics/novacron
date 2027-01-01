@@ -360,8 +360,9 @@ func TestRealtimeBridgeAlertsOnTriggeredScaling(t *testing.T) {
 	newRealtimeEventBridge(ws, logger).subscribe(ctx, bus)
 
 	scaler := autoscaling.NewDefaultAutoScaler(logger, bus)
+	replicas := 2
 	if err := scaler.SetMetricsSource(func() (*autoscaling.MetricsData, error) {
-		return &autoscaling.MetricsData{Timestamp: time.Now(), TargetID: "host", TargetType: "node", CPUUsage: 0.95, MemoryUsage: 0.5, ActiveVMs: 2}, nil
+		return &autoscaling.MetricsData{Timestamp: time.Now(), TargetID: "host", TargetType: "node", CPUUsage: 0.95, MemoryUsage: 0.5, ActiveVMs: replicas}, nil
 	}); err != nil {
 		t.Fatalf("SetMetricsSource: %v", err)
 	}
@@ -372,6 +373,17 @@ func TestRealtimeBridgeAlertsOnTriggeredScaling(t *testing.T) {
 	if err != nil || decision.Action != autoscaling.ScalingActionScaleUp {
 		t.Fatalf("decision = %+v, %v; want scale_up", decision, err)
 	}
-	want := "Scaling scale_up: scale-alert-target -> " + strconv.Itoa(decision.TargetScale)
+	want := "Scaling recommended (scale_up): scale-alert-target -> " + strconv.Itoa(decision.TargetScale)
 	pollUntil(t, func() bool { return hasRecentAlert(want) }, "no alert "+want)
+
+	// A source that counts no replicas, like the host's, gives the direction only.
+	replicas = 0
+	if err := scaler.AddTarget(&autoscaling.AutoScalerTarget{ID: "scale-uncounted-target", Type: "vm", Enabled: true}); err != nil {
+		t.Fatalf("AddTarget: %v", err)
+	}
+	if _, err := scaler.GetScalingDecision("scale-uncounted-target"); err != nil {
+		t.Fatalf("decision: %v", err)
+	}
+	directionOnly := "Scaling recommended (scale_up): scale-uncounted-target"
+	pollUntil(t, func() bool { return hasRecentAlert(directionOnly) }, "no alert "+directionOnly)
 }

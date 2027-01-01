@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,25 @@ import (
 	"github.com/gorilla/mux"
 	core_vm "github.com/khryptorgraphics/novacron/backend/core/vm"
 )
+
+// expectDrainState queues the read of nodeID's drain state every path that
+// puts work on a node makes; "" answers with no row (in service).
+func expectDrainState(mock sqlmock.Sqlmock, nodeID, state string) {
+	rows := sqlmock.NewRows([]string{"drain_state"})
+	if state != "" {
+		rows.AddRow(state)
+	}
+	mock.ExpectQuery("SELECT drain_state FROM cluster_nodes").WithArgs(nodeID).WillReturnRows(rows)
+}
+
+// expectNodeVMs answers the node's VM listing with one VM per state.
+func expectNodeVMs(mock sqlmock.Sqlmock, nodeID string, states ...string) {
+	rows := sqlmock.NewRows([]string{"id", "memory_mb", "state"})
+	for i, state := range states {
+		rows.AddRow(fmt.Sprintf("vm-%d", i), 256, state)
+	}
+	mock.ExpectQuery("SELECT id, memory_mb, state FROM vms").WithArgs(nodeID).WillReturnRows(rows)
+}
 
 // nodeAdminRequest builds a request carrying the admin role requireAuth would
 // have put in the context; the node routes are admin-only.
@@ -37,6 +57,7 @@ func TestNodeAdminRoutesRequireAdmin(t *testing.T) {
 		for _, tc := range []struct{ method, path string }{
 			{http.MethodGet, "/nodes/node-a"},
 			{http.MethodPost, "/nodes/node-a/drain"},
+			{http.MethodPost, "/nodes/node-a/activate"},
 		} {
 			req := httptest.NewRequest(tc.method, tc.path, nil)
 			if role != "" {
@@ -120,6 +141,7 @@ func TestNodeDrainHandlerQueuesMigrationsAndFinishesDrained(t *testing.T) {
 	defer manager.Stop()
 
 	const nodeID = "node-a"
+	t.Setenv("NOVACRON_NODE_ID", nodeID)
 	const peerID = "node-b"
 	const vmID = "vm-drain-1"
 	seedManagerVM(t, manager, vmID)
@@ -145,10 +167,7 @@ func TestNodeDrainHandlerQueuesMigrationsAndFinishesDrained(t *testing.T) {
 	router := mux.NewRouter()
 	registerNodeAdminRoutesWithCoordinator(router, coord)
 
-	// Known node -> not yet draining.
-	mock.ExpectQuery("SELECT EXISTS").
-		WithArgs(nodeID).
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+	// This node, not yet draining.
 	mock.ExpectQuery("SELECT drain_state FROM cluster_nodes").
 		WithArgs(nodeID).
 		WillReturnRows(sqlmock.NewRows([]string{"drain_state"})) // no row: active
@@ -192,12 +211,10 @@ func TestNodeDrainHandlerQueuesMigrationsAndFinishesDrained(t *testing.T) {
 
 	// Completion check: no drainable (or parked 'migrating') VMs remain ->
 	// the transition finishes on the 'drained' string.
-	mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM vms").
+	expectNodeVMs(mock, nodeID)
+	mock.ExpectExec("UPDATE cluster_nodes SET drain_state = 'drained'").
 		WithArgs(nodeID).
-		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
-	mock.ExpectExec("INSERT INTO cluster_nodes").
-		WithArgs(nodeID, nodeDrainDrained).
-		WillReturnResult(sqlmock.NewResult(1, 1))
+		WillReturnResult(sqlmock.NewResult(0, 1))
 	done, err := coord.settle(nodeID)
 	if err != nil {
 		t.Fatalf("settle: %v", err)
@@ -213,6 +230,7 @@ func TestNodeDrainHandlerQueuesMigrationsAndFinishesDrained(t *testing.T) {
 // TestNodeDrainHandlerConflictAndNotFound pins the two error paths: draining
 // again while a drain is in flight is 409, an unknown node id is 404.
 func TestNodeDrainHandlerConflictAndNotFound(t *testing.T) {
+	t.Setenv("NOVACRON_NODE_ID", "node-a")
 	db, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatalf("sqlmock: %v", err)
@@ -227,10 +245,7 @@ func TestNodeDrainHandlerConflictAndNotFound(t *testing.T) {
 	router := mux.NewRouter()
 	registerNodeAdminRoutesWithCoordinator(router, coord)
 
-	// Duplicate drain: known node already draining -> 409.
-	mock.ExpectQuery("SELECT EXISTS").
-		WithArgs("node-a").
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+	// Duplicate drain: this node is already draining -> 409.
 	mock.ExpectQuery("SELECT drain_state FROM cluster_nodes").
 		WithArgs("node-a").
 		WillReturnRows(sqlmock.NewRows([]string{"drain_state"}).AddRow(nodeDrainDraining))
@@ -240,10 +255,7 @@ func TestNodeDrainHandlerConflictAndNotFound(t *testing.T) {
 		t.Fatalf("duplicate drain: expected 409, got %d (%s)", rec.Code, rec.Body.String())
 	}
 
-	// Unknown node: 404 before anything else.
-	mock.ExpectQuery("SELECT EXISTS").
-		WithArgs("ghost-node").
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+	// Neither this node nor a registered peer: 404 without reading anything.
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, nodeAdminRequest(http.MethodPost, "/nodes/ghost-node/drain"))
 	if rec.Code != http.StatusNotFound {
@@ -257,6 +269,7 @@ func TestNodeDrainHandlerConflictAndNotFound(t *testing.T) {
 // TestNodeGetReportsDrainStateAndVMCount covers GET /nodes/{id}: drain_state
 // plus the live vm_count, 404 for unknown ids.
 func TestNodeGetReportsDrainStateAndVMCount(t *testing.T) {
+	t.Setenv("NOVACRON_NODE_ID", "node-a")
 	db, mock, err := sqlmock.New()
 	if err != nil {
 		t.Fatalf("sqlmock: %v", err)
@@ -270,15 +283,10 @@ func TestNodeGetReportsDrainStateAndVMCount(t *testing.T) {
 	router := mux.NewRouter()
 	registerNodeAdminRoutesWithCoordinator(router, coord)
 
-	mock.ExpectQuery("SELECT EXISTS").
-		WithArgs("node-a").
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 	mock.ExpectQuery("SELECT drain_state FROM cluster_nodes").
 		WithArgs("node-a").
 		WillReturnRows(sqlmock.NewRows([]string{"drain_state"}).AddRow(nodeDrainDraining))
-	mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM vms").
-		WithArgs("node-a").
-		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(3))
+	expectNodeVMs(mock, "node-a", "running", "stopped", "paused")
 
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, nodeAdminRequest(http.MethodGet, "/nodes/node-a"))
@@ -293,9 +301,6 @@ func TestNodeGetReportsDrainStateAndVMCount(t *testing.T) {
 	}
 
 	// Unknown node id -> 404.
-	mock.ExpectQuery("SELECT EXISTS").
-		WithArgs("ghost-node").
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	rec = httptest.NewRecorder()
 	router.ServeHTTP(rec, nodeAdminRequest(http.MethodGet, "/nodes/ghost-node"))
 	if rec.Code != http.StatusNotFound {

@@ -2,12 +2,17 @@ package placement
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
 	"github.com/sirupsen/logrus"
 )
+
+// ErrUnsupportedStrategy reports a placement strategy the engine cannot apply.
+var ErrUnsupportedStrategy = errors.New("unsupported placement strategy")
 
 // PlacementEngine defines the interface for VM placement decisions
 type PlacementEngine interface {
@@ -83,15 +88,15 @@ const (
 	PreferenceTypeGPUOptimized  PreferenceType = "gpu_optimized"
 )
 
-// PlacementStrategy defines the overall placement strategy
+// PlacementStrategy says which of the nodes that fit a VM should get it
 type PlacementStrategy string
 
 const (
-	StrategyBalanced     PlacementStrategy = "balanced"
+	// StrategyBalanced spreads: it prefers the node with the most room left.
+	StrategyBalanced PlacementStrategy = "balanced"
+	// StrategyConsolidated packs: it prefers the fullest node that still fits,
+	// up to 80% utilization.
 	StrategyConsolidated PlacementStrategy = "consolidated"
-	StrategyPerformance  PlacementStrategy = "performance"
-	StrategyEfficiency   PlacementStrategy = "efficiency"
-	StrategyCostOptimized PlacementStrategy = "cost_optimized"
 )
 
 // PlacementDecision represents the result of a placement decision
@@ -204,11 +209,22 @@ const (
 	AlgorithmHeuristic      PlacementAlgorithm = "heuristic"
 )
 
+// NodeSource lists the nodes a placement chooses from, with their current
+// capacity.
+type NodeSource func(ctx context.Context) ([]*Node, error)
+
 // DefaultPlacementEngine implements the PlacementEngine interface
 type DefaultPlacementEngine struct {
 	algorithm PlacementAlgorithm
 	logger    *logrus.Logger
 	scorers   map[PlacementAlgorithm]NodeScorer
+	nodes     NodeSource
+}
+
+// SetNodeSource sets where PlaceVM gets its candidate nodes. Call it before the
+// engine is used: without a source the engine places nothing.
+func (e *DefaultPlacementEngine) SetNodeSource(source NodeSource) {
+	e.nodes = source
 }
 
 // NodeScorer defines the interface for scoring nodes
@@ -238,9 +254,14 @@ func (e *DefaultPlacementEngine) PlaceVM(ctx context.Context, request *Placement
 		return nil, fmt.Errorf("placement request is nil")
 	}
 
+	algorithm, err := e.algorithmFor(request.Strategy)
+	if err != nil {
+		return nil, err
+	}
+
 	e.logger.WithFields(logrus.Fields{
 		"vm_id":     request.VMID,
-		"algorithm": e.algorithm,
+		"algorithm": algorithm,
 		"strategy":  request.Strategy,
 	}).Info("Evaluating VM placement")
 
@@ -249,7 +270,6 @@ func (e *DefaultPlacementEngine) PlaceVM(ctx context.Context, request *Placement
 		return nil, fmt.Errorf("constraint validation failed: %w", err)
 	}
 
-	// Get available nodes (this would normally come from node manager)
 	nodes, err := e.getAvailableNodes(ctx, request)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get available nodes: %w", err)
@@ -259,7 +279,7 @@ func (e *DefaultPlacementEngine) PlaceVM(ctx context.Context, request *Placement
 		return nil, fmt.Errorf("no available nodes found")
 	}
 
-	// Score nodes using the current algorithm
+	// Score nodes as the request's strategy says
 	scores, err := e.EvaluateNodes(ctx, request, nodes)
 	if err != nil {
 		return nil, fmt.Errorf("failed to evaluate nodes: %w", err)
@@ -308,7 +328,7 @@ func (e *DefaultPlacementEngine) PlaceVM(ctx context.Context, request *Placement
 		Alternatives: alternatives,
 		Timestamp:    time.Now(),
 		Metadata: map[string]interface{}{
-			"algorithm":      e.algorithm,
+			"algorithm":      algorithm,
 			"strategy":       request.Strategy,
 			"nodes_evaluated": len(nodes),
 			"feasible_nodes": len(feasibleScores),
@@ -327,12 +347,31 @@ func (e *DefaultPlacementEngine) PlaceVM(ctx context.Context, request *Placement
 
 // EvaluateNodes implements PlacementEngine interface
 func (e *DefaultPlacementEngine) EvaluateNodes(ctx context.Context, request *PlacementRequest, nodes []*Node) ([]*NodeScore, error) {
-	scorer, exists := e.scorers[e.algorithm]
+	algorithm, err := e.algorithmFor(request.Strategy)
+	if err != nil {
+		return nil, err
+	}
+	scorer, exists := e.scorers[algorithm]
 	if !exists {
-		return nil, fmt.Errorf("no scorer found for algorithm: %s", e.algorithm)
+		return nil, fmt.Errorf("no scorer found for algorithm: %s", algorithm)
 	}
 
 	return scorer.ScoreNodes(ctx, request, nodes)
+}
+
+// algorithmFor is the algorithm a strategy names. A request without a strategy
+// gets the engine's algorithm.
+func (e *DefaultPlacementEngine) algorithmFor(strategy PlacementStrategy) (PlacementAlgorithm, error) {
+	switch strategy {
+	case "":
+		return e.algorithm, nil
+	case StrategyBalanced:
+		return AlgorithmLoadBalancing, nil
+	case StrategyConsolidated:
+		return AlgorithmBinPacking, nil
+	default:
+		return "", fmt.Errorf("%w %q: use %q or %q", ErrUnsupportedStrategy, strategy, StrategyBalanced, StrategyConsolidated)
+	}
 }
 
 // GetAlgorithm implements PlacementEngine interface
@@ -378,56 +417,22 @@ func (e *DefaultPlacementEngine) validateConstraint(constraint Constraint) error
 	return nil
 }
 
-// getAvailableNodes retrieves available nodes (mock implementation)
+// getAvailableNodes lists the source's nodes that the request does not exclude.
 func (e *DefaultPlacementEngine) getAvailableNodes(ctx context.Context, request *PlacementRequest) ([]*Node, error) {
-	// In a real implementation, this would query the node manager
-	// For now, return mock nodes for testing
-	return []*Node{
-		{
-			ID:     "node-1",
-			Name:   "Node 1",
-			Region: "us-east-1",
-			Zone:   "us-east-1a",
-			Capacity: NodeCapacity{
-				CPU:         16,
-				Memory:      32768,
-				Storage:     1000,
-				NetworkMbps: 10000,
-			},
-			Available: NodeCapacity{
-				CPU:         12,
-				Memory:      24576,
-				Storage:     800,
-				NetworkMbps: 8000,
-			},
-			State:       NodeStateReady,
-			Health:      0.95,
-			Cost:        0.10,
-			LastUpdated: time.Now(),
-		},
-		{
-			ID:     "node-2",
-			Name:   "Node 2",
-			Region: "us-east-1",
-			Zone:   "us-east-1b",
-			Capacity: NodeCapacity{
-				CPU:         32,
-				Memory:      65536,
-				Storage:     2000,
-				NetworkMbps: 20000,
-			},
-			Available: NodeCapacity{
-				CPU:         28,
-				Memory:      49152,
-				Storage:     1500,
-				NetworkMbps: 15000,
-			},
-			State:       NodeStateReady,
-			Health:      0.98,
-			Cost:        0.20,
-			LastUpdated: time.Now(),
-		},
-	}, nil
+	if e.nodes == nil {
+		return nil, fmt.Errorf("no node source is configured")
+	}
+	nodes, err := e.nodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	available := make([]*Node, 0, len(nodes))
+	for _, node := range nodes {
+		if !slices.Contains(request.ExcludeNodes, node.ID) {
+			available = append(available, node)
+		}
+	}
+	return available, nil
 }
 
 // calculateConfidence calculates confidence in the placement decision

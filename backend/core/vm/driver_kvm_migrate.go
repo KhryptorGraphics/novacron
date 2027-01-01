@@ -157,6 +157,11 @@ func (d *KVMDriverEnhanced) StartIncomingWithDisk(ctx context.Context, destID, d
 		return "", fmt.Errorf("failed to create dest dir: %w", err)
 	}
 
+	// Record a disk outside destDir so a restart of this node can reload the VM.
+	config.DiskPath = ""
+	if diskPath != filepath.Join(destDir, "disk.qcow2") {
+		config.DiskPath = diskPath
+	}
 	dest := &KVMVMInfo{
 		ID:           destID,
 		Config:       config,
@@ -648,6 +653,10 @@ func (d *KVMDriverEnhanced) StartIncomingBlock(ctx context.Context, destID, dest
 		return "", "", err
 	}
 
+	config.DiskPath = ""
+	if destDisk != filepath.Join(destDir, "disk.qcow2") {
+		config.DiskPath = destDisk
+	}
 	dest := &KVMVMInfo{
 		ID:          destID,
 		Config:      config,

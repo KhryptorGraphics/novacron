@@ -622,6 +622,89 @@ func resolveCatalogNetworkForOrg(ctx context.Context, db *sql.DB, networkID, org
 	return id.String(), nil
 }
 
+// VM interface records (network_interfaces; routes in registerSecureAPIRoutes)
+// are bookkeeping: writing one changes nothing on the host or in the guest,
+// whose NIC is chosen when the VM is created (vms.network_id). A record names a
+// catalog network by storing its bridge name.
+
+// sqlVMInterfaces selects the records of VM $1 in the column order
+// scanVMInterface reads. The network is matched on the stored bridge name;
+// records written before that stored the network id instead.
+const sqlVMInterfaces = `
+	SELECT ni.id, ni.vm_id, ni.name, ni.mac_address, ni.ip_address, n.id::text, COALESCE(n.bridge, ni.bridge_name), ni.created_at
+	FROM network_interfaces ni
+	LEFT JOIN networks n ON ni.bridge_name IN (n.bridge, n.id::text)
+	WHERE ni.vm_id::text = $1`
+
+// sqlInterfaceNetworkBridge resolves network $2 for a record of VM $1 under
+// the VM-create rule: the network is the VM organization's own or a shared
+// one. No row: no such VM. A NULL bridge: no usable network.
+const sqlInterfaceNetworkBridge = `
+	SELECT n.bridge FROM vms v
+	LEFT JOIN networks n ON n.id = $2 AND (n.shared OR n.organization_id = v.organization_id)
+	WHERE v.id::text = $1`
+
+type vmInterface struct {
+	ID, Name                         string
+	VMID, MAC, IP, NetworkID, Bridge sql.NullString
+	CreatedAt                        time.Time
+}
+
+func scanVMInterface(row rowScanner) (vmInterface, error) {
+	var i vmInterface
+	err := row.Scan(&i.ID, &i.VMID, &i.Name, &i.MAC, &i.IP, &i.NetworkID, &i.Bridge, &i.CreatedAt)
+	return i, err
+}
+
+func (i vmInterface) JSON() map[string]interface{} {
+	created := i.CreatedAt.Format(time.RFC3339)
+	return map[string]interface{}{
+		"id":          i.ID,
+		"vm_id":       nullableString(i.VMID),
+		"name":        i.Name,
+		"mac_address": nullableString(i.MAC),
+		"ip_address":  nullableString(i.IP),
+		"network_id":  nullableString(i.NetworkID),
+		"bridge_name": nullableString(i.Bridge),
+		"status":      "recorded",
+		"created_at":  created,
+		"updated_at":  created,
+	}
+}
+
+// resolveInterfaceNetwork returns the catalog network id and bridge a record
+// write of vmID names; both are invalid when networkID is empty. It fails with
+// errUnknownNetwork, sql.ErrNoRows (no such VM) or a lookup error.
+func resolveInterfaceNetwork(ctx context.Context, db *sql.DB, vmID, networkID string) (id, bridge sql.NullString, err error) {
+	if networkID = strings.TrimSpace(networkID); networkID == "" {
+		return id, bridge, nil
+	}
+	parsed, err := uuid.Parse(networkID)
+	if err != nil {
+		return id, bridge, fmt.Errorf("%w: %q is not a network id", errUnknownNetwork, networkID)
+	}
+	id = sql.NullString{String: parsed.String(), Valid: true}
+	if err := db.QueryRowContext(ctx, sqlInterfaceNetworkBridge, vmID, id.String).Scan(&bridge); err != nil {
+		return id, bridge, err
+	}
+	if !bridge.Valid {
+		return id, bridge, fmt.Errorf("%w: no network %s on this node", errUnknownNetwork, id.String)
+	}
+	return id, bridge, nil
+}
+
+// writeInterfaceNetworkError answers a resolveInterfaceNetwork failure.
+func writeInterfaceNetworkError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errUnknownNetwork):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, sql.ErrNoRows):
+		writeJSONError(w, http.StatusNotFound, "vm not found")
+	default:
+		writeInternalError(w, "failed to look up network_id", err)
+	}
+}
+
 func pgErrorCode(err error) string {
 	var pqErr *pq.Error
 	if errors.As(err, &pqErr) {

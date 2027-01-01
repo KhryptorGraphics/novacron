@@ -206,6 +206,14 @@ func run() int {
 	loops.Go(func() { clusterHeartbeatLoop(fabricCtx, db, vmManager, newPeerLiveness(services.eventBus)) })
 	loops.Go(func() { startVCPUMeter(fabricCtx, db, vmManager) })
 	loops.Go(func() { startHostAlerts(fabricCtx, services.websocketHandler, vmBasePath(cfg)) })
+	loops.Go(func() { runAuditRetention(fabricCtx, db) })
+
+	// A scan still marked running belongs to a process that is gone.
+	if failed, err := services.securityHandlers.FailInterruptedScans(fabricCtx); err != nil {
+		appLogger.Warn("Failed to close interrupted security scans", "error", err)
+	} else if failed > 0 {
+		appLogger.Info("Marked interrupted security scans failed", "count", failed)
+	}
 
 	// Prometheus: DB pool stats join the default registry; /metrics is served
 	// only on the separate NOVACRON_METRICS_ADDR listener (server_metrics.go).
@@ -362,7 +370,7 @@ func buildCanonicalRouter(cfg *config.Config, db *sql.DB, authManager *auth.Simp
 
 	// Node lifecycle (drain): per-node detail + POST drain, which moves every
 	// drainable VM off the node through the transfer machinery above.
-	registerNodeAdminRoutes(apiRouter, db, vmManager, vmBasePath(cfg))
+	registerNodeAdminRoutes(router, apiRouter, db, vmManager, vmBasePath(cfg))
 
 	// Usage-metered billing read API (PR-1): measured egress, migrations, job
 	// seconds, vCPU-seconds per org; metering data comes from the fabric and
@@ -569,9 +577,10 @@ func initDatabase(cfg *config.Config) (*sql.DB, error) {
 // added networks.organization_id/shared that networks.go selects, 000025
 // added user_two_factor.last_step (TOTP replay guard read at login), 000026
 // the vms(organization_id, created_at) index and 000027 the active-offers
-// browse index. Always the latest migration
-// (TestRequiredSchemaVersionIsLatestMigration).
-const requiredSchemaVersion = 27
+// browse index, and 000028 turned users.role into TEXT referencing roles and
+// gave audit_logs the columns security audit events are stored in. Always the
+// latest migration (TestRequiredSchemaVersionIsLatestMigration).
+const requiredSchemaVersion = 28
 
 // sqlSchemaMigrationState reads golang-migrate's bookkeeping table
 // (database/migrate.go, postgres driver default table name).
@@ -786,14 +795,13 @@ func registerPublicRoutes(router *mux.Router, authManager *auth.SimpleAuthManage
 			writeJSONError(w, http.StatusServiceUnavailable, "registration unavailable")
 			return
 		}
-		// A tenant/organization in the request is ignored: every
+		// A tenant or organization id in the request is ignored: every
 		// self-registered account gets a new organization of its own.
 		var registerReq struct {
-			Username  string `json:"username"`
-			Email     string `json:"email"`
-			Password  string `json:"password"`
-			FirstName string `json:"firstName,omitempty"`
-			LastName  string `json:"lastName,omitempty"`
+			Username string `json:"username"`
+			Email    string `json:"email"`
+			Password string `json:"password"`
+			registrationProfile
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&registerReq); err != nil {
@@ -811,13 +819,12 @@ func registerPublicRoutes(router *mux.Router, authManager *auth.SimpleAuthManage
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-
-		username := strings.TrimSpace(registerReq.Username)
-		if username == "" {
-			username = defaultUsernameFromEmail(email)
+		if err := registerReq.normalize(); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
 		}
 
-		user, err := createSelfServiceAccount(r.Context(), db, username, email, password)
+		user, err := createSelfServiceAccount(r.Context(), db, strings.TrimSpace(registerReq.Username), email, password, registerReq.registrationProfile)
 		if errors.Is(err, errAccountExists) {
 			writeJSONError(w, http.StatusConflict, err.Error())
 			return
@@ -828,12 +835,6 @@ func registerPublicRoutes(router *mux.Router, authManager *auth.SimpleAuthManage
 		}
 
 		resp := frontendUser(user)
-		if registerReq.FirstName != "" {
-			resp["firstName"] = registerReq.FirstName
-		}
-		if registerReq.LastName != "" {
-			resp["lastName"] = registerReq.LastName
-		}
 		resp["organization_id"] = user.TenantID
 
 		writeJSON(w, http.StatusCreated, resp)
@@ -1312,10 +1313,9 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 			"memory_usage": memoryUsage,
 		})
 	}).Methods(http.MethodGet)
+	router.HandleFunc("/vms/{id}/metrics/history", vmMetricsHistoryHandler(db)).Methods(http.MethodGet)
 
-	router.HandleFunc("/monitoring/metrics", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, hostMetrics(storagePath))
-	}).Methods(http.MethodGet)
+	router.HandleFunc("/monitoring/metrics", monitoringMetricsHandler(db, storagePath)).Methods(http.MethodGet)
 
 	router.HandleFunc("/monitoring/vms", monitoringVMsHandler(db)).Methods(http.MethodGet)
 
@@ -1327,9 +1327,8 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 	// this function in buildCanonicalServer with the host provisioner.
 	// VM network interfaces: the canonical schema's network_interfaces table is
 	// the equivalent of the legacy vm_interfaces table (vm_id, name, mac_address,
-	// ip_address). A bridge/gateway can be attached per-interface; these rows
-	// are bookkeeping only and independent of the /networks catalog (a VM's
-	// catalog attachment is vms.network_id, chosen at create).
+	// ip_address). These rows are records only and change nothing in the guest;
+	// see sqlVMInterfaces (networks.go) for the catalog network they name.
 	router.HandleFunc("/vms/{vm_id}/interfaces", func(w http.ResponseWriter, r *http.Request) {
 		vmID := mux.Vars(r)["vm_id"]
 		_, _, visible := requireOrgScope(r.Context(), db, vmID)
@@ -1338,12 +1337,7 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 			return
 		}
 
-		rows, err := db.Query(`
-			SELECT id, vm_id, name, mac_address, ip_address, created_at
-			FROM network_interfaces
-			WHERE vm_id::text = $1
-			ORDER BY created_at DESC
-		`, vmID)
+		rows, err := db.QueryContext(r.Context(), sqlVMInterfaces+` ORDER BY ni.created_at DESC`, vmID)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "failed to query VM interfaces")
 			return
@@ -1352,29 +1346,16 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 
 		interfaces := make([]map[string]interface{}, 0)
 		for rows.Next() {
-			var id, name string
-			var currentVMID sql.NullString
-			var macAddress, ipAddress sql.NullString
-			var createdAt time.Time
-
-			if err := rows.Scan(&id, &currentVMID, &name, &macAddress, &ipAddress, &createdAt); err != nil {
-				continue
+			entry, err := scanVMInterface(rows)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "failed to read VM interfaces")
+				return
 			}
-
-			entry := map[string]interface{}{
-				"id":          id,
-				"vm_id":       nullableString(currentVMID),
-				"name":        name,
-				"mac_address": nullableString(macAddress),
-				"ip_address":  nullableString(ipAddress),
-				"status":      "attached",
-				"created_at":  createdAt.Format(time.RFC3339),
-				"updated_at":  createdAt.Format(time.RFC3339),
-			}
-			if r.URL.Query().Get("include") == "network" {
-				entry["network_id"] = nil
-			}
-			interfaces = append(interfaces, entry)
+			interfaces = append(interfaces, entry.JSON())
+		}
+		if err := rows.Err(); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to read VM interfaces")
+			return
 		}
 
 		writeJSON(w, http.StatusOK, interfaces)
@@ -1408,30 +1389,30 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 			return
 		}
 
-		var bridgeName interface{}
-		if createReq.NetworkID != "" {
-			bridgeName = createReq.NetworkID // repurposed: legacy network ids were bridge labels
+		networkID, bridge, err := resolveInterfaceNetwork(r.Context(), db, vmID, createReq.NetworkID)
+		if err != nil {
+			writeInterfaceNetworkError(w, err)
+			return
 		}
-		interfaceID := uuid.NewString()
+		entry := vmInterface{
+			ID:        uuid.NewString(),
+			Name:      createReq.Name,
+			VMID:      sql.NullString{String: vmID, Valid: true},
+			MAC:       sql.NullString{String: createReq.MACAddress, Valid: true},
+			IP:        sql.NullString{String: createReq.IPAddress, Valid: createReq.IPAddress != ""},
+			NetworkID: networkID,
+			Bridge:    bridge,
+			CreatedAt: time.Now().UTC(),
+		}
 		if _, err := db.Exec(`
 			INSERT INTO network_interfaces (id, vm_id, name, mac_address, ip_address, bridge_name, created_at)
 			VALUES ($1, $2, $3, $4, NULLIF($5, '')::inet, $6, NOW())
-		`, interfaceID, vmID, createReq.Name, createReq.MACAddress, createReq.IPAddress, bridgeName); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed to attach interface")
+		`, entry.ID, vmID, createReq.Name, createReq.MACAddress, createReq.IPAddress, bridge); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to record interface")
 			return
 		}
 
-		writeJSON(w, http.StatusCreated, map[string]interface{}{
-			"id":          interfaceID,
-			"vm_id":       vmID,
-			"network_id":  emptyStringToNil(createReq.NetworkID),
-			"name":        createReq.Name,
-			"mac_address": createReq.MACAddress,
-			"ip_address":  emptyStringToNil(createReq.IPAddress),
-			"status":      "attached",
-			"created_at":  time.Now().UTC().Format(time.RFC3339),
-			"updated_at":  time.Now().UTC().Format(time.RFC3339),
-		})
+		writeJSON(w, http.StatusCreated, entry.JSON())
 	}).Methods(http.MethodPost)
 
 	router.HandleFunc("/vms/{vm_id}/interfaces/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -1442,16 +1423,9 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 			return
 		}
 
-		var id, name string
-		var currentVMID, macAddress, ipAddress, bridgeName sql.NullString
-		var createdAt time.Time
-		err := db.QueryRow(`
-			SELECT id, vm_id, name, mac_address, ip_address, bridge_name, created_at
-			FROM network_interfaces
-			WHERE vm_id::text = $1 AND id = $2
-		`, vmID, interfaceID).Scan(&id, &currentVMID, &name, &macAddress, &ipAddress, &bridgeName, &createdAt)
+		entry, err := scanVMInterface(db.QueryRowContext(r.Context(), sqlVMInterfaces+` AND ni.id = $2`, vmID, interfaceID))
 		if err != nil {
-			if err == sql.ErrNoRows {
+			if errors.Is(err, sql.ErrNoRows) {
 				writeJSONError(w, http.StatusNotFound, "vm interface not found")
 				return
 			}
@@ -1459,17 +1433,7 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 			return
 		}
 
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"id":          id,
-			"vm_id":       nullableString(currentVMID),
-			"network_id":  nullableString(bridgeName),
-			"name":        name,
-			"mac_address": nullableString(macAddress),
-			"ip_address":  nullableString(ipAddress),
-			"status":      "attached",
-			"created_at":  createdAt.Format(time.RFC3339),
-			"updated_at":  createdAt.Format(time.RFC3339),
-		})
+		writeJSON(w, http.StatusOK, entry.JSON())
 	}).Methods(http.MethodGet)
 
 	router.HandleFunc("/vms/{vm_id}/interfaces/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -1495,13 +1459,19 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 			return
 		}
 
+		_, bridge, err := resolveInterfaceNetwork(r.Context(), db, vmID, updateReq.NetworkID)
+		if err != nil {
+			writeInterfaceNetworkError(w, err)
+			return
+		}
+
 		result, err := db.Exec(`
 			UPDATE network_interfaces
 			SET name = COALESCE(NULLIF($3, ''), name),
 				ip_address = COALESCE(NULLIF($4, '')::inet, ip_address),
-				bridge_name = COALESCE(NULLIF($5, ''), bridge_name)
+				bridge_name = COALESCE($5, bridge_name)
 			WHERE vm_id::text = $1 AND id = $2
-		`, vmID, interfaceID, updateReq.Name, updateReq.IPAddress, updateReq.NetworkID)
+		`, vmID, interfaceID, updateReq.Name, updateReq.IPAddress, bridge)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "failed to update VM interface")
 			return
@@ -1513,14 +1483,12 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 			return
 		}
 
-		writeJSON(w, http.StatusOK, map[string]interface{}{
-			"id":         interfaceID,
-			"vm_id":      vmID,
-			"network_id": emptyStringToNil(updateReq.NetworkID),
-			"name":       updateReq.Name,
-			"ip_address": emptyStringToNil(updateReq.IPAddress),
-			"status":     "attached",
-		})
+		entry, err := scanVMInterface(db.QueryRowContext(r.Context(), sqlVMInterfaces+` AND ni.id = $2`, vmID, interfaceID))
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to query VM interface")
+			return
+		}
+		writeJSON(w, http.StatusOK, entry.JSON())
 	}).Methods(http.MethodPut)
 
 	router.HandleFunc("/vms/{vm_id}/interfaces/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -1536,7 +1504,7 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 
 		result, err := db.Exec(`DELETE FROM network_interfaces WHERE vm_id::text = $1 AND id = $2`, vmID, interfaceID)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "failed to detach VM interface")
+			writeJSONError(w, http.StatusInternalServerError, "failed to delete VM interface")
 			return
 		}
 
@@ -1549,7 +1517,7 @@ func registerSecureAPIRoutes(router *mux.Router, db *sql.DB, vmManager *core_vm.
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"id":     interfaceID,
 			"vm_id":  vmID,
-			"status": "detached",
+			"status": "deleted",
 		})
 	}).Methods(http.MethodDelete)
 }
@@ -1604,6 +1572,10 @@ func liveVMState(vmManager *core_vm.VMManager, vmID, dbState string) string {
 func vmActionStatus(err error) int {
 	if errors.Is(err, core_vm.ErrVMNotFound) {
 		return http.StatusNotFound
+	}
+	// A passthrough VM the node refuses to start (allowlist) or to migrate.
+	if errors.Is(err, core_vm.ErrPCIPassthrough) {
+		return http.StatusConflict
 	}
 	// core/vm reports a state the action does not allow as "VM <id> is in
 	// state <s>, cannot <action>" (the state can change between the
@@ -1728,7 +1700,7 @@ func registerVMPowerRoute(router *mux.Router, db *sql.DB, vmManager *core_vm.VMM
 
 		var err error
 		if action == "start" {
-			err = vmManager.StartVM(ctx, vmID)
+			err = startNodeVM(ctx, db, vmManager, vmID)
 			if err == nil && restartSupervisor != nil {
 				restartSupervisor.RecordStart(ctx, vmID) // declare to the supervisor: this VM runs now
 			}
@@ -1742,10 +1714,16 @@ func registerVMPowerRoute(router *mux.Router, db *sql.DB, vmManager *core_vm.VMM
 		} else if action == "resume" {
 			err = vmManager.ResumeVM(ctx, vmID)
 		} else if action == "restart" {
-			// Restart is implemented as stop then start
-			err = vmManager.StopVM(ctx, vmID)
+			// Restart is stop then start: a job that may not start again is
+			// not stopped either.
+			if isJob, _ := jobProcess(vmManager, vmID); isJob {
+				err = nodeInService(db, selfNodeID(), "")
+			}
 			if err == nil {
-				err = vmManager.StartVM(ctx, vmID)
+				err = vmManager.StopVM(ctx, vmID)
+			}
+			if err == nil {
+				err = startNodeVM(ctx, db, vmManager, vmID)
 				if err == nil && restartSupervisor != nil {
 					restartSupervisor.RecordStart(ctx, vmID)
 				}
@@ -1754,6 +1732,9 @@ func registerVMPowerRoute(router *mux.Router, db *sql.DB, vmManager *core_vm.VMM
 			err = fmt.Errorf("unsupported action: %s", action)
 		}
 		if err != nil {
+			if writeOutOfService(w, err) {
+				return
+			}
 			writeJSONError(w, vmActionStatus(err), fmt.Sprintf("failed to %s VM: %v", action, err))
 			return
 		}
@@ -1806,6 +1787,11 @@ func registerInternalMigrationRoutes(router *mux.Router, db *sql.DB, vmManager *
 		}
 		if vmManager == nil {
 			writeJSONError(w, http.StatusServiceUnavailable, "vm manager unavailable")
+			return
+		}
+		// A node in maintenance takes no inbound migrations, including ones a
+		// peer admitted before it heard of the drain.
+		if refuseOutOfService(w, db, selfNodeID(), "") {
 			return
 		}
 
@@ -2126,7 +2112,7 @@ func registerVMMigrateRoute(router *mux.Router, db *sql.DB, vmManager *core_vm.V
 	if vmManager != nil {
 		migrateVM = vmManager.MigrateVM
 	}
-	registerVMMigrateRouteConfirmed(router, db, migrateVM, newMigrationPreflight(vmManager), newMigratedDestConfirm(vmManager))
+	registerVMMigrateRouteConfirmed(router, db, migrateVM, newMigrationPreflight(db, vmManager), newMigratedDestConfirm(vmManager))
 }
 
 func registerVMMigrateRouteWithExecutor(router *mux.Router, db *sql.DB, migrateVM func(context.Context, string, string, map[string]string) error) {
@@ -2178,6 +2164,10 @@ func registerVMMigrateRouteConfirmed(router *mux.Router, db *sql.DB, migrateVM f
 		}
 		if req.URI != "" {
 			errMigrateURINotAccepted.write(w)
+			return
+		}
+		if refusal := checkMigrationType(req.MigrationType); refusal != nil {
+			refusal.write(w)
 			return
 		}
 
@@ -2282,11 +2272,10 @@ func reconcileVMState(db *sql.DB, vmBase string, manager *core_vm.VMManager) {
 
 	for _, rc := range recs {
 		alive := pidFileAlive(filepath.Join(vmBase, rc.id, "qemu.pid"), rc.id)
-		if alive {
-			// Repopulate the manager so post-restart control ops (stop/delete)
-			// route to the driver that re-adopted this qemu instead of 404ing.
-			adoptManagerVM(manager, vmBase, rc.id)
-		}
+		// Repopulate the manager: a live qemu is re-adopted, a stopped VM is
+		// reloaded from its directory. Without this every control op on this
+		// node's VMs 404s after a restart.
+		adoptManagerVM(manager, vmBase, rc.id, alive)
 		var actual string
 		switch {
 		case alive && rc.state != "running":
@@ -2358,13 +2347,11 @@ func reconcileOrphanedMigrationDests(db *sql.DB, vmBase string, manager *core_vm
 	}
 }
 
-// adoptManagerVM rebuilds an in-memory VM object from its persisted config.json
-// and registers it (state Running) with the manager, so that after an
-// api-server restart a stop/delete call finds the VM and routes to the driver
-// that re-adopted its live qemu. Without this the manager's in-memory map is
-// empty on a fresh process and control ops 404 even though the qemu is alive.
-// No-op if the manager already knows the VM or the config cannot be rebuilt.
-func adoptManagerVM(manager *core_vm.VMManager, vmBase, id string) {
+// adoptManagerVM rebuilds an in-memory VM from its persisted config.json and
+// restores it into the manager (running if its qemu is alive, else stopped), so
+// that after an api-server restart power and delete calls find the VM. No-op if
+// the manager already knows the VM; a config that cannot be rebuilt is logged.
+func adoptManagerVM(manager *core_vm.VMManager, vmBase, id string, running bool) {
 	if manager == nil {
 		return
 	}
@@ -2382,14 +2369,11 @@ func adoptManagerVM(manager *core_vm.VMManager, vmBase, id string) {
 		return
 	}
 	cfg.ID = id
-	vm, err := core_vm.NewVM(cfg)
-	if err != nil {
-		logger.Warn("VM re-adopt skipped: rebuild failed", "vm", id, "error", err)
+	if err := manager.Restore(cfg, running); err != nil {
+		logger.Warn("VM re-adopt failed", "vm", id, "running", running, "error", err)
 		return
 	}
-	vm.SetState(core_vm.StateRunning)
-	manager.AddVM(vm)
-	logger.Info("VM re-adopted into manager after restart", "vm", id)
+	logger.Info("VM restored into manager after restart", "vm", id, "running", running)
 }
 
 // pidFileAlive reports whether the pid recorded in path is a live process that
@@ -2416,9 +2400,12 @@ func pidFileAlive(path, vmID string) bool {
 }
 
 func initializeCanonicalServices(cfg *config.Config, db *sql.DB, authManager *auth.SimpleAuthManager, vmManager *core_vm.VMManager) (*canonicalServices, error) {
-	auditLogger := audit.NewSimpleAuditLogger()
+	// Security audit events persist in audit_logs, so they survive restarts.
+	auditLogger := audit.NewAuditLogger(audit.NewDatabaseAuditStorage(db), nil, nil)
 	twoFactorService := auth.NewTwoFactorService("NovaCron", twoFactorEncryptionKey(cfg, authManager), db)
-	securityHandlers := securityapi.NewSecurityHandlers(twoFactorService, auditLogger).WithRBACStore(securityapi.NewPostgresRBACStore(db))
+	securityHandlers := securityapi.NewSecurityHandlers(twoFactorService, auditLogger).
+		WithRBACStore(securityapi.NewPostgresRBACStore(db)).
+		WithScanHistory(db, selfNodeID())
 
 	volumeStore, err := storage.NewStorageManager(storage.StorageManagerConfig{
 		BasePath: filepath.Join(cfg.VM.StoragePath, "volumes"),
@@ -2455,6 +2442,7 @@ func initializeCanonicalServices(cfg *config.Config, db *sql.DB, authManager *au
 
 	// Create sub-components
 	placementEngine := placement.NewDefaultPlacementEngine(orchLogger)
+	placementEngine.SetNodeSource(fabricPlacementNodes(db, vmManager, vmBasePath(cfg)))
 	autoScaler := autoscaling.NewDefaultAutoScaler(orchLogger, eventBus)
 	if err := autoScaler.SetMetricsSource(func() (*autoscaling.MetricsData, error) {
 		return metricsDataFromHost(hostMetrics(vmBasePath(cfg)))
@@ -2544,7 +2532,7 @@ type canonicalAdminUser struct {
 	ID        string    `json:"id"` // canonical users.id is a uuid
 	Username  string    `json:"username"`
 	Email     string    `json:"email"`
-	Role      string    `json:"role"`   // canonical user_role enum: admin|operator|viewer
+	Role      string    `json:"role"`   // a roles.id (users.role references the roles catalog)
 	Status    string    `json:"status"` // canonical user_status enum
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -2582,11 +2570,11 @@ type canonicalAdminUpdateUserRequest struct {
 const (
 	sqlCountAdminUsers = `SELECT COUNT(*) FROM users
 		WHERE ($1::text IS NULL OR username ILIKE $1::text OR email ILIKE $1::text)
-		  AND ($2::user_role IS NULL OR role = $2::user_role)`
+		  AND ($2::text IS NULL OR role = $2::text)`
 	sqlListAdminUsers = `SELECT id, username, email, role, status, created_at, updated_at
 		FROM users
 		WHERE ($1::text IS NULL OR username ILIKE $1::text OR email ILIKE $1::text)
-		  AND ($2::user_role IS NULL OR role = $2::user_role)
+		  AND ($2::text IS NULL OR role = $2::text)
 		ORDER BY created_at DESC
 		LIMIT $3 OFFSET $4`
 	// sqlUpdateAdminUser sets each of username ($2), email ($3), role ($4)
@@ -2594,7 +2582,7 @@ const (
 	sqlUpdateAdminUser = `UPDATE users
 		SET username = COALESCE($2::text, username),
 		    email = COALESCE($3::text, email),
-		    role = COALESCE($4::user_role, role),
+		    role = COALESCE($4::text, role),
 		    status = COALESCE($5::user_status, status),
 		    updated_at = NOW()
 		WHERE id = $1
@@ -2610,15 +2598,7 @@ func listCanonicalAdminUsers(db *sql.DB) http.HandlerFunc {
 		}
 
 		search := strings.TrimSpace(r.URL.Query().Get("search"))
-		filterRole := ""
-		if rawRole := strings.TrimSpace(r.URL.Query().Get("role")); rawRole != "" {
-			role, ok := canonicalUserRoleForAdmin(rawRole)
-			if !ok {
-				writeJSONError(w, http.StatusBadRequest, "invalid role filter")
-				return
-			}
-			filterRole = role
-		}
+		filterRole := normalizeUserRole(r.URL.Query().Get("role"))
 
 		offset := (page - 1) * pageSize
 		var searchArg, roleArg interface{}
@@ -2676,15 +2656,10 @@ func createCanonicalAdminUser(db *sql.DB) http.HandlerFunc {
 
 		req.Username = strings.TrimSpace(req.Username)
 		req.Email = strings.TrimSpace(req.Email)
+		req.Role = normalizeUserRole(req.Role)
 		if req.Role == "" {
 			req.Role = "viewer" // column default; empty means "no explicit role"
 		}
-		role, ok := canonicalUserRoleForAdmin(req.Role)
-		if !ok {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid role: %s (valid: admin, operator, viewer; aliases: super-admin, user, readonly)", req.Role))
-			return
-		}
-		req.Role = role
 
 		if req.Username == "" || req.Email == "" || strings.TrimSpace(req.Password) == "" {
 			writeJSONError(w, http.StatusBadRequest, "username, email, and password are required")
@@ -2720,6 +2695,10 @@ func createCanonicalAdminUser(db *sql.DB) http.HandlerFunc {
 				writeJSONError(w, http.StatusNotFound, "user not found")
 				return
 			}
+			if pgErrorCode(err) == "23503" { // users.role references roles(id)
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unknown role %q", req.Role))
+				return
+			}
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to create user: %v", err))
 			return
 		}
@@ -2752,12 +2731,7 @@ func updateCanonicalAdminUser(db *sql.DB) http.HandlerFunc {
 			}
 			emailArg = email
 		}
-		if req.Role != "" {
-			role, ok := canonicalUserRoleForAdmin(req.Role)
-			if !ok {
-				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid role: %s (valid: admin, operator, viewer; aliases: super-admin, user, readonly)", req.Role))
-				return
-			}
+		if role := normalizeUserRole(req.Role); role != "" {
 			roleArg = role
 		}
 		if req.Active != nil {
@@ -2786,6 +2760,10 @@ func updateCanonicalAdminUser(db *sql.DB) http.HandlerFunc {
 		if err != nil {
 			if canonicalAdminNotFoundError(err) {
 				writeJSONError(w, http.StatusNotFound, "user not found")
+				return
+			}
+			if pgErrorCode(err) == "23503" { // users.role references roles(id)
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unknown role %q", normalizeUserRole(req.Role)))
 				return
 			}
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to update user: %v", err))
@@ -2842,16 +2820,12 @@ func assignCanonicalAdminUserRoles(db *sql.DB) http.HandlerFunc {
 			writeJSONError(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
-		if len(req.Roles) == 0 {
-			writeJSONError(w, http.StatusBadRequest, "at least one role is required")
+		if len(req.Roles) != 1 {
+			writeJSONError(w, http.StatusBadRequest, "exactly one role is required: a user holds a single role")
 			return
 		}
+		role := normalizeUserRole(req.Roles[0])
 
-		role, ok := canonicalUserRoleForAdmin(req.Roles[0])
-		if !ok {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid role: %s (valid: admin, operator, viewer; aliases: super-admin, user, readonly)", req.Roles[0]))
-			return
-		}
 		var user canonicalAdminUser
 		err = db.QueryRow(`
 			UPDATE users
@@ -2870,6 +2844,10 @@ func assignCanonicalAdminUserRoles(db *sql.DB) http.HandlerFunc {
 		if err != nil {
 			if canonicalAdminNotFoundError(err) {
 				writeJSONError(w, http.StatusNotFound, "user not found")
+				return
+			}
+			if pgErrorCode(err) == "23503" { // users.role references roles(id)
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("unknown role %q", role))
 				return
 			}
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("failed to assign user role: %v", err))
@@ -2898,22 +2876,10 @@ func canonicalAdminNotFoundError(err error) bool {
 	return errors.Is(err, sql.ErrNoRows) || strings.Contains(strings.ToLower(err.Error()), "not found")
 }
 
-// canonicalUserRoleForAdmin maps accepted role labels onto the canonical
-// user_role enum ('admin','operator','viewer'); 'user'/'readonly' collapse to
-// 'viewer' and 'super-admin' to 'admin', matching the RBAC catalog seeds.
-// Anything unrecognized returns ok=false so callers reject the request (400)
-// instead of silently creating a viewer.
-func canonicalUserRoleForAdmin(raw string) (string, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "admin", "super-admin":
-		return "admin", true
-	case "operator":
-		return "operator", true
-	case "viewer", "user", "readonly":
-		return "viewer", true
-	default:
-		return "", false
-	}
+// normalizeUserRole folds a role label to its roles.id form. users.role
+// references the roles catalog, so the database refuses unknown roles.
+func normalizeUserRole(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
 }
 
 func registerSecurityRouteSet(router *mux.Router, authManager *auth.SimpleAuthManager, db *sql.DB, handlers *securityapi.SecurityHandlers) {
@@ -3081,6 +3047,8 @@ func apiInfoHandler() http.HandlerFunc {
 				"/api/auth/refresh",
 				"/api/auth/logout",
 				"/api/auth/sessions",
+				"/api/auth/sessions/{id}",
+				"/api/auth/sessions/revoke-others",
 				"/api/cluster/admissions",
 				"/api/cluster/admissions/select",
 				"/api/auth/forgot-password",
@@ -3097,6 +3065,7 @@ func apiInfoHandler() http.HandlerFunc {
 				"/api/v1/vms/{id}/start",
 				"/api/v1/vms/{id}/stop",
 				"/api/v1/vms/{id}/metrics",
+				"/api/v1/vms/{id}/metrics/history",
 				"/api/v1/monitoring/metrics",
 				"/api/v1/monitoring/vms",
 				"/api/v1/monitoring/alerts",
@@ -3343,12 +3312,13 @@ func frontendUser(user *auth.User) map[string]interface{} {
 	}
 
 	return map[string]interface{}{
-		"id":        user.ID,
-		"email":     user.Email,
-		"firstName": "",
-		"lastName":  "",
-		// Tenancy is not persisted in the canonical schema; the frontend
-		// contract still expects a tenant label, so default it.
+		"id":               user.ID,
+		"email":            user.Email,
+		"firstName":        user.FirstName,
+		"lastName":         user.LastName,
+		"phone":            user.Phone,
+		"organizationName": user.OrganizationName,
+		// The tenant label is the organization id ("default" without one).
 		"tenantId":           defaultTenantLabel(user.TenantID),
 		"tenant_id":          defaultTenantLabel(user.TenantID),
 		"status":             "active",
@@ -3578,13 +3548,6 @@ func nullableString(value sql.NullString) interface{} {
 }
 
 func nullableStringValue(value string) interface{} {
-	if strings.TrimSpace(value) == "" {
-		return nil
-	}
-	return value
-}
-
-func emptyStringToNil(value string) interface{} {
 	if strings.TrimSpace(value) == "" {
 		return nil
 	}

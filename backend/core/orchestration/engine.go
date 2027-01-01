@@ -83,10 +83,10 @@ type DefaultOrchestrationEngine struct {
 	logger          *logrus.Logger
 
 	// Metrics
-	eventsProcessed  uint64
-	decisionsCount   uint64
-	scalingTriggered uint64
-	metrics          map[string]interface{}
+	eventsProcessed        uint64
+	decisionsCount         uint64
+	scalingRecommendations uint64
+	metrics                map[string]interface{}
 
 	// Node tracking and healing hooks
 	nodeStatuses    map[string]NodeStatus
@@ -518,9 +518,9 @@ func (e *DefaultOrchestrationEngine) handleNodeEvent(ctx context.Context, event 
 	return nil
 }
 
-// handleScalingEvent records a triggered (scale_up/scale_down) autoscaler
-// decision in the engine's status metrics, so /orchestration/status reports
-// the latest triggered scaling per autoscaling target.
+// handleScalingEvent records an autoscaler scale_up/scale_down recommendation
+// in the engine's status metrics, so /orchestration/status reports the latest
+// one per autoscaling target. Nothing acts on it: there is no scaling actuator.
 func (e *DefaultOrchestrationEngine) handleScalingEvent(ctx context.Context, event *events.OrchestrationEvent) error {
 	decision, _ := event.Data["decision"].(*autoscaling.ScalingDecision)
 	if decision == nil || event.Target == "" {
@@ -529,21 +529,26 @@ func (e *DefaultOrchestrationEngine) handleScalingEvent(ctx context.Context, eve
 
 	e.mu.Lock()
 	e.eventsProcessed++
-	e.scalingTriggered++
-	e.metrics["scaling_triggered_total"] = e.scalingTriggered
-	e.metrics[fmt.Sprintf("scaling.%s.action", event.Target)] = string(decision.Action)
-	e.metrics[fmt.Sprintf("scaling.%s.current_scale", event.Target)] = decision.CurrentScale
-	e.metrics[fmt.Sprintf("scaling.%s.target_scale", event.Target)] = decision.TargetScale
-	e.metrics[fmt.Sprintf("scaling.%s.triggered_at", event.Target)] = decision.DecisionTime
+	e.scalingRecommendations++
+	e.metrics["scaling_recommendations_total"] = e.scalingRecommendations
+	e.metrics[fmt.Sprintf("scaling.%s.recommended_action", event.Target)] = string(decision.Action)
+	current, recommended := fmt.Sprintf("scaling.%s.current_scale", event.Target), fmt.Sprintf("scaling.%s.recommended_scale", event.Target)
+	if decision.CurrentScale > 0 {
+		e.metrics[current], e.metrics[recommended] = decision.CurrentScale, decision.TargetScale
+	} else { // replicas not counted: the direction is all there is
+		delete(e.metrics, current)
+		delete(e.metrics, recommended)
+	}
+	e.metrics[fmt.Sprintf("scaling.%s.recommended_at", event.Target)] = decision.DecisionTime
 	e.mu.Unlock()
 
 	e.logger.WithFields(logrus.Fields{
-		"target_id":     event.Target,
-		"action":        decision.Action,
-		"current_scale": decision.CurrentScale,
-		"target_scale":  decision.TargetScale,
-		"reason":        decision.Reason,
-	}).Info("Scaling triggered")
+		"target_id":         event.Target,
+		"action":            decision.Action,
+		"current_scale":     decision.CurrentScale,
+		"recommended_scale": decision.TargetScale,
+		"reason":            decision.Reason,
+	}).Info("Scaling recommended")
 	return nil
 }
 

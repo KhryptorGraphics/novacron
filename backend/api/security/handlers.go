@@ -4,17 +4,19 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
 	"github.com/khryptorgraphics/novacron/backend/core/audit"
@@ -26,9 +28,7 @@ type SecurityHandlers struct {
 	twoFactorService *auth.TwoFactorService
 	auditLogger      audit.AuditLogger
 	rbacStore        UserRoleStore
-
-	scanMu      sync.RWMutex
-	scanRecords map[string]*scanRecord
+	scans            scanStore
 }
 
 type scanRecord struct {
@@ -47,7 +47,7 @@ func NewSecurityHandlers(twoFactorService *auth.TwoFactorService, deps ...interf
 	handler := &SecurityHandlers{
 		twoFactorService: twoFactorService,
 		auditLogger:      audit.NewSimpleAuditLogger(),
-		scanRecords:      make(map[string]*scanRecord),
+		scans:            newMemoryScanStore(),
 	}
 
 	for _, dependency := range deps {
@@ -155,11 +155,31 @@ func userIDFromRequest(r *http.Request, explicitUserID string) string {
 	return ""
 }
 
+const auditWriteTimeout = 5 * time.Second
+
+// recordAudit stores event, naming the authenticated caller as the actor unless
+// the event names one. The write outlives a client disconnect.
+func (h *SecurityHandlers) recordAudit(ctx context.Context, event *audit.AuditEvent) error {
+	if h.auditLogger == nil {
+		return errors.New("audit logging is not configured")
+	}
+	if event.UserID == "" {
+		event.UserID, _ = ctx.Value("user_id").(string)
+	}
+	if event.Actor == "" {
+		event.Actor = event.UserID
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditWriteTimeout)
+	defer cancel()
+	return h.auditLogger.LogEvent(ctx, event)
+}
+
+// logAudit records an action that already happened; a storage failure is logged.
 func (h *SecurityHandlers) logAudit(ctx context.Context, event *audit.AuditEvent) {
 	if h.auditLogger == nil || event == nil {
 		return
 	}
-	if err := h.auditLogger.LogEvent(ctx, event); err != nil {
+	if err := h.recordAudit(ctx, event); err != nil {
 		log.Printf("audit log error: %v", err)
 	}
 }
@@ -171,69 +191,18 @@ func (h *SecurityHandlers) listAuditEvents(ctx context.Context, filter *audit.Au
 	return h.auditLogger.QueryEvents(ctx, filter)
 }
 
-func (h *SecurityHandlers) saveScanRecord(record *scanRecord) {
-	if record == nil {
-		return
+// forEachAuditEvent visits matching events, oldest first, without loading them all.
+func (h *SecurityHandlers) forEachAuditEvent(ctx context.Context, filter audit.AuditFilter, fn func(*audit.AuditEvent) error) error {
+	if h.auditLogger == nil {
+		return fmt.Errorf("audit logging is not configured")
 	}
-
-	recordCopy := *record
-
-	h.scanMu.Lock()
-	defer h.scanMu.Unlock()
-	h.scanRecords[record.ScanID] = &recordCopy
+	return h.auditLogger.ForEachEvent(ctx, filter, fn)
 }
 
-func (h *SecurityHandlers) updateScanRecord(scanID string, apply func(*scanRecord)) {
-	h.scanMu.Lock()
-	defer h.scanMu.Unlock()
-
-	record, ok := h.scanRecords[scanID]
-	if !ok {
-		return
-	}
-
-	recordCopy := *record
-	apply(&recordCopy)
-	h.scanRecords[scanID] = &recordCopy
-}
-
-func (h *SecurityHandlers) getScanRecord(scanID string) (*scanRecord, bool) {
-	h.scanMu.RLock()
-	defer h.scanMu.RUnlock()
-	record, ok := h.scanRecords[scanID]
-	if !ok {
-		return nil, false
-	}
-	copyRecord := *record
-	return &copyRecord, true
-}
-
-func (h *SecurityHandlers) completedScanRecords() []*scanRecord {
-	h.scanMu.RLock()
-	defer h.scanMu.RUnlock()
-
-	records := make([]*scanRecord, 0, len(h.scanRecords))
-	for _, record := range h.scanRecords {
-		if record.Status != "completed" || record.Results == nil {
-			continue
-		}
-		copyRecord := *record
-		records = append(records, &copyRecord)
-	}
-
-	slices.SortFunc(records, func(a, b *scanRecord) int {
-		return cmp.Compare(b.StartedAt.UnixNano(), a.StartedAt.UnixNano())
-	})
-
-	return records
-}
-
-func (h *SecurityHandlers) buildThreats(limit int) []SecurityThreat {
+// threatsFrom lists the critical and high findings of records, newest first.
+func threatsFrom(records []*scanRecord, limit int) []SecurityThreat {
 	threats := make([]SecurityThreat, 0)
-	for _, record := range h.completedScanRecords() {
-		if record.Results == nil {
-			continue
-		}
+	for _, record := range records {
 		for _, finding := range record.Results.Findings {
 			if finding.Severity != SeverityCritical && finding.Severity != SeverityHigh {
 				continue
@@ -263,16 +232,23 @@ func (h *SecurityHandlers) buildThreats(limit int) []SecurityThreat {
 	return threats
 }
 
-func (h *SecurityHandlers) buildSecurityEvents(limit int) []SecurityEvent {
+func (h *SecurityHandlers) buildSecurityEvents(ctx context.Context, limit int) []SecurityEvent {
 	events := make([]SecurityEvent, 0)
 
-	for _, record := range h.completedScanRecords() {
+	records, err := h.scans.history(ctx, limit)
+	if err != nil {
+		log.Printf("security event stream: %v", err)
+	}
+	for _, record := range records {
+		if record.Status != "completed" || record.Results == nil {
+			continue
+		}
 		message := "Security scan completed"
 		severity := SeverityInfo
-		if record.Results != nil && record.Results.Summary.Critical > 0 {
+		if record.Results.Summary.Critical > 0 {
 			severity = SeverityCritical
 			message = fmt.Sprintf("Security scan completed with %d critical findings", record.Results.Summary.Critical)
-		} else if record.Results != nil && record.Results.Summary.High > 0 {
+		} else if record.Results.Summary.High > 0 {
 			severity = SeverityHigh
 			message = fmt.Sprintf("Security scan completed with %d high findings", record.Results.Summary.High)
 		}
@@ -292,28 +268,24 @@ func (h *SecurityHandlers) buildSecurityEvents(limit int) []SecurityEvent {
 		})
 	}
 
-	auditEvents, err := h.listAuditEvents(context.Background(), &audit.AuditFilter{Limit: limit})
-	if err == nil {
-		for _, event := range auditEvents {
-			severity := SeverityInfo
-			if event.Result == audit.ResultFailure {
-				severity = SeverityMedium
-			}
-			events = append(events, SecurityEvent{
-				ID:        fmt.Sprintf("audit-%s", event.ID),
-				Type:      strings.ToLower(string(event.EventType)),
-				Severity:  severity,
-				Message:   describeAuditEvent(event),
-				Source:    "audit",
-				Timestamp: event.Timestamp,
-				Metadata: map[string]interface{}{
-					"action":   event.Action,
-					"result":   event.Result,
-					"resource": event.Resource,
-					"user_id":  event.UserID,
-				},
-			})
-		}
+	auditEvents, err := h.listAuditEvents(ctx, &audit.AuditFilter{Limit: limit})
+	if err != nil {
+		log.Printf("security event stream: %v", err)
+	}
+	for _, event := range auditEvents {
+		// Same id and shape as GetSecurityEvents, so a client merges the two.
+		events = append(events, SecurityEvent{
+			ID:        event.ID,
+			Type:      normalizeAuditType(event),
+			Severity:  FindingSeverity(normalizeAuditSeverity(event)),
+			Message:   describeAuditEvent(event),
+			Source:    event.Resource,
+			Action:    strings.ToLower(string(event.Action)),
+			Result:    normalizeAuditResult(event),
+			User:      event.Actor,
+			Resource:  event.Resource,
+			Timestamp: event.Timestamp,
+		})
 	}
 
 	slices.SortFunc(events, func(a, b SecurityEvent) int {
@@ -669,6 +641,15 @@ const (
 	auditEventTypeManualIncident           audit.AuditEventType = "MANUAL_SECURITY_INCIDENT"
 )
 
+// RetainedAuditEventTypes are the audit events that are records rather than a
+// trail (manual incidents and acknowledgements); audit retention keeps them.
+func RetainedAuditEventTypes() []audit.AuditEventType {
+	return []audit.AuditEventType{auditEventTypeManualIncident, auditEventTypeSecurityEventAcknowledge}
+}
+
+// maxAcknowledgements bounds the newest acknowledgements applied to events.
+const maxAcknowledgements = 1000
+
 func auditEventDetailString(event *audit.AuditEvent, key string) string {
 	if event == nil || event.Details == nil {
 		return ""
@@ -743,7 +724,7 @@ func incidentFromManualAudit(event *audit.AuditEvent) map[string]interface{} {
 		severity = "medium"
 	}
 
-	return map[string]interface{}{
+	incident := map[string]interface{}{
 		"id":          fmt.Sprintf("manual-incident-%s", event.ID),
 		"title":       auditEventDetailString(event, "title"),
 		"description": normalizeAuditDescription(event),
@@ -754,6 +735,13 @@ func incidentFromManualAudit(event *audit.AuditEvent) map[string]interface{} {
 		"source":      event.Resource,
 		"user":        event.Actor,
 	}
+	if incidentType := auditEventDetailString(event, "type"); incidentType != "" {
+		incident["type"] = incidentType
+	}
+	if systems := event.Details["affected_systems"]; systems != nil {
+		incident["affectedSystems"] = systems
+	}
+	return incident
 }
 
 // 2FA Handlers
@@ -1097,7 +1085,11 @@ func (h *SecurityHandlers) Get2FAStatus(w http.ResponseWriter, r *http.Request) 
 
 // GetThreats returns current security threats
 func (h *SecurityHandlers) GetThreats(w http.ResponseWriter, r *http.Request) {
-	threats := h.buildThreats(100)
+	threats, err := h.currentThreats(r.Context(), 100)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
+	}
 	normalized := make([]map[string]interface{}, 0, len(threats))
 	for _, threat := range threats {
 		normalized = append(normalized, normalizeThreatEvent(threat))
@@ -1112,30 +1104,26 @@ func (h *SecurityHandlers) GetThreats(w http.ResponseWriter, r *http.Request) {
 	h.respondJSON(w, http.StatusOK, response)
 }
 
-// GetVulnerabilities returns vulnerability scan results
+// GetVulnerabilities returns the newest scan records (`scans`) plus the current
+// findings and severity counts.
 func (h *SecurityHandlers) GetVulnerabilities(w http.ResponseWriter, r *http.Request) {
-	records := h.completedScanRecords()
-	findings := make([]SecurityFinding, 0)
-	summary := map[string]int{
-		"total":    0,
-		"critical": 0,
-		"high":     0,
-		"medium":   0,
-		"low":      0,
-		"info":     0,
+	history, err := h.scans.history(r.Context(), scanHistoryLimit)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
 	}
-	var lastScan *time.Time
+	current, err := h.currentScans(r.Context())
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
+	}
 
-	for _, record := range records {
-		if record.Results == nil {
-			continue
-		}
+	findings := make([]SecurityFinding, 0)
+	var lastScan *time.Time
+	for _, record := range current {
 		findings = append(findings, record.Results.Findings...)
-		if record.CompletedAt != nil {
-			if lastScan == nil || record.CompletedAt.After(*lastScan) {
-				completedAt := *record.CompletedAt
-				lastScan = &completedAt
-			}
+		if record.CompletedAt != nil && (lastScan == nil || record.CompletedAt.After(*lastScan)) {
+			lastScan = record.CompletedAt
 		}
 	}
 
@@ -1143,18 +1131,11 @@ func (h *SecurityHandlers) GetVulnerabilities(w http.ResponseWriter, r *http.Req
 		return cmp.Compare(b.DiscoveredAt.UnixNano(), a.DiscoveredAt.UnixNano())
 	})
 
-	for _, finding := range findings {
-		summary["total"]++
-		severity := strings.ToLower(strings.TrimSpace(string(finding.Severity)))
-		if _, ok := summary[severity]; ok {
-			summary[severity]++
-		}
-	}
-
 	response := map[string]interface{}{
 		"vulnerabilities": findings,
-		"summary":         summary,
+		"summary":         vulnerabilitySummary(current),
 		"last_scan":       nil,
+		"scans":           history,
 	}
 	if lastScan != nil {
 		response["last_scan"] = lastScan.UTC()
@@ -1165,8 +1146,12 @@ func (h *SecurityHandlers) GetVulnerabilities(w http.ResponseWriter, r *http.Req
 
 // GetComplianceStatus returns compliance status
 func (h *SecurityHandlers) GetComplianceStatus(w http.ResponseWriter, r *http.Request) {
-	records := h.completedScanRecords()
-	threats := h.buildThreats(200)
+	records, err := h.currentScans(r.Context())
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
+	}
+	threats := threatsFrom(records, 200)
 	auditEvents, err := h.listAuditEvents(r.Context(), &audit.AuditFilter{Limit: 250})
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, err)
@@ -1225,8 +1210,12 @@ func (h *SecurityHandlers) TriggerComplianceCheck(w http.ResponseWriter, r *http
 		},
 	})
 
-	records := h.completedScanRecords()
-	threats := h.buildThreats(200)
+	records, err := h.currentScans(r.Context())
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
+	}
+	threats := threatsFrom(records, 200)
 	auditEvents, err := h.listAuditEvents(r.Context(), &audit.AuditFilter{Limit: 250})
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, err)
@@ -1251,8 +1240,12 @@ func (h *SecurityHandlers) TriggerComplianceCheck(w http.ResponseWriter, r *http
 
 // ExportComplianceReport exports the current compliance posture in JSON or CSV.
 func (h *SecurityHandlers) ExportComplianceReport(w http.ResponseWriter, r *http.Request) {
-	records := h.completedScanRecords()
-	threats := h.buildThreats(200)
+	records, err := h.currentScans(r.Context())
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
+	}
+	threats := threatsFrom(records, 200)
 	auditEvents, err := h.listAuditEvents(r.Context(), &audit.AuditFilter{Limit: 250})
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, err)
@@ -1311,27 +1304,34 @@ func (h *SecurityHandlers) GetIncidents(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	threats := h.buildThreats(limit)
+	threats, err := h.currentThreats(r.Context(), limit)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
+	}
 	incidents := make([]map[string]interface{}, 0, limit)
 	for _, threat := range threats {
 		incidents = append(incidents, incidentFromThreat(threat))
 	}
 
-	auditEvents, err := h.listAuditEvents(r.Context(), &audit.AuditFilter{Limit: limit})
-	if err == nil {
-		for _, event := range auditEvents {
-			if event == nil {
-				continue
-			}
-			if event.EventType == auditEventTypeManualIncident {
-				incidents = append(incidents, incidentFromManualAudit(event))
-				continue
-			}
-			if event == nil || (event.Result != audit.ResultDenied && event.Result != audit.ResultFailure) {
-				continue
-			}
-			incidents = append(incidents, incidentFromAudit(event))
-		}
+	// Manual incidents and refused or failed actions are queried apart, so
+	// routine audit traffic cannot push either out of the window. A manual
+	// incident's result is success, so the two never overlap.
+	manual, err := h.listAuditEvents(r.Context(), &audit.AuditFilter{EventTypes: []audit.AuditEventType{auditEventTypeManualIncident}, Limit: limit})
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
+	}
+	for _, event := range manual {
+		incidents = append(incidents, incidentFromManualAudit(event))
+	}
+	refused, err := h.listAuditEvents(r.Context(), &audit.AuditFilter{Results: []audit.AuditResult{audit.ResultDenied, audit.ResultFailure}, Limit: limit})
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
+	}
+	for _, event := range refused {
+		incidents = append(incidents, incidentFromAudit(event))
 	}
 
 	slices.SortFunc(incidents, func(a, b map[string]interface{}) int {
@@ -1386,10 +1386,10 @@ func (h *SecurityHandlers) CreateSecurityIncident(w http.ResponseWriter, r *http
 	if actor == "" {
 		actor = "canonical-security"
 	}
-	incidentID := fmt.Sprintf("incident-%d", time.Now().UTC().UnixNano())
+	incidentID := uuid.NewString()
 	recordedAt := time.Now().UTC()
 
-	h.logAudit(r.Context(), &audit.AuditEvent{
+	if err := h.recordAudit(r.Context(), &audit.AuditEvent{
 		ID:          incidentID,
 		Timestamp:   recordedAt,
 		UserID:      userID,
@@ -1408,7 +1408,10 @@ func (h *SecurityHandlers) CreateSecurityIncident(w http.ResponseWriter, r *http
 			"status":           "open",
 			"affected_systems": req.AffectedSystems,
 		},
-	})
+	}); err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
+	}
 
 	h.respondJSON(w, http.StatusCreated, map[string]interface{}{
 		"incidentId": incidentID,
@@ -1427,7 +1430,12 @@ func (h *SecurityHandlers) GetSecurityEvents(w http.ResponseWriter, r *http.Requ
 	}
 
 	events := make([]map[string]interface{}, 0, limit)
-	for _, threat := range h.buildThreats(limit) {
+	threats, err := h.currentThreats(r.Context(), limit)
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
+	}
+	for _, threat := range threats {
 		events = append(events, normalizeThreatEvent(threat))
 	}
 
@@ -1446,12 +1454,21 @@ func (h *SecurityHandlers) GetSecurityEvents(w http.ResponseWriter, r *http.Requ
 	}
 
 	auditEvents, err := h.listAuditEvents(r.Context(), filter)
-	if err == nil {
-		for _, event := range auditEvents {
-			events = append(events, normalizeAuditEvent(event))
-		}
-		applyAcknowledgements(events, buildAcknowledgementIndex(auditEvents))
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
 	}
+	for _, event := range auditEvents {
+		events = append(events, normalizeAuditEvent(event))
+	}
+	// Acknowledgements are queried apart: they apply however old they are
+	// relative to the listed events.
+	acknowledgements, err := h.listAuditEvents(r.Context(), &audit.AuditFilter{EventTypes: []audit.AuditEventType{auditEventTypeSecurityEventAcknowledge}, Limit: maxAcknowledgements})
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
+	}
+	applyAcknowledgements(events, buildAcknowledgementIndex(acknowledgements))
 
 	if severity := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("severity"))); severity != "" && severity != "all" {
 		filtered := events[:0]
@@ -1513,7 +1530,7 @@ func (h *SecurityHandlers) AcknowledgeSecurityEvent(w http.ResponseWriter, r *ht
 	}
 	acknowledgedAt := time.Now().UTC()
 
-	h.logAudit(r.Context(), &audit.AuditEvent{
+	if err := h.recordAudit(r.Context(), &audit.AuditEvent{
 		Timestamp:   acknowledgedAt,
 		UserID:      userID,
 		Actor:       actor,
@@ -1529,7 +1546,10 @@ func (h *SecurityHandlers) AcknowledgeSecurityEvent(w http.ResponseWriter, r *ht
 			"description":  "Security event acknowledged",
 			"acknowledged": true,
 		},
-	})
+	}); err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
+	}
 
 	h.respondJSON(w, http.StatusOK, map[string]interface{}{
 		"eventId":        eventID,
@@ -1542,9 +1562,8 @@ func (h *SecurityHandlers) AcknowledgeSecurityEvent(w http.ResponseWriter, r *ht
 // StartVulnerabilityScan starts a vulnerability scan
 func (h *SecurityHandlers) StartVulnerabilityScan(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Targets   []string               `json:"targets"`
-		ScanTypes []ScanType             `json:"scan_types"`
-		Config    map[string]interface{} `json:"config"`
+		Targets   []string   `json:"targets"`
+		ScanTypes []ScanType `json:"scan_types"`
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -1552,51 +1571,62 @@ func (h *SecurityHandlers) StartVulnerabilityScan(w http.ResponseWriter, r *http
 		return
 	}
 
-	if len(req.Targets) == 0 {
-		http.Error(w, "At least one target is required", http.StatusBadRequest)
+	targets, err := validateScanTargets(req.Targets)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err)
+		return
+	}
+	scanTypes, err := parseScanTypes(req.ScanTypes)
+	if err != nil {
+		respondError(w, http.StatusBadRequest, err)
 		return
 	}
 
 	// Start scan asynchronously
-	scanID := fmt.Sprintf("scan-%d", time.Now().UnixNano())
-	record := &scanRecord{
-		ScanID:    scanID,
+	record := scanRecord{
+		ScanID:    fmt.Sprintf("scan-%d", time.Now().UnixNano()),
 		Status:    "started",
-		Targets:   append([]string(nil), req.Targets...),
-		ScanTypes: append([]ScanType(nil), normalizeScanTypes(req.ScanTypes)...),
+		Targets:   targets,
+		ScanTypes: scanTypes,
 		StartedAt: time.Now().UTC(),
 	}
-	h.saveScanRecord(record)
-
-	go func() {
-		results, err := runLocalScan(context.Background(), scanID, req.Targets, req.ScanTypes, record.StartedAt)
-		completedAt := time.Now().UTC()
-		h.updateScanRecord(scanID, func(updated *scanRecord) {
-			updated.CompletedAt = &completedAt
-			if err != nil {
-				log.Printf("Vulnerability scan failed: %v", err)
-				updated.Status = "failed"
-				updated.Error = err.Error()
-				return
-			}
-
-			log.Printf("Vulnerability scan completed: %s", results.ScanID)
-			results.ScanID = scanID
-			updated.Status = "completed"
-			updated.Results = results
-			updated.Error = ""
-		})
-	}()
+	if err := h.scans.save(r.Context(), record); err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
+	}
+	go h.runScan(record)
 
 	response := map[string]interface{}{
-		"scan_id":    scanID,
+		"scan_id":    record.ScanID,
 		"status":     "started",
-		"targets":    req.Targets,
-		"scan_types": req.ScanTypes,
+		"targets":    targets,
+		"scan_types": scanTypes,
 		"started_at": record.StartedAt,
 	}
 
 	h.respondJSON(w, http.StatusAccepted, response)
+}
+
+// scanSaveTimeout bounds storing a finished scan's outcome.
+const scanSaveTimeout = 10 * time.Second
+
+// runScan scans record's targets and stores the outcome.
+func (h *SecurityHandlers) runScan(record scanRecord) {
+	results, err := runLocalScan(context.Background(), record.ScanID, record.Targets, record.ScanTypes, record.StartedAt)
+	completedAt := time.Now().UTC()
+	record.CompletedAt = &completedAt
+	if err != nil {
+		log.Printf("Vulnerability scan failed: %v", err)
+		record.Status, record.Error = "failed", err.Error()
+	} else {
+		log.Printf("Vulnerability scan completed: %s", record.ScanID)
+		record.Status, record.Results = "completed", results
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), scanSaveTimeout)
+	defer cancel()
+	if err := h.scans.save(ctx, record); err != nil {
+		log.Printf("Vulnerability scan %s: storing the outcome: %v", record.ScanID, err)
+	}
 }
 
 // GetScanResults returns vulnerability scan results
@@ -1604,9 +1634,13 @@ func (h *SecurityHandlers) GetScanResults(w http.ResponseWriter, r *http.Request
 	vars := mux.Vars(r)
 	scanID := vars["scanId"]
 
-	record, ok := h.getScanRecord(scanID)
-	if !ok {
+	record, err := h.scans.get(r.Context(), scanID)
+	if errors.Is(err, errScanNotFound) {
 		http.Error(w, "scan not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
 		return
 	}
 
@@ -1675,53 +1709,80 @@ func (h *SecurityHandlers) GetAuditEvents(w http.ResponseWriter, r *http.Request
 	h.respondJSON(w, http.StatusOK, response)
 }
 
-// ExportAuditLog exports audit log
-func (h *SecurityHandlers) ExportAuditLog(w http.ResponseWriter, r *http.Request) {
-	format := r.URL.Query().Get("format")
-	if format == "" {
-		format = "json"
-	}
+// auditExportDeadline lets a large export stream past the server's write timeout.
+const auditExportDeadline = 5 * time.Minute
 
-	events, err := h.listAuditEvents(r.Context(), &audit.AuditFilter{})
+// ExportAuditLog streams the whole audit log, oldest first, as CSV
+// (?format=csv) or JSON.
+func (h *SecurityHandlers) ExportAuditLog(w http.ResponseWriter, r *http.Request) {
+	format := "json"
+	if r.URL.Query().Get("format") == "csv" {
+		format = "csv"
+	}
+	// Writers without deadlines (test recorders) keep the server's.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(auditExportDeadline))
+
+	rows := csv.NewWriter(w)
+	total := 0
+	start := func() error {
+		w.Header().Set("Content-Disposition", "attachment; filename=audit-log."+format)
+		if format == "csv" {
+			w.Header().Set("Content-Type", "text/csv")
+			return rows.Write([]string{"timestamp", "event_type", "user_id", "action", "result", "resource", "description"})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, err := io.WriteString(w, `{"events":[`)
+		return err
+	}
+	err := h.forEachAuditEvent(r.Context(), audit.AuditFilter{}, func(event *audit.AuditEvent) error {
+		if total == 0 {
+			if err := start(); err != nil {
+				return err
+			}
+		}
+		total++
+		if format == "csv" {
+			description, _ := event.Details["description"].(string)
+			return rows.Write([]string{event.Timestamp.UTC().Format(time.RFC3339), string(event.EventType),
+				event.UserID, string(event.Action), string(event.Result), event.Resource, description})
+		}
+		encoded, err := json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		if total > 1 {
+			if _, err := io.WriteString(w, ","); err != nil {
+				return err
+			}
+		}
+		_, err = w.Write(encoded)
+		return err
+	})
 	if err != nil {
-		respondError(w, http.StatusInternalServerError, err)
+		if total == 0 {
+			respondError(w, http.StatusInternalServerError, err)
+			return
+		}
+		// The status is already sent: abort, so no client keeps a truncated log.
+		log.Printf("audit export: %v", err)
+		panic(http.ErrAbortHandler)
+	}
+	if total == 0 && start() != nil {
 		return
 	}
-	slices.SortFunc(events, func(a, b *audit.AuditEvent) int {
-		return cmp.Compare(a.Timestamp.UnixNano(), b.Timestamp.UnixNano())
-	})
-
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=audit-log.%s", format))
-
-	switch format {
-	case "csv":
-		w.Header().Set("Content-Type", "text/csv")
-		_, _ = w.Write([]byte("timestamp,event_type,user_id,action,result,resource,description\n"))
-		for _, event := range events {
-			description := ""
-			if event.Details != nil {
-				if value, ok := event.Details["description"].(string); ok {
-					description = strings.ReplaceAll(value, ",", " ")
-				}
-			}
-			_, _ = w.Write([]byte(fmt.Sprintf("%s,%s,%s,%s,%s,%s,%s\n",
-				event.Timestamp.UTC().Format(time.RFC3339),
-				event.EventType,
-				event.UserID,
-				event.Action,
-				event.Result,
-				event.Resource,
-				description,
-			)))
-		}
-	default:
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{
-			"events":       events,
-			"exported_at":  time.Now().UTC(),
-			"total_events": len(events),
-		})
+	if format == "csv" {
+		rows.Flush()
+		return
 	}
+	exportedAt, _ := json.Marshal(time.Now().UTC())
+	_, _ = fmt.Fprintf(w, `],"exported_at":%s,"total_events":%d}`+"\n", exportedAt, total)
+}
+
+// auditStatisticsPeriods are the ?period= windows GetAuditStatistics counts.
+var auditStatisticsPeriods = map[string]time.Duration{
+	"last_24_hours": 24 * time.Hour,
+	"last_7_days":   7 * 24 * time.Hour,
+	"last_30_days":  30 * 24 * time.Hour,
 }
 
 // GetAuditStatistics returns audit statistics
@@ -1730,33 +1791,39 @@ func (h *SecurityHandlers) GetAuditStatistics(w http.ResponseWriter, r *http.Req
 	if period == "" {
 		period = "last_30_days"
 	}
-
-	events, err := h.listAuditEvents(r.Context(), &audit.AuditFilter{})
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, err)
+	window, ok := auditStatisticsPeriods[period]
+	if !ok {
+		http.Error(w, "period must be last_24_hours, last_7_days or last_30_days", http.StatusBadRequest)
 		return
 	}
+	since := time.Now().Add(-window)
 
 	eventsByType := make(map[string]int)
 	eventsByResult := make(map[string]int)
 	eventsByAction := make(map[string]int)
-	successCount := 0
-	for _, event := range events {
+	total, successCount := 0, 0
+	err := h.forEachAuditEvent(r.Context(), audit.AuditFilter{StartTime: &since}, func(event *audit.AuditEvent) error {
+		total++
 		eventsByType[string(event.EventType)]++
 		eventsByResult[string(event.Result)]++
 		eventsByAction[string(event.Action)]++
 		if event.Result == audit.ResultSuccess {
 			successCount++
 		}
+		return nil
+	})
+	if err != nil {
+		respondError(w, http.StatusInternalServerError, err)
+		return
 	}
 
 	overallScore := 100
-	if len(events) > 0 {
-		overallScore = int(float64(successCount) / float64(len(events)) * 100)
+	if total > 0 {
+		overallScore = int(float64(successCount) / float64(total) * 100)
 	}
 
 	response := map[string]interface{}{
-		"total_events":     len(events),
+		"total_events":     total,
 		"events_by_type":   eventsByType,
 		"events_by_result": eventsByResult,
 		"events_by_action": eventsByAction,
@@ -1886,9 +1953,12 @@ func (h *SecurityHandlers) DeleteRole(w http.ResponseWriter, r *http.Request) {
 
 	if err := h.rbacStore.DeleteRole(r.Context(), roleID); err != nil {
 		status := http.StatusInternalServerError
-		if errors.Is(err, sql.ErrNoRows) {
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
 			status = http.StatusNotFound
-		} else if strings.Contains(err.Error(), "required") {
+		case errors.Is(err, ErrBuiltinRole), errors.Is(err, ErrRoleAssigned):
+			status = http.StatusConflict
+		case strings.Contains(err.Error(), "required"):
 			status = http.StatusBadRequest
 		}
 		respondError(w, status, err)
@@ -1951,22 +2021,23 @@ func (h *SecurityHandlers) AssignUserRoles(w http.ResponseWriter, r *http.Reques
 	roles, err := h.rbacStore.AssignUserRoles(r.Context(), userID, req.Roles)
 	if err != nil {
 		status := http.StatusInternalServerError
-		if errors.Is(err, sql.ErrNoRows) {
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
 			status = http.StatusNotFound
-		} else if strings.Contains(err.Error(), "at least one role") || strings.Contains(err.Error(), "unsupported role") {
+		case errors.Is(err, ErrSingleRole), errors.Is(err, ErrUnsupportedRole):
 			status = http.StatusBadRequest
 		}
 		respondError(w, status, err)
 		return
 	}
 
-	ctx := r.Context()
-	h.logAudit(ctx, &audit.AuditEvent{
-		UserID:   userID,
-		Resource: "user_roles",
-		Action:   audit.ActionUpdate,
-		Result:   audit.ResultSuccess,
-		Details:  map[string]interface{}{"roles": req.Roles, "description": "User roles assigned"},
+	// The actor is the caller; the target account is the resource.
+	h.logAudit(r.Context(), &audit.AuditEvent{
+		Resource:   "user_roles",
+		ResourceID: userID,
+		Action:     audit.ActionUpdate,
+		Result:     audit.ResultSuccess,
+		Details:    map[string]interface{}{"roles": roles, "target_user_id": userID, "description": fmt.Sprintf("Role %s assigned to user %s", strings.Join(roles, ", "), userID)},
 	})
 
 	response := map[string]interface{}{
@@ -2002,6 +2073,10 @@ func (h *SecurityHandlers) GetUserPermissions(w http.ResponseWriter, r *http.Req
 }
 
 var upgrader = websocket.Upgrader{
+	// "bearer" lets a browser authenticate the handshake with
+	// Sec-WebSocket-Protocol: bearer, <token> (the route's auth middleware
+	// checks it); browsers require the server to select the subprotocol.
+	Subprotocols: []string{"bearer"},
 	CheckOrigin: func(r *http.Request) bool {
 		// In production, implement proper origin checking
 		return true
@@ -2039,8 +2114,12 @@ func (h *SecurityHandlers) StreamSecurityEvents(w http.ResponseWriter, r *http.R
 	for {
 		select {
 		case <-ticker.C:
-			events := h.buildSecurityEvents(20)
-			threats := h.buildThreats(20)
+			events := h.buildSecurityEvents(ctx, 20)
+			threats, err := h.currentThreats(ctx, 20)
+			if err != nil {
+				log.Printf("security event stream: %v", err)
+				continue
+			}
 			summary := map[string]interface{}{
 				"timestamp":            time.Now().UTC(),
 				"events":               events,

@@ -82,6 +82,9 @@ func restoreErrorf(status int, format string, args ...interface{}) error {
 // writeRestoreError answers err with its status; an untyped error is a masked
 // 500 with the detail logged.
 func writeRestoreError(w http.ResponseWriter, err error) {
+	if writeOutOfService(w, err) {
+		return
+	}
 	var re *backupRestoreError
 	if errors.As(err, &re) {
 		writeJSONError(w, re.status, re.msg)
@@ -176,6 +179,10 @@ func receiveBackupRestore(ctx context.Context, db *sql.DB, vmManager *core_vm.VM
 	if vmManager == nil {
 		return nil, restoreErrorf(http.StatusServiceUnavailable, "vm manager unavailable")
 	}
+	// A node in maintenance takes no new VMs: refuse before fetching the file.
+	if err := nodeInService(db, selfNodeID(), ""); err != nil {
+		return nil, err
+	}
 	addr := vmManager.MigrationPeers()[req.SourceNodeID]
 	if addr == "" {
 		return nil, restoreErrorf(http.StatusConflict, "holder node %s is not registered on node %s", req.SourceNodeID, selfNodeID())
@@ -253,10 +260,15 @@ func requestPeerRestore(ctx context.Context, nodeID, addr string, req backupRest
 		}
 		var e struct {
 			Error string `json:"error"`
+			Code  string `json:"code"`
 		}
 		msg := ""
 		if json.Unmarshal(raw, &e) == nil {
 			msg = sanitizePeerText(e.Error)
+		}
+		// A target in maintenance keeps its 409 code.
+		if e.Code == nodeOutOfServiceCode {
+			return nil, &peerRejection{Status: status, Message: msg, Code: e.Code, Body: msg}
 		}
 		if msg == "" {
 			return nil, restoreErrorf(status, "restore on node %s failed (peer answered %d)", nodeID, resp.StatusCode)

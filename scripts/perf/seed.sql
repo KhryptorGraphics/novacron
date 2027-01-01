@@ -65,7 +65,7 @@ SELECT md5('perf-user-' || g)::uuid,
        'perf_user_' || lpad(g::text, 3, '0'),
        h.hash, 'Perf', 'User ' || g,
        md5('perf-org-' || (1 + (g - 1) % 20))::uuid,
-       (CASE WHEN g <= 200 THEN 'operator' WHEN g <= 280 THEN 'viewer' ELSE 'admin' END)::user_role,
+       CASE WHEN g <= 200 THEN 'operator' WHEN g <= 280 THEN 'viewer' ELSE 'admin' END,
        'active', true
 FROM generate_series(1, 300) g, h;
 

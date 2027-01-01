@@ -14,7 +14,10 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/lib/pq"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/khryptorgraphics/novacron/backend/core/auth"
@@ -34,26 +37,67 @@ import (
 // sets it before the routes serve.
 var selfRegistration atomic.Bool
 
-// selfServiceRole is the role of a self-registered account (user_role enum).
+// selfServiceRole is the role of a self-registered account (roles.name).
 const selfServiceRole = "viewer"
 
 const sqlInsertSelfServiceOrg = `INSERT INTO organizations (name, slug) VALUES ($1, $2) RETURNING id`
 
 const sqlInsertSelfServiceUser = `
-	INSERT INTO users (username, email, password_hash, role, status, organization_id)
-	VALUES ($1, $2, $3, $4, 'active', $5)
+	INSERT INTO users (username, email, password_hash, role, status, organization_id, first_name, last_name, phone)
+	VALUES ($1, $2, $3, $4, 'active', $5, NULLIF($6, ''), NULLIF($7, ''), NULLIF($8, ''))
 	RETURNING id`
+
+// registrationProfile is the optional personal data of a self-registration.
+type registrationProfile struct {
+	FirstName        string `json:"firstName"`
+	LastName         string `json:"lastName"`
+	Phone            string `json:"phone"`
+	OrganizationName string `json:"organizationName"`
+}
+
+// normalize trims every field and refuses what cannot be stored: longer than
+// the column (users.first_name/last_name VARCHAR(100), users.phone
+// VARCHAR(20); organization names are capped at 100) or holding control
+// characters (PostgreSQL text cannot store NUL).
+func (p *registrationProfile) normalize() error {
+	for _, field := range []struct {
+		name  string
+		value *string
+		max   int
+	}{
+		{"firstName", &p.FirstName, 100},
+		{"lastName", &p.LastName, 100},
+		{"phone", &p.Phone, 20},
+		{"organizationName", &p.OrganizationName, 100},
+	} {
+		*field.value = strings.TrimSpace(*field.value)
+		if utf8.RuneCountInString(*field.value) > field.max {
+			return fmt.Errorf("%s must be at most %d characters", field.name, field.max)
+		}
+		if strings.ContainsFunc(*field.value, unicode.IsControl) {
+			return fmt.Errorf("%s must not contain control characters", field.name)
+		}
+	}
+	return nil
+}
 
 // errAccountExists reports a username or email that is already taken. The
 // message names neither, so the route cannot confirm which accounts exist.
 var errAccountExists = errors.New("account could not be created")
 
+// errUsernameTaken reports a username another account already has.
+var errUsernameTaken = errors.New("username is taken")
+
+// usernameAttempts bounds the names tried for a derived username.
+const usernameAttempts = 5
+
 var slugUnsafe = regexp.MustCompile(`[^a-z0-9]+`)
 
-// selfServiceOrgSlug derives a unique organization slug from the username: a
-// lower-case readable prefix plus a random suffix (slug is UNIQUE).
-func selfServiceOrgSlug(username string) (string, error) {
-	base := strings.Trim(slugUnsafe.ReplaceAllString(strings.ToLower(username), "-"), "-")
+// selfServiceOrgSlug derives a unique organization slug from the
+// organization's name: a lower-case readable prefix plus a random suffix
+// (slug is UNIQUE).
+func selfServiceOrgSlug(name string) (string, error) {
+	base := strings.Trim(slugUnsafe.ReplaceAllString(strings.ToLower(name), "-"), "-")
 	if len(base) > 40 {
 		base = base[:40]
 	}
@@ -67,14 +111,49 @@ func selfServiceOrgSlug(username string) (string, error) {
 	return base + "-" + hex.EncodeToString(suffix[:]), nil
 }
 
-// createSelfServiceAccount inserts a new organization and the account in one
-// transaction, so an account never exists outside its own organization.
-func createSelfServiceAccount(ctx context.Context, db *sql.DB, username, email, password string) (*auth.User, error) {
+// createSelfServiceAccount creates the account and its organization. A taken
+// email, or a taken given username, is errAccountExists. An empty username is
+// derived from the email's local part, with a random suffix while that name is
+// taken. profile must be normalized.
+func createSelfServiceAccount(ctx context.Context, db *sql.DB, username, email, password string, profile registrationProfile) (*auth.User, error) {
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return nil, fmt.Errorf("hash password: %w", err)
 	}
-	slug, err := selfServiceOrgSlug(username)
+	derived := username == ""
+	if derived {
+		username = defaultUsernameFromEmail(email)
+		// users.username is VARCHAR(100): leave room for the suffix.
+		if r := []rune(username); len(r) > 93 {
+			username = string(r[:93])
+		}
+	}
+	base := username
+	for attempt := 1; ; attempt++ {
+		user, err := insertSelfServiceAccount(ctx, db, username, email, string(hash), profile)
+		if !errors.Is(err, errUsernameTaken) {
+			return user, err
+		}
+		if !derived || attempt == usernameAttempts {
+			return nil, errAccountExists
+		}
+		var suffix [3]byte
+		if _, err := rand.Read(suffix[:]); err != nil {
+			return nil, fmt.Errorf("username suffix: %w", err)
+		}
+		username = base + "-" + hex.EncodeToString(suffix[:])
+	}
+}
+
+// insertSelfServiceAccount inserts a new organization and the account in one
+// transaction, so an account never exists outside its own organization. The
+// organization is named profile.OrganizationName, or the username without one.
+func insertSelfServiceAccount(ctx context.Context, db *sql.DB, username, email, passwordHash string, profile registrationProfile) (*auth.User, error) {
+	orgName := profile.OrganizationName
+	if orgName == "" {
+		orgName = username
+	}
+	slug, err := selfServiceOrgSlug(orgName)
 	if err != nil {
 		return nil, fmt.Errorf("organization slug: %w", err)
 	}
@@ -86,12 +165,17 @@ func createSelfServiceAccount(ctx context.Context, db *sql.DB, username, email, 
 	defer tx.Rollback() // no-op after Commit
 
 	var orgID string
-	if err := tx.QueryRowContext(ctx, sqlInsertSelfServiceOrg, username, slug).Scan(&orgID); err != nil {
+	if err := tx.QueryRowContext(ctx, sqlInsertSelfServiceOrg, orgName, slug).Scan(&orgID); err != nil {
 		return nil, fmt.Errorf("create organization: %w", err)
 	}
 	var userID string
-	if err := tx.QueryRowContext(ctx, sqlInsertSelfServiceUser, username, email, string(hash), selfServiceRole, orgID).Scan(&userID); err != nil {
-		if pgErrorCode(err) == "23505" { // unique_violation (users.username / users.email)
+	if err := tx.QueryRowContext(ctx, sqlInsertSelfServiceUser, username, email, passwordHash, selfServiceRole, orgID,
+		profile.FirstName, profile.LastName, profile.Phone).Scan(&userID); err != nil {
+		var pqErr *pq.Error
+		if errors.As(err, &pqErr) && pqErr.Code == "23505" { // unique_violation
+			if pqErr.Constraint == "users_username_key" {
+				return nil, errUsernameTaken
+			}
 			return nil, errAccountExists
 		}
 		return nil, fmt.Errorf("create user: %w", err)
@@ -102,16 +186,20 @@ func createSelfServiceAccount(ctx context.Context, db *sql.DB, username, email, 
 
 	now := time.Now()
 	return &auth.User{
-		ID:           userID,
-		Username:     username,
-		Email:        email,
-		PasswordHash: string(hash),
-		TenantID:     orgID,
-		RoleIDs:      []string{selfServiceRole},
-		Roles:        []*auth.Role{{ID: selfServiceRole, Name: selfServiceRole}},
-		Status:       auth.UserStatusActive,
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		ID:               userID,
+		Username:         username,
+		Email:            email,
+		PasswordHash:     passwordHash,
+		FirstName:        profile.FirstName,
+		LastName:         profile.LastName,
+		Phone:            profile.Phone,
+		OrganizationName: orgName,
+		TenantID:         orgID,
+		RoleIDs:          []string{selfServiceRole},
+		Roles:            []*auth.Role{{ID: selfServiceRole, Name: selfServiceRole}},
+		Status:           auth.UserStatusActive,
+		CreatedAt:        now,
+		UpdatedAt:        now,
 	}, nil
 }
 

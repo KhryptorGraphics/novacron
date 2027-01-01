@@ -4,7 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
 	"testing"
+
+	"github.com/gorilla/mux"
+
+	"github.com/khryptorgraphics/novacron/backend/core/auth"
 )
 
 // Real-Postgres checks of the SQL added by the hardening work (sqlmock does
@@ -14,7 +21,7 @@ import (
 func TestSelfServiceAccountAgainstPostgres(t *testing.T) {
 	db := openTestDB(t)
 	ctx := context.Background()
-	user, err := createSelfServiceAccount(ctx, db, "dana", "dana@example.com", strongPassword)
+	user, err := createSelfServiceAccount(ctx, db, "dana", "dana@example.com", strongPassword, registrationProfile{})
 	if err != nil {
 		t.Fatalf("createSelfServiceAccount: %v", err)
 	}
@@ -26,13 +33,110 @@ func TestSelfServiceAccountAgainstPostgres(t *testing.T) {
 	if role != "viewer" || orgID == defaultOrganizationID || orgID != user.TenantID {
 		t.Fatalf("role=%s org=%s (user.TenantID=%s)", role, orgID, user.TenantID)
 	}
-	if _, err := createSelfServiceAccount(ctx, db, "dana2", "dana@example.com", strongPassword); !errors.Is(err, errAccountExists) {
+	if _, err := createSelfServiceAccount(ctx, db, "dana2", "dana@example.com", strongPassword, registrationProfile{}); !errors.Is(err, errAccountExists) {
 		t.Fatalf("duplicate email: %v", err)
 	}
 	var orgs int
 	if err := db.QueryRow(`SELECT count(*) FROM organizations WHERE name LIKE 'dana%'`).Scan(&orgs); err != nil || orgs != 1 {
 		t.Fatalf("failed signup left an organization behind: %d %v", orgs, err)
 	}
+}
+
+// TestRegistrationProfileAgainstPostgres: register stores the name, phone and
+// organization name, login and /api/auth/me return them from the database,
+// and absent optional fields stay NULL.
+func TestRegistrationProfileAgainstPostgres(t *testing.T) {
+	db := openTestDB(t)
+	setRegistration(t, true)
+	am := auth.NewSimpleAuthManager(testJWTSecret, db)
+	router := mux.NewRouter()
+	registerPublicRoutes(router, am, db, nil, nil, nil)
+	registerAuthSessionRoutes(router, am, db, nil, nil)
+	send := func(req *http.Request, want int) map[string]interface{} {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s: %d %s", req.Method, req.URL.Path, rec.Code, rec.Body)
+		}
+		var body map[string]interface{}
+		decodeJSONBody(t, rec, &body)
+		return body
+	}
+
+	send(mustJSONRequest(t, http.MethodPost, "/api/auth/register", map[string]string{
+		"email": "grace@example.test", "password": strongPassword,
+		"firstName": " Grace ", "lastName": "Hopper", "phone": "+1 555 010 2030", "organizationName": "Compilers Inc",
+	}), http.StatusCreated)
+	send(mustJSONRequest(t, http.MethodPost, "/api/auth/register", map[string]string{
+		"email": "solo@example.test", "password": strongPassword,
+	}), http.StatusCreated)
+
+	var first, last, phone, org sql.NullString
+	row := func(email string) {
+		t.Helper()
+		if err := db.QueryRow(`SELECT u.first_name, u.last_name, u.phone, o.name FROM users u JOIN organizations o ON o.id = u.organization_id WHERE u.email = $1`, email).
+			Scan(&first, &last, &phone, &org); err != nil {
+			t.Fatal(err)
+		}
+	}
+	row("grace@example.test")
+	if first.String != "Grace" || last.String != "Hopper" || phone.String != "+1 555 010 2030" || org.String != "Compilers Inc" {
+		t.Fatalf("stored profile: %q %q %q %q", first.String, last.String, phone.String, org.String)
+	}
+	row("solo@example.test")
+	if first.Valid || last.Valid || phone.Valid || org.String != "solo" {
+		t.Fatalf("absent fields: %v %v %v org=%q", first, last, phone, org.String)
+	}
+
+	login := send(mustJSONRequest(t, http.MethodPost, "/api/auth/login", map[string]string{"email": "grace@example.test", "password": strongPassword}), http.StatusOK)
+	me := mustJSONRequest(t, http.MethodGet, "/api/auth/me", nil)
+	me.Header.Set("Authorization", "Bearer "+login["token"].(string))
+	for name, payload := range map[string]map[string]interface{}{"login": login, "me": send(me, http.StatusOK)} {
+		user := payload["user"].(map[string]interface{})
+		if user["firstName"] != "Grace" || user["lastName"] != "Hopper" || user["phone"] != "+1 555 010 2030" || user["organizationName"] != "Compilers Inc" {
+			t.Fatalf("%s user: %v", name, user)
+		}
+	}
+}
+
+// TestRegistrationDerivedUsernameAgainstPostgres: a second email with the same
+// local part gets a suffixed username and can sign in; a taken email or
+// explicit username still answers 409 and leaves nothing behind.
+func TestRegistrationDerivedUsernameAgainstPostgres(t *testing.T) {
+	db := openTestDB(t)
+	setRegistration(t, true)
+	am := auth.NewSimpleAuthManager(testJWTSecret, db)
+	router := mux.NewRouter()
+	registerPublicRoutes(router, am, db, nil, nil, nil)
+	post := func(path string, body map[string]string, want int) {
+		t.Helper()
+		body["password"] = strongPassword
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, mustJSONRequest(t, http.MethodPost, path, body))
+		if rec.Code != want {
+			t.Fatalf("%s %v: %d %s", path, body["email"], rec.Code, rec.Body)
+		}
+	}
+
+	post("/api/auth/register", map[string]string{"email": "john@a.example"}, http.StatusCreated)
+	post("/api/auth/register", map[string]string{"email": "john@b.example"}, http.StatusCreated)
+	post("/api/auth/register", map[string]string{"email": "john@a.example"}, http.StatusConflict)
+	post("/api/auth/register", map[string]string{"email": "jane@c.example", "username": "john"}, http.StatusConflict)
+
+	var username, org string
+	if err := db.QueryRow(`SELECT u.username, o.name FROM users u JOIN organizations o ON o.id = u.organization_id WHERE u.email = 'john@b.example'`).
+		Scan(&username, &org); err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`^john-[0-9a-f]{6}$`).MatchString(username) || org != username {
+		t.Fatalf("second john: username=%q org=%q", username, org)
+	}
+	var orgs int
+	if err := db.QueryRow(`SELECT count(*) FROM organizations WHERE name LIKE 'john%'`).Scan(&orgs); err != nil || orgs != 2 {
+		t.Fatalf("refused signups left organizations behind: %d %v", orgs, err)
+	}
+	post("/api/auth/login", map[string]string{"email": "john@b.example"}, http.StatusOK)
 }
 
 func TestBootstrapAdminAgainstPostgres(t *testing.T) {

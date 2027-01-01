@@ -50,7 +50,7 @@ func listEnvelope(pagination map[string]interface{}) requestEnvelope {
 }
 
 // M5: volumes carry no organization, so every operation is admin-only; a
-// non-admin caller can neither list, create nor retier a volume.
+// non-admin caller can neither list, create, retier nor delete a volume.
 func TestVolumeAPIIsAdminOnly(t *testing.T) {
 	t.Parallel()
 	store := newSecurityTestStore(t)
@@ -61,6 +61,11 @@ func TestVolumeAPIIsAdminOnly(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("admin create: %d %s", rec.Code, rec.Body)
 	}
+	vols, err := store.ListVolumes(t.Context())
+	if err != nil || len(vols) != 1 {
+		t.Fatalf("list after admin create: %v (%v)", vols, err)
+	}
+	adminVolumeID := vols[0].ID
 
 	for _, role := range []string{"viewer", "user", "operator", ""} {
 		handler := asRole(role, NewVolumeHTTPHandler(resolver))
@@ -70,6 +75,10 @@ func TestVolumeAPIIsAdminOnly(t *testing.T) {
 			"tier": {
 				Query:     "mutation ChangeVolumeTier($id: ID!, $tier: StorageTier!) { changeVolumeTier(id: $id, tier: $tier) { id } }",
 				Variables: map[string]interface{}{"id": "any", "tier": "COLD"},
+			},
+			"delete": {
+				Query:     "mutation DeleteVolume($id: ID!) { deleteVolume(id: $id) }",
+				Variables: map[string]interface{}{"id": adminVolumeID},
 			},
 		} {
 			rec := postEnvelope(t, handler, env)

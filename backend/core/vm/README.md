@@ -16,8 +16,8 @@ block migration, and the guest-paused `qemu-img` disk copies behind
   containerd, process). KVM is the production driver.
 - `driver_kvm.go`, `driver_kvm_migrate.go`, `driver_kvm_network.go`,
   `driver_kvm_enhanced.go` — the KVM path: QEMU launch, block migration,
-  guest networking, and the PCI/GPU passthrough that
-  `NOVACRON_GPU_PASSTHROUGH_ENABLE=1` turns on.
+  guest networking, and PCI/GPU passthrough of the devices a VM names
+  (`VMConfig.PCIPassthroughDevices`), limited to `NOVACRON_PCI_ALLOWLIST`.
 - `driver_process.go` and its limits/watchdog files — native commands, with
   the optional bubblewrap sandbox (`NOVACRON_PROCESS_SANDBOX=bwrap`).
 - `vm_manager.go` — guest registry, placement, `MigrateVM`.

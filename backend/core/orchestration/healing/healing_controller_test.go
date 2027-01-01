@@ -39,6 +39,41 @@ func TestHealthCheckLoopSkipsNilSource(t *testing.T) {
 	assert.NoError(t, hc.StopMonitoring())
 }
 
+func TestUptimeIsHealthyChecksOfAllChecks(t *testing.T) {
+	logger := logrus.New()
+	logger.SetLevel(logrus.ErrorLevel)
+	hc := NewDefaultHealingController(logger, nil)
+
+	outcomes := []bool{true, false, true, true}
+	measured := 0
+	hc.SetHealthSource(func(targetID string) (*HealthSample, error) {
+		if measured == len(outcomes) {
+			return nil, nil // nothing measured is not a check
+		}
+		measured++
+		return &HealthSample{TargetID: targetID, Healthy: outcomes[measured-1]}, nil
+	})
+	target := &HealingTarget{ID: "vm-1", Type: TargetTypeVM, Enabled: true, RecoveryConfig: &RecoveryConfig{}}
+	require.NoError(t, hc.RegisterTarget(target))
+
+	status, err := hc.GetHealthStatus("vm-1")
+	require.NoError(t, err)
+	assert.Nil(t, status.UptimePercentage, "no uptime before the first check")
+
+	for range len(outcomes) + 1 {
+		hc.performHealthChecks()
+	}
+	// The failure detector's assessment must not replace the ratio.
+	require.NoError(t, hc.evaluateTargetHealth(target))
+
+	status, err = hc.GetHealthStatus("vm-1")
+	require.NoError(t, err)
+	assert.Equal(t, 4, status.TotalChecks)
+	assert.Equal(t, 3, status.HealthyChecks)
+	require.NotNil(t, status.UptimePercentage)
+	assert.Equal(t, 75.0, *status.UptimePercentage)
+}
+
 func TestStrategyRecoverReturnsError(t *testing.T) {
 	logger := logrus.New()
 	logger.SetLevel(logrus.ErrorLevel)

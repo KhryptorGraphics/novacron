@@ -1,12 +1,16 @@
 package vm
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/khryptorgraphics/novacron/backend/core/netutil"
 )
 
 func fakePCISysfs(t *testing.T, devices map[string]string) (string, string) {
@@ -63,6 +67,11 @@ func withFakePCISysfs(t *testing.T, devices map[string]string, write func(string
 		t.Fatal(err)
 	}
 	pciWriteSys = write
+	bdfs := make([]string, 0, len(devices))
+	for bdf := range devices {
+		bdfs = append(bdfs, bdf)
+	}
+	t.Setenv("NOVACRON_PCI_ALLOWLIST", strings.Join(bdfs, ","))
 	t.Cleanup(func() {
 		pciSysfsBusDir, pciIOMMUGroupsDir, pciKVMDevicePath, pciWriteSys = oldBus, oldGroups, oldKVM, oldWrite
 	})
@@ -212,4 +221,186 @@ func containsWrite(writes []string, want string) bool {
 		}
 	}
 	return false
+}
+
+func TestAllowedPCIDevices(t *testing.T) {
+	t.Setenv("NOVACRON_PCI_ALLOWLIST", " 0000:0A:00.0, 0000:0a:00.1 ")
+	got, err := AllowedPCIDevices([]string{" 0000:0a:00.0", "0000:0A:00.1"})
+	if err != nil || !slices.Equal(got, []string{"0000:0a:00.0", "0000:0a:00.1"}) {
+		t.Fatalf("allowlisted devices = %v, %v", got, err)
+	}
+	if got, err := AllowedPCIDevices(nil); err != nil || got != nil {
+		t.Fatalf("no devices = %v, %v", got, err)
+	}
+	for name, devices := range map[string][]string{
+		"not listed": {"0000:0b:00.0"},
+		"bad BDF":    {"0a:00.0"},
+		"duplicate":  {"0000:0a:00.0", "0000:0A:00.0"},
+	} {
+		if _, err := AllowedPCIDevices(devices); !errors.Is(err, ErrPCIPassthrough) {
+			t.Errorf("%s: err = %v, want ErrPCIPassthrough", name, err)
+		}
+	}
+	t.Setenv("NOVACRON_PCI_ALLOWLIST", "")
+	if _, err := AllowedPCIDevices([]string{"0000:0a:00.0"}); !errors.Is(err, ErrPCIPassthrough) || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("empty allowlist: err = %v, want passthrough disabled", err)
+	}
+}
+
+// A device sharing the IOMMU group with a requested one is taken from its host
+// driver too, so it needs the allowlist as well -- and nothing may be unbound
+// before every group member passed.
+func TestBindPCIDevicesRefusesGroupPeerOutsideAllowlist(t *testing.T) {
+	const requested = "0000:04:00.0"
+	const peer = "0000:04:00.1"
+	var writes []string
+	d := withFakePCISysfs(t, map[string]string{requested: "0x030000", peer: "0x020000"}, func(path, value string) error {
+		writes = append(writes, path+"="+value)
+		return nil
+	})
+	t.Setenv("NOVACRON_PCI_ALLOWLIST", requested)
+	err := d.bindPCIDevices("vm-peer", []string{requested})
+	if !errors.Is(err, ErrPCIPassthrough) || !strings.Contains(err.Error(), peer) {
+		t.Fatalf("err = %v, want a refusal naming %s", err, peer)
+	}
+	if len(writes) != 0 {
+		t.Fatalf("refused bind touched sysfs: %v", writes)
+	}
+	if got := readPCILedger(t, d); len(got) != 0 {
+		t.Fatalf("refused bind left ledger entries: %#v", got)
+	}
+}
+
+func TestBindPCIDevicesLeavesBridgesOnTheHost(t *testing.T) {
+	const requested = "0000:05:00.0"
+	const bridge = "0000:05:00.1"
+	var writes []string
+	d := withFakePCISysfs(t, map[string]string{requested: "0x030000", bridge: "0x060400"}, func(path, value string) error {
+		writes = append(writes, filepath.Base(filepath.Dir(path))+"/"+filepath.Base(path)+"="+value)
+		return nil
+	})
+	t.Setenv("NOVACRON_PCI_ALLOWLIST", requested)
+	if err := d.bindPCIDevices("vm-bridge", []string{requested}); err != nil {
+		t.Fatalf("bindPCIDevices: %v", err)
+	}
+	if !containsWrite(writes, "vfio-pci/bind="+requested) {
+		t.Fatalf("requested device not bound: %v", writes)
+	}
+	for _, w := range writes {
+		if strings.HasSuffix(w, "="+bridge) {
+			t.Fatalf("bridge must stay on its host driver, got write %q", w)
+		}
+	}
+}
+
+// A device the operator bound to vfio-pci before the VM started is not ours to
+// take away when it stops.
+func TestReleaseLeavesPreBoundDeviceOnVFIO(t *testing.T) {
+	const bdf = "0000:06:00.0"
+	var writes []string
+	d := withFakePCISysfs(t, map[string]string{bdf: "0x030000"}, func(path, value string) error {
+		writes = append(writes, path+"="+value)
+		return nil
+	})
+	link := filepath.Join(pciSysfsBusDir, "devices", bdf, "driver")
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(pciSysfsBusDir, "drivers", "vfio-pci"), link); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.bindPCIDevices("vm-prebound", []string{bdf}); err != nil {
+		t.Fatalf("bindPCIDevices: %v", err)
+	}
+	d.releasePCIDevices("vm-prebound")
+	if len(writes) != 0 {
+		t.Fatalf("a pre-bound device was rebound: %v", writes)
+	}
+	if got := readPCILedger(t, d); len(got) != 0 {
+		t.Fatalf("release left ledger entries: %#v", got)
+	}
+}
+
+// After an api-server restart the new driver process takes the old one's ledger
+// records: a re-adopted VM's devices are released when it stops, a dead VM's
+// devices go back to their host driver at once.
+func TestReclaimPCIBindingsAfterRestart(t *testing.T) {
+	const adopted = "0000:07:00.0"
+	const dead = "0000:07:00.1"
+	var writes []string
+	d := withFakePCISysfs(t, map[string]string{adopted: "0x030000", dead: "0x030000"}, func(path, value string) error {
+		writes = append(writes, filepath.Base(filepath.Dir(path))+"/"+filepath.Base(path)+"="+value)
+		return nil
+	})
+	for _, vmID := range []string{"vm-adopted", "vm-dead"} {
+		if err := os.MkdirAll(filepath.Join(d.vmBasePath, vmID), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := d.withPCILedger(func(rec map[string]pciBindingRecord) (map[string]pciBindingRecord, error) {
+		rec[adopted] = pciBindingRecord{BDF: adopted, VMID: "vm-adopted", Owner: "previous", PreviousDriver: "nvidia", IOMMUGroup: "7"}
+		rec[dead] = pciBindingRecord{BDF: dead, VMID: "vm-dead", Owner: "previous", PreviousDriver: "nvidia", IOMMUGroup: "7"}
+		return rec, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d.vms = map[string]*KVMVMInfo{"vm-adopted": {ID: "vm-adopted"}}
+
+	d.reclaimPCIBindings()
+	if !containsWrite(writes, "nvidia/bind="+dead) || containsWrite(writes, "nvidia/bind="+adopted) {
+		t.Fatalf("reclaim must release only the dead VM's device: %v", writes)
+	}
+	ledger := readPCILedger(t, d)
+	if len(ledger) != 1 || ledger[adopted].Owner != d.pciOwnerNonce {
+		t.Fatalf("adopted VM's record must be taken over: %#v", ledger)
+	}
+
+	d.releasePCIDevices("vm-adopted")
+	if !containsWrite(writes, "nvidia/bind="+adopted) {
+		t.Fatalf("stopping the adopted VM must release its device: %v", writes)
+	}
+}
+
+func TestMigrateVMRefusesPCIPassthroughGuest(t *testing.T) {
+	m, err := NewVMManager(VMManagerConfig{})
+	if err != nil {
+		t.Fatalf("NewVMManager: %v", err)
+	}
+	defer m.Shutdown()
+	vm, err := NewVM(VMConfig{ID: "mig-pci", Name: "mp", Type: VMTypeKVM, PCIPassthroughDevices: []string{"0000:01:00.0"}})
+	if err != nil {
+		t.Fatalf("NewVM: %v", err)
+	}
+	vm.SetState(StateRunning)
+	drv := &uriRecordingDriver{}
+	_, err = m.migrateVM(context.Background(), vm, drv, map[string]string{"target_node": "node-b", "uri": "tcp:127.0.0.1:59998"})
+	if !errors.Is(err, ErrPCIPassthrough) {
+		t.Fatalf("err = %v, want ErrPCIPassthrough", err)
+	}
+	if drv.calls != 0 || vm.State() != StateRunning {
+		t.Fatalf("refused migration reached the driver (%d calls) or changed state %s", drv.calls, vm.State())
+	}
+}
+
+// The device list is part of config.json, which is what a restarted api-server
+// re-adopts the VM from.
+func TestKVMCreatePersistsPCIDevices(t *testing.T) {
+	if _, err := os.Stat(netutil.FixedPath("qemu-img")); err != nil {
+		t.Skip("qemu-img is not installed")
+	}
+	d := &KVMDriverEnhanced{vmBasePath: t.TempDir(), vms: map[string]*KVMVMInfo{}}
+	if _, err := d.Create(context.Background(), VMConfig{ID: "pci-cfg", Name: "p", DiskSizeGB: 1, PCIPassthroughDevices: []string{"0000:0A:00.0"}}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(d.vmBasePath, "pci-cfg", "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg VMConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.PCIPassthroughDevices, []string{"0000:0a:00.0"}) {
+		t.Fatalf("config.json pci_devices = %v", cfg.PCIPassthroughDevices)
+	}
 }

@@ -29,6 +29,12 @@ RUN --mount=type=cache,target=/root/.npm \
 # `next dev` on the bind-mounted source.
 FROM deps AS builder
 
+# Sign-up's terms links, inlined by the build (empty: no acceptance asked).
+ARG NEXT_PUBLIC_TERMS_URL=""
+ARG NEXT_PUBLIC_PRIVACY_URL=""
+ENV NEXT_PUBLIC_TERMS_URL=${NEXT_PUBLIC_TERMS_URL} \
+    NEXT_PUBLIC_PRIVACY_URL=${NEXT_PUBLIC_PRIVACY_URL}
+
 COPY frontend/ ./
 
 RUN npm run build

@@ -87,14 +87,8 @@ type DatabaseConfig struct {
 
 // AuthConfig holds authentication configuration
 type AuthConfig struct {
-	Secret                string        `json:"-" env:"AUTH_SECRET" default:"changeme_in_production"`
-	SessionExpiry         time.Duration `json:"session_expiry" env:"AUTH_SESSION_EXPIRY" default:"24h"`
-	TokenLength           int           `json:"token_length" env:"AUTH_TOKEN_LENGTH" default:"32"`
-	MaxSessionsPerUser    int           `json:"max_sessions_per_user" env:"AUTH_MAX_SESSIONS_PER_USER" default:"5"`
-	PasswordMinLength     int           `json:"password_min_length" env:"AUTH_PASSWORD_MIN_LENGTH" default:"8"`
-	RequirePasswordMixed  bool          `json:"require_password_mixed" env:"AUTH_REQUIRE_PASSWORD_MIXED" default:"true"`
-	RequirePasswordNumber bool          `json:"require_password_number" env:"AUTH_REQUIRE_PASSWORD_NUMBER" default:"true"`
-	RequirePasswordSymbol bool          `json:"require_password_symbol" env:"AUTH_REQUIRE_PASSWORD_SYMBOL" default:"true"`
+	Secret             string `json:"-" env:"AUTH_SECRET" default:"changeme_in_production"`
+	MaxSessionsPerUser int    `json:"max_sessions_per_user" env:"AUTH_MAX_SESSIONS_PER_USER" default:"5"`
 	// AllowRegistration opens the unauthenticated /auth/register route. Off by
 	// default; when on, each self-registered account gets its own new
 	// organization and the viewer role until an admin promotes it.
@@ -116,12 +110,7 @@ const minTwoFactorKeyLength = 32
 
 // VMConfig holds VM management configuration
 type VMConfig struct {
-	StoragePath         string        `json:"storage_path" env:"STORAGE_PATH" default:"/var/lib/novacron/vms"`
-	HypervisorAddrs     []string      `json:"hypervisor_addrs" env:"HYPERVISOR_ADDRS" default:"localhost:9000"`
-	DefaultCPUShares    int           `json:"default_cpu_shares" env:"VM_DEFAULT_CPU_SHARES" default:"1024"`
-	DefaultMemoryMB     int           `json:"default_memory_mb" env:"VM_DEFAULT_MEMORY_MB" default:"512"`
-	MaxVMsPerNode       int           `json:"max_vms_per_node" env:"VM_MAX_PER_NODE" default:"100"`
-	HealthCheckInterval time.Duration `json:"health_check_interval" env:"VM_HEALTH_CHECK_INTERVAL" default:"30s"`
+	StoragePath string `json:"storage_path" env:"STORAGE_PATH" default:"/var/lib/novacron/vms"`
 }
 
 // LoggingConfig holds logging configuration
@@ -252,13 +241,7 @@ func Load() (*Config, error) {
 
 	config.Auth = AuthConfig{
 		Secret:                     authSecret,
-		SessionExpiry:              env.positiveDuration("AUTH_SESSION_EXPIRY", 24*time.Hour),
-		TokenLength:                env.intInRange("AUTH_TOKEN_LENGTH", 32, 16, 1024),
 		MaxSessionsPerUser:         env.intInRange("AUTH_MAX_SESSIONS_PER_USER", 5, 1, 1000),
-		PasswordMinLength:          env.intInRange("AUTH_PASSWORD_MIN_LENGTH", 8, 0, 1024),
-		RequirePasswordMixed:       env.boolean("AUTH_REQUIRE_PASSWORD_MIXED", true),
-		RequirePasswordNumber:      env.boolean("AUTH_REQUIRE_PASSWORD_NUMBER", true),
-		RequirePasswordSymbol:      env.boolean("AUTH_REQUIRE_PASSWORD_SYMBOL", true),
 		AllowRegistration:          env.boolean("NOVACRON_ALLOW_REGISTRATION", false),
 		BootstrapAdminEmail:        strings.TrimSpace(os.Getenv("NOVACRON_BOOTSTRAP_ADMIN_EMAIL")),
 		BootstrapAdminUsername:     strings.TrimSpace(os.Getenv("NOVACRON_BOOTSTRAP_ADMIN_USERNAME")),
@@ -269,12 +252,7 @@ func Load() (*Config, error) {
 
 	// Load VM configuration
 	config.VM = VMConfig{
-		StoragePath:         env.str("STORAGE_PATH", "/var/lib/novacron/vms"),
-		HypervisorAddrs:     env.list("HYPERVISOR_ADDRS", "localhost:9000"),
-		DefaultCPUShares:    env.intInRange("VM_DEFAULT_CPU_SHARES", 1024, 1, 1<<20),
-		DefaultMemoryMB:     env.intInRange("VM_DEFAULT_MEMORY_MB", 512, 1, 1<<30),
-		MaxVMsPerNode:       env.intInRange("VM_MAX_PER_NODE", 100, 1, 1<<20),
-		HealthCheckInterval: env.positiveDuration("VM_HEALTH_CHECK_INTERVAL", 30*time.Second),
+		StoragePath: env.str("STORAGE_PATH", "/var/lib/novacron/vms"),
 	}
 
 	// Load email configuration (SMTP_HOST empty disables email delivery)
@@ -363,10 +341,6 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("NOVACRON_BOOTSTRAP_ADMIN_EMAIL %q is not an email address", e)
 	}
 
-	if c.Auth.PasswordMinLength < 6 {
-		return fmt.Errorf("AUTH_PASSWORD_MIN_LENGTH must be at least 6")
-	}
-
 	if c.Database.URL == "" {
 		return fmt.Errorf("DB_URL must be set")
 	}
@@ -415,10 +389,6 @@ func (c *Config) Validate() error {
 	// text in production.
 	if c.InsecurePeersInProduction() && !c.Fabric.AllowInsecurePeers {
 		return fmt.Errorf("ENVIRONMENT=production and this node talks to fabric peers (NOVACRON_MIGRATION_SECRET, NOVACRON_NODE_SECRETS, NOVACRON_JOIN_PEERS, NOVACRON_PEERS or NOVACRON_JOIN_ADDR is set) over plain http: set NOVACRON_PEER_SCHEME=https with TLS_ENABLED=true, TLS_CERT_FILE and TLS_KEY_FILE on every node (NOVACRON_PEER_CA_FILE for a private CA), or NOVACRON_ALLOW_INSECURE_PEERS=1 to accept clear-text node-to-node traffic")
-	}
-
-	if len(c.VM.HypervisorAddrs) == 0 {
-		return fmt.Errorf("HYPERVISOR_ADDRS must list at least one address")
 	}
 
 	validLogLevels := []string{"debug", "info", "warn", "error"}

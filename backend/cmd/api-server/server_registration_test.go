@@ -92,7 +92,7 @@ func TestRegistrationCreatesOwnOrganizationAsViewer(t *testing.T) {
 		WithArgs("alice", sqlmock.AnyArg()).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(orgID))
 	mock.ExpectQuery(regexp.QuoteMeta(sqlInsertSelfServiceUser)).
-		WithArgs("alice", "alice@example.com", sqlmock.AnyArg(), "viewer", orgID).
+		WithArgs("alice", "alice@example.com", sqlmock.AnyArg(), "viewer", orgID, "", "", "").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("u-1"))
 	mock.ExpectCommit()
 
@@ -103,6 +103,65 @@ func TestRegistrationCreatesOwnOrganizationAsViewer(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestRegistrationPersistsProfile: the name, phone and organization name the
+// form sends are stored trimmed and returned, and the new organization takes
+// that name.
+func TestRegistrationPersistsProfile(t *testing.T) {
+	setRegistration(t, true)
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectBegin()
+	mock.ExpectQuery(regexp.QuoteMeta(sqlInsertSelfServiceOrg)).
+		WithArgs("Acme Corp", sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("o-1"))
+	mock.ExpectQuery(regexp.QuoteMeta(sqlInsertSelfServiceUser)).
+		WithArgs("alice", "alice@example.com", sqlmock.AnyArg(), "viewer", "o-1", "Alice", "Smith", "+1 555 123 4567").
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("u-1"))
+	mock.ExpectCommit()
+
+	rec := postRegister(t, db, map[string]string{
+		"email": "alice@example.com", "password": strongPassword,
+		"firstName": " Alice ", "lastName": "Smith", "phone": " +1 555 123 4567 ", "organizationName": "  Acme Corp ",
+	})
+	out := decodeLifecycleBody(t, rec)
+	if rec.Code != http.StatusCreated || out["firstName"] != "Alice" || out["lastName"] != "Smith" ||
+		out["phone"] != "+1 555 123 4567" || out["organizationName"] != "Acme Corp" {
+		t.Fatalf("registration: %d %s", rec.Code, rec.Body)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRegistrationRejectsUnstorableProfile: values the columns cannot hold are
+// refused with the field named, before the database (never truncated, never a
+// 500).
+func TestRegistrationRejectsUnstorableProfile(t *testing.T) {
+	setRegistration(t, true)
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for field, value := range map[string]string{
+		"firstName":        strings.Repeat("é", 101),
+		"lastName":         "Smi\x00th",
+		"phone":            strings.Repeat("1", 21),
+		"organizationName": strings.Repeat("o", 101),
+	} {
+		rec := postRegister(t, db, map[string]string{"email": "a@example.com", "password": strongPassword, field: value})
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), field) {
+			t.Fatalf("%s: %d %s", field, rec.Code, rec.Body)
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("an invalid profile reached the database: %v", err)
 	}
 }
 

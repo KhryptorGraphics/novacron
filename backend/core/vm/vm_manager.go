@@ -517,6 +517,65 @@ func (m *VMManager) AddVM(vm *VM) {
 	m.vms[config.ID] = vm
 }
 
+// stoppedLoader is a driver that can resume managing a VM stopped before this
+// process started (KVMDriverEnhanced.LoadStopped).
+type stoppedLoader interface {
+	LoadStopped(config VMConfig) error
+}
+
+// Restore resumes managing a VM this node already owns after a process restart.
+// running says its guest process is still alive (the driver adopts it);
+// otherwise the driver reloads it from disk so it can be started and deleted.
+// Its resources are accounted as at create time, without quota checks: the VM
+// already exists. A VM the manager already knows is left alone.
+func (m *VMManager) Restore(config VMConfig, running bool) error {
+	if _, err := m.GetVM(config.ID); err == nil {
+		return nil
+	}
+	vm, err := NewVM(config)
+	if err != nil {
+		return err
+	}
+	if running {
+		vm.SetState(StateRunning)
+	} else {
+		driver, err := m.getDriverForVM(vm)
+		if err != nil {
+			return err
+		}
+		loader, ok := driver.(stoppedLoader)
+		if !ok {
+			return fmt.Errorf("VM %s: driver %T cannot reload a stopped VM", config.ID, driver)
+		}
+		if err := loader.LoadStopped(config); err != nil {
+			return err
+		}
+		vm.SetState(StateStopped)
+	}
+
+	m.vmsMutex.Lock()
+	m.vms[vm.ID()] = vm
+	m.vmsMutex.Unlock()
+
+	cpuUnits := cpuAllocationForVM(vm)
+	memoryMB := int64(vm.config.MemoryMB)
+	m.resourceMutex.Lock()
+	m.allocatedCPU += cpuUnits
+	m.allocatedMemoryMB += memoryMB
+	m.resourceMutex.Unlock()
+
+	if tenantID := strings.TrimSpace(vm.config.TenantID); tenantID != "" {
+		m.tenantMutex.Lock()
+		usage := m.ensureTenantUsageLocked(tenantID)
+		usage.VMCount++
+		usage.CPUUnits += cpuUnits
+		usage.MemoryMB += memoryMB
+		usage.VMIDs[vm.ID()] = struct{}{}
+		m.tenantMutex.Unlock()
+	}
+	return nil
+}
+
 // RemoveVM removes a VM from the manager
 func (m *VMManager) RemoveVM(vmID string) {
 	m.vmsMutex.Lock()

@@ -1,14 +1,16 @@
 package policy
 
 import (
+	"errors"
 	"fmt"
-	"math"
 	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/google/cel-go/cel"
 	"github.com/robfig/cron/v3"
 	"github.com/sirupsen/logrus"
 )
@@ -21,7 +23,8 @@ var policyCronParser = cron.NewParser(
 
 // DefaultPolicyEvaluator implements the PolicyEvaluator interface
 type DefaultPolicyEvaluator struct {
-	logger *logrus.Logger
+	logger   *logrus.Logger
+	programs sync.Map // CEL expression -> cel.Program
 }
 
 // NewDefaultPolicyEvaluator creates a new policy evaluator
@@ -85,6 +88,7 @@ func (e *DefaultPolicyEvaluator) EvaluateRule(rule *PolicyRule, context *PolicyE
 				Expected:    condition.Value,
 				Matched:     false,
 				Explanation: fmt.Sprintf("Evaluation error: %s", err.Error()),
+				Error:       err.Error(),
 			}
 		}
 
@@ -151,16 +155,34 @@ func (e *DefaultPolicyEvaluator) EvaluateCondition(condition *RuleCondition, con
 	return result.Matched, nil
 }
 
-// EvaluateExpression evaluates a CEL expression
+// EvaluateExpression evaluates a CEL expression against the context. It
+// returns a bool, or an error when the expression does not compile, reads a
+// missing key or does not yield a boolean.
 func (e *DefaultPolicyEvaluator) EvaluateExpression(expression string, context *PolicyEvaluationContext) (interface{}, error) {
-	// Simplified CEL expression evaluator
-	// In a real implementation, you would use the CEL library
+	program, ok := e.programs.Load(expression)
+	if !ok {
+		compiled, err := compileExpression(expression)
+		if err != nil {
+			return nil, err
+		}
+		program, _ = e.programs.LoadOrStore(expression, compiled)
+	}
 
-	// Replace context variables in the expression
-	processedExpression := e.replaceContextVariables(expression, context)
+	value, _, err := program.(cel.Program).Eval(celVariables(context))
+	if err != nil {
+		return nil, err
+	}
+	matched, ok := value.Value().(bool)
+	if !ok {
+		return nil, fmt.Errorf("expression yields %s, not bool", value.Type().TypeName())
+	}
+	return matched, nil
+}
 
-	// Simple expression evaluation
-	return e.evaluateSimpleExpression(processedExpression)
+// CompileExpression reports why a CEL expression cannot be evaluated.
+func (e *DefaultPolicyEvaluator) CompileExpression(expression string) error {
+	_, err := compileExpression(expression)
+	return err
 }
 
 // Private methods
@@ -181,10 +203,20 @@ func (e *DefaultPolicyEvaluator) evaluateConditionWithResult(condition *RuleCond
 	}
 
 	// Get actual value from context
+	existence := condition.Operator == OperatorExists || condition.Operator == OperatorNotExists
 	actualValue, err := e.getContextValue(condition.Field, context)
-	if err != nil {
-		result.Explanation = fmt.Sprintf("Failed to get field value: %s", err.Error())
-		return result, nil
+	var absent fieldAbsentError
+	switch {
+	case errors.As(err, &absent):
+		// exists and not_exists are answered by the absence itself.
+		if !existence {
+			result.Explanation = fmt.Sprintf("Failed to get field value: %s", err.Error())
+			return result, nil
+		}
+	case err != nil:
+		return nil, err // there is no field of this name
+	case existence && !strings.Contains(condition.Field, ".") && isUnset(actualValue):
+		actualValue = nil
 	}
 
 	result.Actual = actualValue
@@ -220,29 +252,34 @@ func (e *DefaultPolicyEvaluator) evaluateCELCondition(condition *RuleCondition, 
 		Expected:    true, // CEL expressions should evaluate to true
 	}
 
-	// Evaluate CEL expression
 	expressionResult, err := e.EvaluateExpression(condition.CELExpression, context)
 	if err != nil {
-		result.Explanation = fmt.Sprintf("CEL expression evaluation failed: %s", err.Error())
-		return result, err
+		return nil, err
 	}
 
 	result.Actual = expressionResult
-
-	// Check if result is boolean true
-	if boolResult, ok := expressionResult.(bool); ok {
-		result.Matched = boolResult
-		if boolResult {
-			result.Explanation = "CEL expression evaluated to true"
-		} else {
-			result.Explanation = "CEL expression evaluated to false"
-		}
-	} else {
-		result.Matched = false
-		result.Explanation = fmt.Sprintf("CEL expression returned non-boolean value: %v", expressionResult)
-	}
+	result.Matched = expressionResult == true
+	result.Explanation = fmt.Sprintf("CEL expression evaluated to %t", result.Matched)
 
 	return result, nil
+}
+
+// fieldAbsentError reports a field for which the context carries no value, as
+// opposed to a field name that does not exist.
+type fieldAbsentError string
+
+func (e fieldAbsentError) Error() string { return string(e) }
+
+// isUnset reports a direct context field the request did not fill in.
+func isUnset(value interface{}) bool {
+	switch v := value.(type) {
+	case string:
+		return v == ""
+	case time.Time:
+		return v.IsZero()
+	default:
+		return false
+	}
 }
 
 func (e *DefaultPolicyEvaluator) getContextValue(field string, context *PolicyEvaluationContext) (interface{}, error) {
@@ -286,7 +323,7 @@ func (e *DefaultPolicyEvaluator) getNestedValue(field string, context *PolicyEva
 				return value, nil
 			}
 		}
-		return nil, fmt.Errorf("label not found: %s", key)
+		return nil, fieldAbsentError("label not found: " + key)
 
 	case "tags":
 		if context.Tags != nil {
@@ -294,7 +331,7 @@ func (e *DefaultPolicyEvaluator) getNestedValue(field string, context *PolicyEva
 				return value, nil
 			}
 		}
-		return nil, fmt.Errorf("tag not found: %s", key)
+		return nil, fieldAbsentError("tag not found: " + key)
 
 	case "metrics":
 		if context.Metrics != nil {
@@ -302,7 +339,7 @@ func (e *DefaultPolicyEvaluator) getNestedValue(field string, context *PolicyEva
 				return value, nil
 			}
 		}
-		return nil, fmt.Errorf("metric not found: %s", key)
+		return nil, fieldAbsentError("metric not found: " + key)
 
 	case "attributes":
 		if context.Attributes != nil {
@@ -310,7 +347,7 @@ func (e *DefaultPolicyEvaluator) getNestedValue(field string, context *PolicyEva
 				return value, nil
 			}
 		}
-		return nil, fmt.Errorf("attribute not found: %s", key)
+		return nil, fieldAbsentError("attribute not found: " + key)
 
 	case "event_data":
 		if context.EventData != nil {
@@ -318,7 +355,7 @@ func (e *DefaultPolicyEvaluator) getNestedValue(field string, context *PolicyEva
 				return value, nil
 			}
 		}
-		return nil, fmt.Errorf("event data not found: %s", key)
+		return nil, fieldAbsentError("event data not found: " + key)
 
 	default:
 		return nil, fmt.Errorf("unknown nested field prefix: %s", prefix)
@@ -539,116 +576,6 @@ func (e *DefaultPolicyEvaluator) cronMatches(expression, timezone string, now ti
 	minute := localNow.Truncate(time.Minute)
 	next := sched.Next(minute.Add(-time.Second))
 	return !next.Before(minute) && next.Before(minute.Add(time.Minute))
-}
-
-func (e *DefaultPolicyEvaluator) replaceContextVariables(expression string, context *PolicyEvaluationContext) string {
-	// Simple variable replacement
-	replacements := map[string]string{
-		"${resource_type}": string(context.ResourceType),
-		"${resource_id}":   context.ResourceID,
-		"${namespace}":     context.Namespace,
-		"${user}":          context.User,
-		"${event_type}":    context.EventType,
-	}
-
-	result := expression
-	for placeholder, value := range replacements {
-		result = strings.ReplaceAll(result, placeholder, value)
-	}
-
-	// Replace nested variables (simplified)
-	if context.Labels != nil {
-		for key, value := range context.Labels {
-			placeholder := fmt.Sprintf("${labels.%s}", key)
-			result = strings.ReplaceAll(result, placeholder, value)
-		}
-	}
-
-	if context.Metrics != nil {
-		for key, value := range context.Metrics {
-			placeholder := fmt.Sprintf("${metrics.%s}", key)
-			result = strings.ReplaceAll(result, placeholder, fmt.Sprintf("%f", value))
-		}
-	}
-
-	return result
-}
-
-func (e *DefaultPolicyEvaluator) evaluateSimpleExpression(expression string) (interface{}, error) {
-	// Simplified expression evaluator
-	// In a real implementation, you would use a proper expression parser
-
-	expression = strings.TrimSpace(expression)
-
-	// Handle boolean literals
-	if expression == "true" {
-		return true, nil
-	}
-	if expression == "false" {
-		return false, nil
-	}
-
-	// Handle numeric literals
-	if floatVal, err := strconv.ParseFloat(expression, 64); err == nil {
-		return floatVal, nil
-	}
-
-	// Handle string literals
-	if strings.HasPrefix(expression, `"`) && strings.HasSuffix(expression, `"`) {
-		return strings.Trim(expression, `"`), nil
-	}
-
-	// Handle simple comparisons
-	if strings.Contains(expression, ">") {
-		return e.evaluateComparison(expression, ">")
-	}
-	if strings.Contains(expression, "<") {
-		return e.evaluateComparison(expression, "<")
-	}
-	if strings.Contains(expression, "==") {
-		return e.evaluateComparison(expression, "==")
-	}
-
-	// Default to string value
-	return expression, nil
-}
-
-func (e *DefaultPolicyEvaluator) evaluateComparison(expression, operator string) (bool, error) {
-	parts := strings.SplitN(expression, operator, 2)
-	if len(parts) != 2 {
-		return false, fmt.Errorf("invalid comparison expression: %s", expression)
-	}
-
-	left := strings.TrimSpace(parts[0])
-	right := strings.TrimSpace(parts[1])
-
-	// Convert to numbers if possible
-	leftVal, leftErr := strconv.ParseFloat(left, 64)
-	rightVal, rightErr := strconv.ParseFloat(right, 64)
-
-	if leftErr == nil && rightErr == nil {
-		// Numeric comparison
-		switch operator {
-		case ">":
-			return leftVal > rightVal, nil
-		case "<":
-			return leftVal < rightVal, nil
-		case "==":
-			return math.Abs(leftVal-rightVal) < 1e-9, nil
-		}
-	} else {
-		// String comparison
-		switch operator {
-		case ">":
-			return left > right, nil
-		case "<":
-			return left < right, nil
-		case "==":
-			return left == right, nil
-		}
-	}
-
-	return false, fmt.Errorf("unsupported comparison operator: %s", operator)
 }
 
 // Formatting methods for explanations

@@ -3,12 +3,18 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/gorilla/mux"
+
+	"github.com/khryptorgraphics/novacron/backend/core/auth"
 )
 
 // TestSessionSQLAgainstPostgres runs the session statements (inet cast,
@@ -82,6 +88,113 @@ func TestSessionSQLAgainstPostgres(t *testing.T) {
 		t.Fatalf("sweep: %v", err)
 	} else if n, _ := res.RowsAffected(); n != 1 {
 		t.Fatalf("sweep removed %d rows, want 1", n)
+	}
+}
+
+// TestSessionListAndRevokeAgainstPostgres drives the session routes on a real
+// database: the list carries the sign-in IP and user agent and marks the
+// caller's session; another user's session is 404 and stays live; a revoked
+// session's access and refresh tokens are refused.
+func TestSessionListAndRevokeAgainstPostgres(t *testing.T) {
+	db := openTestDB(t)
+	ctx := context.Background()
+	am := auth.NewSimpleAuthManager(testJWTSecret, db)
+	router := mux.NewRouter()
+	registerAuthSessionRoutes(router, am, db, nil, nil)
+
+	type signIn struct{ id, access, refresh string }
+	account := func(name string) *auth.User {
+		t.Helper()
+		user, err := createSelfServiceAccount(ctx, db, name, name+"@example.test", strongPassword, registrationProfile{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return user
+	}
+	login := func(user *auth.User, ip, agent string) signIn {
+		t.Helper()
+		sess, refresh, err := createSession(ctx, db, user.ID, ip, agent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		access, err := issueSessionToken(am.GetJWTSecret(), user, sess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signIn{sess.ID, access, refresh}
+	}
+	send := func(req *http.Request, access string, want int) []byte {
+		t.Helper()
+		if access != "" {
+			req.Header.Set("Authorization", "Bearer "+access)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s: want %d, got %d (%s)", req.Method, req.URL.Path, want, rec.Code, rec.Body)
+		}
+		return rec.Body.Bytes()
+	}
+	list := func(access string) map[string]SessionResponse {
+		t.Helper()
+		var sessions []SessionResponse
+		if err := json.Unmarshal(send(httptest.NewRequest(http.MethodGet, "/api/auth/sessions", nil), access, http.StatusOK), &sessions); err != nil {
+			t.Fatal(err)
+		}
+		byID := make(map[string]SessionResponse, len(sessions))
+		for _, s := range sessions {
+			byID[s.ID] = s
+		}
+		return byID
+	}
+	revoke := func(id, access string, want int) {
+		t.Helper()
+		send(httptest.NewRequest(http.MethodDelete, "/api/auth/sessions/"+id, nil), access, want)
+	}
+	refresh := func(token string, want int) {
+		t.Helper()
+		send(mustJSONRequest(t, http.MethodPost, "/api/auth/refresh", map[string]string{"refreshToken": token}), "", want)
+	}
+
+	alice, mallory := account("alice"), account("mallory")
+	current := login(alice, "192.0.2.10", "agent/current")
+	other := login(alice, "", "agent/other")
+	foreign := login(mallory, "2001:db8::7", "agent/mallory")
+
+	got := list(current.access)
+	if len(got) != 2 {
+		t.Fatalf("alice's sessions: %#v", got)
+	}
+	if s := got[current.id]; !s.Current || s.IPAddress != "192.0.2.10" || s.UserAgent != "agent/current" {
+		t.Fatalf("current session: %#v", s)
+	}
+	if s := got[other.id]; s.Current || s.IPAddress != "" || s.UserAgent != "agent/other" {
+		t.Fatalf("other session: %#v", s)
+	}
+
+	// Another user's session: 404, and it keeps working.
+	revoke(foreign.id, current.access, http.StatusNotFound)
+	if s := list(foreign.access)[foreign.id]; !s.Current || s.IPAddress != "2001:db8::7" {
+		t.Fatalf("mallory's session: %#v", s)
+	}
+
+	revoke(other.id, current.access, http.StatusOK)
+	send(httptest.NewRequest(http.MethodGet, "/api/auth/sessions", nil), other.access, http.StatusUnauthorized)
+	refresh(other.refresh, http.StatusUnauthorized)
+	revoke(other.id, current.access, http.StatusNotFound)
+
+	third := login(alice, "192.0.2.11", "agent/third")
+	var result struct{ Revoked int64 }
+	if err := json.Unmarshal(send(httptest.NewRequest(http.MethodPost, "/api/auth/sessions/revoke-others", nil), current.access, http.StatusOK), &result); err != nil || result.Revoked != 1 {
+		t.Fatalf("revoke-others: %+v %v", result, err)
+	}
+	refresh(third.refresh, http.StatusUnauthorized)
+	if got := list(current.access); len(got) != 1 || !got[current.id].Current {
+		t.Fatalf("after revoke-others: %#v", got)
+	}
+	refresh(current.refresh, http.StatusOK)
+	if got := list(foreign.access); len(got) != 1 {
+		t.Fatalf("mallory lost sessions: %#v", got)
 	}
 }
 

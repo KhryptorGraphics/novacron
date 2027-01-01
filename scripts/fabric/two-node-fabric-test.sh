@@ -16,6 +16,7 @@
 #   5b. the work-unit API stages a >1 MiB artifact to the peer, runs a workload
 #      that verifies it, and completes a retry from the failed attempt's
 #      checkpoint (a >1 MiB body is what the old JSON cap truncated)
+#   5e. a stopped VM starts and deletes after node A's api-server restarts
 #   6. the SAME VM migrates back B->A over A's stale dest state (bounce-back)
 #   7. killing node A mid-migration and restarting it reconciles honestly:
 #      the durable job row reads "interrupted" (never "running"), exactly one
@@ -1180,6 +1181,72 @@ else
   # Free both guests' memory for the assertions that follow.
   [ -n "$BK_RESTORED" ] && api b DELETE "/api/vms/$BK_RESTORED" >/dev/null
   [ -n "$BK_VM" ] && api a DELETE "/api/vms/$BK_VM" >/dev/null
+fi
+
+# --- assertion 5e: a stopped VM survives an api-server restart ---------------
+# A restarted api-server rebuilds its VM manager from its own rows and disks.
+# Before that reload covered stopped VMs, every one of them answered 404 to
+# start after a restart (or a host reboot), and a delete left its disk behind.
+head2 "assertion 5e: a stopped VM starts and deletes after node A restarts"
+if [ "$HAVE_QEMU" = "0" ]; then
+  skip "stopped VM across restart" "qemu not installed"
+elif [ -z "${IMG_NAME:-}" ]; then
+  skip "stopped VM across restart" "no cirros image (see the queue assertion above)"
+else
+  RS_MSG=""
+  rs_json="$(api a POST /api/vms "{\"name\":\"rs-$RUN_ID\",\"image\":\"$IMG_NAME\",\"memory_mb\":256,\"vcpus\":1,\"disk_size_gb\":1,\"node_id\":\"fab-a\"}" 120)"
+  RS_VM="$(json_get 'd.get("id","")' "$rs_json")"
+  [ -n "$RS_VM" ] || RS_MSG="VM create failed: $rs_json"
+  if [ -z "$RS_MSG" ]; then
+    api a POST "/api/vms/$RS_VM/start" >/dev/null
+    api a POST "/api/vms/$RS_VM/stop" >/dev/null
+    rs_stop="$(json_get 'd.get("state","")' "$(api a GET "/api/vms/$RS_VM")")"
+    [ "$rs_stop" = "stopped" ] || RS_MSG="VM not stopped before the restart (state=${rs_stop:-<none>})"
+  fi
+  if [ -z "$RS_MSG" ]; then
+    kill -TERM "$(tr -dc '0-9' < "$WORK/node-a.pid")" 2>/dev/null
+    deadline=$(( $(date +%s) + 30 ))
+    while [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://$ADDR_A:$PORT_A/health" 2>/dev/null)" = "200" ]; do
+      [ "$(date +%s)" -lt "$deadline" ] || { RS_MSG="node A did not shut down within 30s"; break; }
+      sleep 1
+    done
+  fi
+  if [ -z "$RS_MSG" ]; then
+    cp "$WORK/node-a.log" "$WORK/node-a-prerestart.log" 2>/dev/null
+    start_node a
+    wait_health "$ADDR_A:$PORT_A" 30 || RS_MSG="node A did not become healthy again within 30s"
+  fi
+  if [ -z "$RS_MSG" ]; then
+    rs_start="$(api a POST "/api/vms/$RS_VM/start")"
+    rs_qmp=""
+    deadline=$(( $(date +%s) + 60 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      rs_qmp="$(vm_qemu_status a "$RS_VM")"
+      [ "$rs_qmp" = "running" ] && break
+      sleep 2
+    done
+    [ "$rs_qmp" = "running" ] || RS_MSG="start after restart failed: $rs_start (qemu='${rs_qmp:-<unprobeable>}')"
+  fi
+  if [ -z "$RS_MSG" ]; then
+    api a DELETE "/api/vms/$RS_VM" >/dev/null
+    [ ! -e "$WORK/storage-a/vms/$RS_VM" ] || RS_MSG="delete left $WORK/storage-a/vms/$RS_VM behind"
+  fi
+  # Both nodes must see each other again before the round-trip migration.
+  if [ -z "$RS_MSG" ]; then
+    seen=""
+    deadline=$(( $(date +%s) + 30 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      seen="$(json_get 'next((n.get("reachable") for n in d.get("nodes",[]) if n.get("node_id")=="fab-b"), False)' "$(api a GET /api/cluster/nodes)")"
+      [ "$seen" = "True" ] && break
+      sleep 3
+    done
+    [ "$seen" = "True" ] || RS_MSG="node A does not see fab-b after the restart"
+  fi
+  if [ -z "$RS_MSG" ]; then
+    ok "stopped VM $RS_VM started and deleted after node A restarted"
+  else
+    bad "stopped VM across restart: $RS_MSG"
+  fi
 fi
 
 # --- assertion 6: bounce-back migration B -> A ------------------------------

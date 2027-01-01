@@ -2,14 +2,23 @@ package policy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
 	"github.com/khryptorgraphics/novacron/backend/core/orchestration/events"
+)
+
+var (
+	// ErrInvalidPolicy reports a policy that fails validation.
+	ErrInvalidPolicy = errors.New("policy validation failed")
+	// ErrPolicyNotFound reports a policy ID that is not stored.
+	ErrPolicyNotFound = errors.New("policy not found")
 )
 
 // DefaultPolicyEngine implements the PolicyEngine interface
@@ -65,7 +74,7 @@ func (pe *DefaultPolicyEngine) CreatePolicy(policy *OrchestrationPolicy) error {
 	}
 
 	if !validationResult.Valid {
-		return fmt.Errorf("policy validation failed: %v", validationResult.Errors)
+		return fmt.Errorf("%w: %v", ErrInvalidPolicy, validationResult.Errors)
 	}
 
 	pe.mu.Lock()
@@ -117,7 +126,7 @@ func (pe *DefaultPolicyEngine) UpdatePolicy(policyID string, policy *Orchestrati
 	}
 
 	if !validationResult.Valid {
-		return fmt.Errorf("policy validation failed: %v", validationResult.Errors)
+		return fmt.Errorf("%w: %v", ErrInvalidPolicy, validationResult.Errors)
 	}
 
 	pe.mu.Lock()
@@ -126,7 +135,7 @@ func (pe *DefaultPolicyEngine) UpdatePolicy(policyID string, policy *Orchestrati
 	// Check if policy exists
 	existingPolicy, exists := pe.policies[policyID]
 	if !exists {
-		return fmt.Errorf("policy with ID %s not found", policyID)
+		return fmt.Errorf("%w: %s", ErrPolicyNotFound, policyID)
 	}
 
 	// Preserve creation time and ID
@@ -165,7 +174,7 @@ func (pe *DefaultPolicyEngine) DeletePolicy(policyID string) error {
 	// Check if policy exists
 	policy, exists := pe.policies[policyID]
 	if !exists {
-		return fmt.Errorf("policy with ID %s not found", policyID)
+		return fmt.Errorf("%w: %s", ErrPolicyNotFound, policyID)
 	}
 
 	// Delete policy
@@ -195,7 +204,7 @@ func (pe *DefaultPolicyEngine) GetPolicy(policyID string) (*OrchestrationPolicy,
 
 	policy, exists := pe.policies[policyID]
 	if !exists {
-		return nil, fmt.Errorf("policy with ID %s not found", policyID)
+		return nil, fmt.Errorf("%w: %s", ErrPolicyNotFound, policyID)
 	}
 
 	// Return a copy to avoid race conditions
@@ -254,10 +263,10 @@ func (pe *DefaultPolicyEngine) EvaluatePolicy(policyID string, context *PolicyEv
 	pe.mu.RUnlock()
 
 	if !exists {
-		return nil, fmt.Errorf("policy with ID %s not found", policyID)
+		return nil, fmt.Errorf("%w: %s", ErrPolicyNotFound, policyID)
 	}
 
-	return pe.evaluateSinglePolicy(policy, context)
+	return pe.evaluateSinglePolicy(policy, context), nil
 }
 
 // EvaluateAllPolicies evaluates all applicable policies against the given context
@@ -269,7 +278,7 @@ func (pe *DefaultPolicyEngine) EvaluateAllPolicies(context *PolicyEvaluationCont
 	pe.mu.RLock()
 	policies := make([]*OrchestrationPolicy, 0, len(pe.policies))
 	for _, policy := range pe.policies {
-		if policy.Enabled && pe.policyApplicable(policy, context) {
+		if policy.Enabled {
 			policyCopy := *policy
 			policies = append(policies, &policyCopy)
 		}
@@ -285,12 +294,26 @@ func (pe *DefaultPolicyEngine) EvaluateAllPolicies(context *PolicyEvaluationCont
 
 	// Evaluate each applicable policy
 	for _, policy := range policies {
-		result, err := pe.evaluateSinglePolicy(policy, context)
+		applicable, err := pe.policyApplicable(policy, context)
 		if err != nil {
-			pe.logger.WithError(err).WithField("policy_id", policy.ID).Error("Policy evaluation failed")
+			// Reported as a result: whether the policy applies is unknown.
+			pe.logger.WithError(err).WithField("policy_id", policy.ID).Error("Policy selector evaluation failed")
+			results = append(results, &PolicyEvaluationResult{
+				PolicyID:    policy.ID,
+				PolicyName:  policy.Name,
+				RuleResults: []*RuleEvaluationResult{},
+				Actions:     []*RecommendedAction{},
+				Explanation: fmt.Sprintf("Policy '%s' was not evaluated, its selector failed: %v", policy.Name, err),
+				Errors:      []string{fmt.Sprintf("selector: %v", err)},
+				EvaluatedAt: time.Now(),
+			})
+			continue
+		}
+		if !applicable {
 			continue
 		}
 
+		result := pe.evaluateSinglePolicy(policy, context)
 		results = append(results, result)
 
 		// Publish evaluation event if policy matched
@@ -336,11 +359,13 @@ func (pe *DefaultPolicyEngine) ValidatePolicy(policy *OrchestrationPolicy) (*Pol
 		})
 	}
 
+	if selector := policy.Selector; selector != nil && selector.CELExpression != "" {
+		pe.validateExpression(selector.CELExpression, "selector.cel_expression", result)
+	}
+
 	// Validate each rule
 	for i, rule := range policy.Rules {
-		if err := pe.validateRule(rule, result, i); err != nil {
-			pe.logger.WithError(err).WithField("rule_id", rule.ID).Error("Rule validation failed")
-		}
+		pe.validateRule(rule, result, i)
 	}
 
 	// Validate DSL if provided
@@ -405,7 +430,7 @@ type PolicyEngineStatus struct {
 
 // Private methods
 
-func (pe *DefaultPolicyEngine) evaluateSinglePolicy(policy *OrchestrationPolicy, context *PolicyEvaluationContext) (*PolicyEvaluationResult, error) {
+func (pe *DefaultPolicyEngine) evaluateSinglePolicy(policy *OrchestrationPolicy, context *PolicyEvaluationContext) *PolicyEvaluationResult {
 	startTime := time.Now()
 
 	result := &PolicyEvaluationResult{
@@ -429,7 +454,7 @@ func (pe *DefaultPolicyEngine) evaluateSinglePolicy(policy *OrchestrationPolicy,
 	if !policy.Enabled {
 		result.Explanation = "Policy is disabled"
 		result.Duration = time.Since(startTime)
-		return result, nil
+		return result
 	}
 
 	// Evaluate all rules
@@ -440,10 +465,17 @@ func (pe *DefaultPolicyEngine) evaluateSinglePolicy(policy *OrchestrationPolicy,
 		ruleResult, err := pe.evaluator.EvaluateRule(rule, context)
 		if err != nil {
 			pe.logger.WithError(err).WithField("rule_id", rule.ID).Error("Rule evaluation failed")
+			result.Errors = append(result.Errors, fmt.Sprintf("rule %q: %v", rule.Name, err))
 			continue
 		}
 
 		result.RuleResults = append(result.RuleResults, ruleResult)
+		for _, condition := range ruleResult.ConditionResults {
+			if condition.Error != "" {
+				result.Errors = append(result.Errors,
+					fmt.Sprintf("rule %q condition %q: %s", rule.Name, condition.ConditionID, condition.Error))
+			}
+		}
 
 		if ruleResult.Matched {
 			matchedRules++
@@ -480,6 +512,9 @@ func (pe *DefaultPolicyEngine) evaluateSinglePolicy(policy *OrchestrationPolicy,
 		result.Explanation = fmt.Sprintf("Policy '%s' did not match (0/%d rules)", 
 			policy.Name, len(policy.Rules))
 	}
+	if len(result.Errors) > 0 {
+		result.Explanation += "; evaluation errors: " + strings.Join(result.Errors, "; ")
+	}
 
 	result.Duration = time.Since(startTime)
 
@@ -493,12 +528,14 @@ func (pe *DefaultPolicyEngine) evaluateSinglePolicy(policy *OrchestrationPolicy,
 		"duration":      result.Duration,
 	}).Debug("Policy evaluation completed")
 
-	return result, nil
+	return result
 }
 
-func (pe *DefaultPolicyEngine) policyApplicable(policy *OrchestrationPolicy, context *PolicyEvaluationContext) bool {
+// policyApplicable reports whether the selector picks the context. The error
+// is that of the selector's CEL expression.
+func (pe *DefaultPolicyEngine) policyApplicable(policy *OrchestrationPolicy, context *PolicyEvaluationContext) (bool, error) {
 	if policy.Selector == nil {
-		return true // No selector means applies to all
+		return true, nil // No selector means applies to all
 	}
 
 	selector := policy.Selector
@@ -513,7 +550,7 @@ func (pe *DefaultPolicyEngine) policyApplicable(policy *OrchestrationPolicy, con
 			}
 		}
 		if !found {
-			return false
+			return false, nil
 		}
 	}
 
@@ -527,50 +564,50 @@ func (pe *DefaultPolicyEngine) policyApplicable(policy *OrchestrationPolicy, con
 			}
 		}
 		if !found {
-			return false
+			return false, nil
 		}
 	}
 
 	// Check match labels
 	if len(selector.MatchLabels) > 0 {
 		if context.Labels == nil {
-			return false
+			return false, nil
 		}
 
 		for key, expectedValue := range selector.MatchLabels {
 			if actualValue, exists := context.Labels[key]; !exists || actualValue != expectedValue {
 				if !selector.MatchAny {
-					return false
+					return false, nil
 				}
 			} else if selector.MatchAny {
-				return true
+				return true, nil
 			}
 		}
 
 		if selector.MatchAny && len(selector.MatchLabels) > 0 {
 			// MatchAny was true but no labels matched
-			return false
+			return false, nil
 		}
 	}
 
 	// Check match tags
 	if len(selector.MatchTags) > 0 {
 		if context.Tags == nil {
-			return false
+			return false, nil
 		}
 
 		for key, expectedValue := range selector.MatchTags {
 			if actualValue, exists := context.Tags[key]; !exists || actualValue != expectedValue {
 				if !selector.MatchAny {
-					return false
+					return false, nil
 				}
 			} else if selector.MatchAny {
-				return true
+				return true, nil
 			}
 		}
 
 		if selector.MatchAny && len(selector.MatchTags) > 0 {
-			return false
+			return false, nil
 		}
 	}
 
@@ -578,18 +615,12 @@ func (pe *DefaultPolicyEngine) policyApplicable(policy *OrchestrationPolicy, con
 	if selector.CELExpression != "" {
 		result, err := pe.evaluator.EvaluateExpression(selector.CELExpression, context)
 		if err != nil {
-			pe.logger.WithError(err).Error("CEL expression evaluation failed")
-			return false
+			return false, err
 		}
-
-		if boolResult, ok := result.(bool); ok {
-			return boolResult
-		}
-
-		return false
+		return result == true, nil
 	}
 
-	return true
+	return true, nil
 }
 
 func (pe *DefaultPolicyEngine) policyMatchesFilter(policy *OrchestrationPolicy, filter *PolicyFilter) bool {
@@ -713,7 +744,18 @@ func (pe *DefaultPolicyEngine) applyPagination(policies []*OrchestrationPolicy, 
 	return policies
 }
 
-func (pe *DefaultPolicyEngine) validateRule(rule *PolicyRule, result *PolicyValidationResult, ruleIndex int) error {
+func (pe *DefaultPolicyEngine) validateExpression(expression, field string, result *PolicyValidationResult) {
+	if err := pe.evaluator.CompileExpression(expression); err != nil {
+		result.Valid = false
+		result.Errors = append(result.Errors, ValidationError{
+			Field:   field,
+			Code:    "invalid_expression",
+			Message: err.Error(),
+		})
+	}
+}
+
+func (pe *DefaultPolicyEngine) validateRule(rule *PolicyRule, result *PolicyValidationResult, ruleIndex int) {
 	if rule.Name == "" {
 		result.Valid = false
 		result.Errors = append(result.Errors, ValidationError{
@@ -741,9 +783,11 @@ func (pe *DefaultPolicyEngine) validateRule(rule *PolicyRule, result *PolicyVali
 				Message: "Condition must have either field or CEL expression",
 			})
 		}
+		if condition.CELExpression != "" {
+			pe.validateExpression(condition.CELExpression,
+				fmt.Sprintf("rules[%d].conditions[%d].cel_expression", ruleIndex, i), result)
+		}
 	}
-
-	return nil
 }
 
 func (pe *DefaultPolicyEngine) publishEvent(eventType EventType, policyID, ruleID string, context *PolicyEvaluationContext, result *PolicyEvaluationResult, action *RecommendedAction) error {

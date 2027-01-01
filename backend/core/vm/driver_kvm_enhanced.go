@@ -191,6 +191,7 @@ func newKVMDriverEnhanced(qemuPath, vmBasePath string, qmpStartupTimeout time.Du
 	// Re-adopt any qemu processes that outlived a previous driver instance
 	// (e.g. a server restart) so their in-memory state is not orphaned.
 	d.adoptRunningVMs()
+	d.reclaimPCIBindings()
 	return d, nil
 }
 
@@ -239,7 +240,6 @@ func (d *KVMDriverEnhanced) adoptRunningVMs() {
 			Process:     proc,
 			PID:         pid,
 			State:       StateRunning,
-			DiskPath:    filepath.Join(vmDir, "disk.qcow2"),
 			ConfigPath:  filepath.Join(vmDir, "config.json"),
 			MonitorPath: filepath.Join(vmDir, "monitor.sock"),
 			StartTime:   time.Now(), // real start time is unknown; approximate
@@ -247,6 +247,7 @@ func (d *KVMDriverEnhanced) adoptRunningVMs() {
 		if data, err := os.ReadFile(vmInfo.ConfigPath); err == nil {
 			_ = json.Unmarshal(data, &vmInfo.Config)
 		}
+		vmInfo.setDisk(vmDir, vmInfo.Config.DiskPath)
 		d.vms[vmID] = vmInfo
 		// Adopted qemu is not our child, so cmd.Wait is unavailable; poll instead
 		// so an adopted VM that dies is noticed (previously only seen on next op).
@@ -255,12 +256,52 @@ func (d *KVMDriverEnhanced) adoptRunningVMs() {
 	}
 }
 
+// setDisk points a VM loaded from vmDir at its disk: disk.qcow2 there, or the
+// recorded path of a shared-storage disk, whose runtime files stay in vmDir.
+func (i *KVMVMInfo) setDisk(vmDir, recorded string) {
+	i.DiskPath = filepath.Join(vmDir, "disk.qcow2")
+	if recorded != "" && recorded != i.DiskPath {
+		i.DiskPath, i.RuntimeDir = recorded, vmDir
+	}
+}
+
+// LoadStopped resumes managing a VM that was stopped when this process started:
+// its directory keeps config.json and the disk, and without this the VM could
+// be neither started nor deleted after a restart. A VM already tracked (a live
+// qemu adopted at construction) is left as it is. The caller decides which VMs
+// this node owns; a directory alone does not prove that.
+func (d *KVMDriverEnhanced) LoadStopped(config VMConfig) error {
+	if config.ID == "" {
+		return fmt.Errorf("VM ID is required")
+	}
+	vmDir := filepath.Join(d.vmBasePath, config.ID)
+	vmInfo := &KVMVMInfo{
+		ID:          config.ID,
+		Config:      config,
+		State:       StateStopped,
+		ConfigPath:  filepath.Join(vmDir, "config.json"),
+		MonitorPath: filepath.Join(vmDir, "monitor.sock"),
+		VNCPort:     freeVNCPort(),
+	}
+	vmInfo.setDisk(vmDir, config.DiskPath)
+
+	d.vmLock.Lock()
+	defer d.vmLock.Unlock()
+	if _, tracked := d.vms[config.ID]; tracked {
+		return nil
+	}
+	if _, err := os.Stat(vmInfo.DiskPath); err != nil {
+		return fmt.Errorf("VM %s disk: %w", config.ID, err)
+	}
+	d.vms[config.ID] = vmInfo
+	return nil
+}
+
 // monitorAdoptedVM polls an adopted qemu (a non-child process, so cmd.Wait can't
 // be used) and marks the VM stopped once its process exits -- in any state
 // (running or paused), as long as the VM still tracks THAT pid; once Stop has
 // already recorded the exit (PID=0) or a relaunch took over, it is a no-op.
-// No pci release here: an adopted VM's bindings are owned by the previous
-// driver process, which releasePCIDevices never touches.
+// Its PCI bindings (taken over by reclaimPCIBindings) are released then.
 func (d *KVMDriverEnhanced) monitorAdoptedVM(vmID string, pid int) {
 	for {
 		time.Sleep(3 * time.Second)
@@ -271,6 +312,7 @@ func (d *KVMDriverEnhanced) monitorAdoptedVM(vmID string, pid int) {
 		if vmInfo, ok := d.vms[vmID]; ok && vmInfo.PID == pid {
 			markStopped(vmInfo)
 			log.Printf("Adopted KVM VM %s (PID %d) exited; marked stopped", vmID, pid)
+			d.releasePCIDevices(vmID)
 		}
 		d.vmLock.Unlock()
 		return
@@ -294,6 +336,9 @@ func (d *KVMDriverEnhanced) Create(ctx context.Context, config VMConfig) (string
 		return "", err
 	}
 	config.PCIPassthroughDevices = normPCI
+	// Only a migration destination records a disk elsewhere (see setDisk): a
+	// caller-supplied path must never be opened after a restart.
+	config.DiskPath = ""
 
 	// The seed ISO is attached as a qemu -drive file=<path>,...: it must be an
 	// absolute clean path without option separators.

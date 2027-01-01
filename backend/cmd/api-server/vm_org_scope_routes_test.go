@@ -78,6 +78,7 @@ func TestOrgScopeMetricsAndInterfacesHideCrossOrgVM(t *testing.T) {
 		body   []byte
 	}{
 		{http.MethodGet, "/api/vms/" + vmID + "/metrics", nil},
+		{http.MethodGet, "/api/vms/" + vmID + "/metrics/history?range=7d", nil},
 		{http.MethodGet, "/api/vms/" + vmID + "/interfaces", nil},
 		{http.MethodPost, "/api/vms/" + vmID + "/interfaces", marshalBody(t, map[string]string{"name": "eth0", "mac_address": "02:00:00:00:00:01"})},
 		{http.MethodGet, "/api/vms/" + vmID + "/interfaces/cccccccc-cccc-cccc-cccc-cccccccccccc", nil},

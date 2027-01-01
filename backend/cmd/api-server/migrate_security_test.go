@@ -45,7 +45,7 @@ func migrateRouters(t *testing.T, db *sqlmockDB) (*mux.Router, *bool, *map[strin
 		called = true
 		gotOptions = options
 		return nil
-	}, newMigrationPreflight(db.mgr))
+	}, newMigrationPreflight(nil, db.mgr))
 	registerVMMigrateAsyncRoutes(router, nil, db.mgr)
 	return router, &called, &gotOptions
 }

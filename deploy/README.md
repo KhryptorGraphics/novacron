@@ -36,7 +36,7 @@ sudo apt-get install -y --no-install-recommends postgresql postgresql-client \
 | `psql` client | every node | migrations check, `backup-db.sh`, `restore-db.sh`. |
 | `socat`, `tc` (`iproute2`), `curl`, `openssl` | every node | `openssl` generates secrets and the cluster's TLS certificates; `curl` carries health and join requests; `tc`/`socat` are what the acceptance harness shapes and routes with. |
 | `bubblewrap` (`/usr/bin/bwrap`) | every node | Both units set `NOVACRON_PROCESS_SANDBOX=bwrap`, so fabric jobs and work units start under bubblewrap; without `/usr/bin/bwrap` their start fails with `process sandbox unavailable`. Needs unprivileged user namespaces; nothing in the units restricts them. Check with `sudo -u novacron bwrap --unshare-all --ro-bind / / true`. Where `kernel.apparmor_restrict_unprivileged_userns=1` (Ubuntu 23.10+) makes that fail, bwrap needs an AppArmor profile granting `userns` (the optional `apparmor/novacron-api` grants it to the server's bwrap) or the sysctl set to 0. The drill host had AppArmor disabled, so this case is not verified here. |
-| Go >= 1.25 | build host only | Ubuntu 24.04's `golang-go` is 1.22, too old for this module. Build the two binaries anywhere with `CGO_ENABLED=0` (static, so they run on any glibc) and pass them with `--binary`/`--migrator`, or install Go from go.dev on the node and let `install-node.sh` build them. |
+| Go >= 1.26 | build host only | Ubuntu 24.04's `golang-go` is 1.22, too old for this module. Build the two binaries anywhere with `CGO_ENABLED=0` (static, so they run on any glibc) and pass them with `--binary`/`--migrator`, or install Go from go.dev on the node and let `install-node.sh` build them. |
 
 ```bash
 # on the build host, from the repo root
@@ -485,8 +485,14 @@ than no directive:
   guests through per-VM configuration instead.
 - **No `PrivateDevices` and no `MemoryDenyWriteExecute`.** The first hides
   `/dev/kvm` from those children; the second breaks qemu's TCG (no-KVM) JIT.
-  PCI passthrough (`NOVACRON_GPU_PASSTHROUGH_ENABLE=1`) needs a drop-in with
-  `DeviceAllow=char-vfio rw`.
+  PCI passthrough (`NOVACRON_PCI_ALLOWLIST`, not tested on hardware) needs more
+  than this unit grants: it runs as `novacron` with `/sys` read-only, so it
+  cannot rebind devices. Bind every allowlisted device, and the rest of its
+  IOMMU group, to `vfio-pci` before the service starts (for example with
+  `driverctl set-override`), let the `kvm` group open `/dev/vfio/*` (a udev
+  rule), and add a drop-in with `DeviceAllow=/dev/vfio/vfio rw`,
+  `DeviceAllow=char-vfio rw` and `LimitMEMLOCK=infinity` (guest memory is
+  pinned).
 - **No `RestrictNamespaces` or `PrivateUsers`.** bubblewrap creates user,
   mount, pid, net, ipc, uts and cgroup namespaces for every job.
 - **`ProtectControlGroups=no`.** `yes` mounts `/sys/fs/cgroup` read-only,
@@ -576,13 +582,15 @@ lines from the env file on every node.
 ## 12. Drain and remove a node
 
 ```bash
-# on the control node, admin JWT
+# on the control node, admin JWT. The request is passed on to node2, which
+# drains itself; 409 when node2 cannot be reached.
 curl -sS --cacert /etc/novacron/tls/ca.pem -X POST https://127.0.0.1:8090/api/nodes/node2/drain \
      -H "Authorization: Bearer $TOKEN"
+# repeat until the answer has BOTH "drain_state":"drained" AND "vm_count":0
 curl -sS --cacert /etc/novacron/tls/ca.pem https://127.0.0.1:8090/api/nodes/node2 \
-     -H "Authorization: Bearer $TOKEN"          # wait for "drain_state":"drained", "vm_count":0
+     -H "Authorization: Bearer $TOKEN"
 
-# on the node being removed
+# only then, on the node being removed (this kills any guest still on it)
 sudo systemctl disable --now novacron-fabric-peer
 
 # on every remaining node: forget the peer (the secret is read from the file,
@@ -593,12 +601,28 @@ curl -sS --cacert /etc/novacron/tls/ca.pem -X POST https://127.0.0.1:8090/intern
 # {"left":true,"node_id":"node2"}
 ```
 
-Drain queues every VM on the node onto the admission-controlled transfer
-machinery; a VM no peer has room for is marked `migrating` and the drain still
-completes for the rest. The node must be stopped before the `leave` calls, or
-its heartbeat re-registers it. Its `cluster_nodes` row stays with
-`drain_state=drained` as a record. Then wipe the host:
-`/etc/novacron`, `/opt/novacron`, `/var/lib/novacron`, its database.
+Drain moves the node's running and stopped VMs, through that node's own
+transfers (`GET /api/transfers` on `node2`), to peers of the same CPU
+architecture. Fabric jobs and work units cannot move: drain waits for the
+running ones and ignores finished ones. From the first request on, `node2`
+takes no new VMs, jobs or inbound migrations and starts no job. `503` means
+that no peer could take any VM: the drain did not start.
+`POST /api/nodes/node2/activate` abandons a drain.
+
+- `drain_state` stays `draining`: a job is still running (`jobs_running`), or
+  `node2` holds a VM it has not moved. No peer has room for it (it shows as
+  `migrating`), it has PCI devices passed through, or its transfer failed (see
+  `journalctl -u novacron-fabric-peer` on `node2`) or was lost to a restart.
+  Make room on a peer or delete the VM on `node2` if it cannot move, then
+  activate and drain again.
+- `drained` with `vm_count` above 0: paused or failed VMs, which drain leaves
+  in place. Resume or delete them on `node2` and drain again.
+
+VMs on `node2` are managed through its own API (port 9000) and accounts. The
+node must be stopped before the `leave` calls, or its heartbeat re-registers
+it. Then wipe the host: `/etc/novacron`, `/opt/novacron`, `/var/lib/novacron`,
+its database. Job logs, outputs and work-unit checkpoints do not move; copy
+what you need first.
 
 ## 13. Logs
 

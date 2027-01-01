@@ -211,7 +211,6 @@ func (hc *DefaultHealingController) RegisterTarget(target *HealingTarget) error 
 		LastCheckTime:       time.Now(),
 		ConsecutiveFailures: 0,
 		ConsecutiveSuccess:  0,
-		UptimePercentage:    100.0,
 	}
 
 	// Initialize healing history
@@ -447,11 +446,30 @@ func (hc *DefaultHealingController) performHealthChecks() {
 		if healthSample == nil {
 			continue
 		}
+		hc.recordCheck(target.ID, healthSample.Healthy)
 		if err := hc.failureDetector.AddSample(target.ID, healthSample); err != nil {
 			hc.logger.WithError(err).WithField("target_id", target.ID).
 				Error("Failed to add health sample")
 		}
 	}
+}
+
+// recordCheck counts one measured health check towards the target's uptime.
+func (hc *DefaultHealingController) recordCheck(targetID string, healthy bool) {
+	hc.mu.Lock()
+	defer hc.mu.Unlock()
+
+	status, exists := hc.healthStatuses[targetID]
+	if !exists {
+		return // unregistered while it was being checked
+	}
+	status.TotalChecks++
+	if healthy {
+		status.HealthyChecks++
+	}
+	// A new value each time: status copies handed out share the pointer.
+	uptime := float64(status.HealthyChecks) / float64(status.TotalChecks) * 100
+	status.UptimePercentage = &uptime
 }
 
 func (hc *DefaultHealingController) collectHealthSample(target *HealingTarget) *HealthSample {
@@ -503,9 +521,6 @@ func (hc *DefaultHealingController) evaluateTargetHealth(target *HealingTarget) 
 		status.ConsecutiveSuccess = 0
 		status.FailureReason = fmt.Sprintf("Health assessment failed: %v", assessment.Reasons)
 	}
-
-	// Calculate uptime percentage (simplified)
-	status.UptimePercentage = assessment.HealthScore * 100
 
 	hc.mu.Unlock()
 

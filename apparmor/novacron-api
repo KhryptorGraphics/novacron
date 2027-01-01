@@ -121,7 +121,7 @@ profile novacron-api /opt/novacron/bin/api-server flags=(attach_disconnected,med
     /dev/ptmx rw,
     /dev/pts/* rw,
     /dev/hugepages/** rw,
-    # opt-in PCI/GPU passthrough (NOVACRON_GPU_PASSTHROUGH_ENABLE=1)
+    # opt-in PCI/GPU passthrough (NOVACRON_PCI_ALLOWLIST)
     /dev/vfio/** rw,
     /sys/bus/pci/** r,
     /sys/devices/** r,
