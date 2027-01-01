@@ -21,7 +21,7 @@ pyod>=2.0.5,<3.0.0          # FIX: was >=1.1.0,<2.0.0 — the 1.x line publishes
 # (cp313 + manylinux aarch64 wheels exist) if you want the autoencoder back.
 
 # --- Feature engineering & time series ---
-feature-engine>=1.5.0,<2.0.0
+feature-engine>=1.9.4,<2.0.0
 tsfresh>=0.20.0,<1.0.0
 tslearn>=0.6.0,<1.0.0
 statsmodels>=0.14.3,<1.0.0  # FIX: was >=0.14.0 — 0.14.3 is the lowest release with cp313/aarch64 wheels
