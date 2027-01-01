@@ -44,9 +44,8 @@ func startFabricServer(t *testing.T, status int, body string) (*httptest.Server,
 	return server, recorded
 }
 
-// runFabricCommand runs `novacron fabric <args...>` against server and returns
-// what the command wrote.
-func runFabricCommand(t *testing.T, server *httptest.Server, args ...string) (string, error) {
+// useFabricServer points the fabric commands at server for the test.
+func useFabricServer(t *testing.T, server *httptest.Server) {
 	t.Helper()
 
 	client, err := api.NewClient(server.URL)
@@ -59,6 +58,13 @@ func runFabricCommand(t *testing.T, server *httptest.Server, args ...string) (st
 		return service.NewFabricService(client), nil
 	}
 	t.Cleanup(func() { newFabricService = original })
+}
+
+// runFabricCommand runs `novacron fabric <args...>` against server and returns
+// what the command wrote.
+func runFabricCommand(t *testing.T, server *httptest.Server, args ...string) (string, error) {
+	t.Helper()
+	useFabricServer(t, server)
 
 	cmd := NewFabricCommand()
 	var out bytes.Buffer
@@ -66,9 +72,74 @@ func runFabricCommand(t *testing.T, server *httptest.Server, args ...string) (st
 	cmd.SetErr(&out)
 	cmd.SetArgs(args)
 
-	err = cmd.Execute()
+	err := cmd.Execute()
 
 	return out.String(), err
+}
+
+// runRootJSON runs `novacron <args...> -o json` and decodes what it wrote.
+// Building a fresh root afterwards restores the table format for later tests,
+// which run without one.
+func runRootJSON(t *testing.T, args ...string) map[string]interface{} {
+	t.Helper()
+	t.Cleanup(func() { NewRootCommand("test", "none", "never") })
+
+	out, err := runRoot(t, "", append(args, "-o", "json")...)
+	if err != nil {
+		t.Fatalf("%v: %v", args, err)
+	}
+	var decoded map[string]interface{}
+	if err := json.Unmarshal([]byte(out), &decoded); err != nil {
+		t.Fatalf("%v -o json wrote %q: %v", args, out, err)
+	}
+	return decoded
+}
+
+func TestFabricSingleResultsHonourJSONOutput(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+		args    []string
+		key     string
+		want    interface{}
+	}{
+		{
+			name:    "job submit",
+			payload: `{"job_id":"job-1","vm_id":"vm-1","node_id":"node-b","status":"running"}`,
+			args:    []string{"fabric", "job", "submit", "--command", "echo"},
+			key:     "job_id", want: "job-1",
+		},
+		{
+			name: "job status",
+			payload: `{"job_id":"job-1","command":"echo","status":"failed","node_id":"node-a",
+				"vm_id":"vm-1","exit_reason":"memory limit exceeded"}`,
+			args: []string{"fabric", "job", "status", "job-1"},
+			key:  "exit_reason", want: "memory limit exceeded",
+		},
+		{
+			name:    "job cancel",
+			payload: `{"cancelled":true,"status":"cancelled"}`,
+			args:    []string{"fabric", "job", "cancel", "job-1"},
+			key:     "cancelled", want: true,
+		},
+		{
+			name:    "transfer",
+			payload: `{"transfer_id":"tr-1","status":"completed","measured_bps":1234.5}`,
+			args:    []string{"fabric", "transfer", "tr-1"},
+			key:     "measured_bps", want: 1234.5,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, _ := startFabricServer(t, http.StatusOK, tt.payload)
+			useFabricServer(t, server)
+
+			if got := runRootJSON(t, tt.args...)[tt.key]; got != tt.want {
+				t.Errorf("%s = %#v, want %#v", tt.key, got, tt.want)
+			}
+		})
+	}
 }
 
 func TestFabricNodesOutput(t *testing.T) {
@@ -138,13 +209,13 @@ func TestFabricJobsOutput(t *testing.T) {
 			payload: `{"jobs":[
 				{"job_id":"job-1","name":"demo","command":"echo","status":"completed",
 				 "node_id":"node-a","vm_id":"vm-1","created_at":"2026-09-20T11:29:24Z"},
-				{"job_id":"job-2","command":"sleep","status":"running",
+				{"job_id":"job-2","command":"sleep","status":"running","status_stale":true,
 				 "node_id":"node-b","vm_id":"vm-2","created_at":"2026-09-20T11:30:00Z",
 				 "error":"none"}
 			]}`,
-			want: "JOB ID  NAME  STATUS     NODE    VM    COMMAND  CREATED\n" +
-				"job-1   demo  completed  node-a  vm-1  echo     2026-09-20T11:29:24Z\n" +
-				"job-2   -     running    node-b  vm-2  sleep    2026-09-20T11:30:00Z\n",
+			want: "JOB ID  NAME  STATUS           NODE    VM    COMMAND  CREATED\n" +
+				"job-1   demo  completed        node-a  vm-1  echo     2026-09-20T11:29:24Z\n" +
+				"job-2   -     running (stale)  node-b  vm-2  sleep    2026-09-20T11:30:00Z\n",
 		},
 		{
 			name:    "no jobs",
@@ -321,25 +392,29 @@ func TestFabricJobStatusOutput(t *testing.T) {
 				"\n--- stderr (tail) ---\n(empty)\n",
 		},
 		{
-			name: "failed job with an error and unterminated output",
+			name: "failed job with an error, exit reason and unterminated output",
 			payload: `{"job_id":"job-2","command":"false","status":"failed","node_id":"node-a",
 				"vm_id":"vm-2","created_at":"2026-09-20T11:30:00Z","error":"exit status 1",
+				"placed_by":"pinned","exit_reason":"memory limit exceeded",
 				"logs":{"stdout":"","stderr":"boom"}}`,
 			wantPath: "/api/compute/jobs/job-2",
 			want: "Job ID:      job-2\n" +
 				"Command:     false\n" +
 				"Status:      failed\n" +
 				"Node:        node-a\n" +
+				"Placed by:   pinned\n" +
 				"VM:          vm-2\n" +
 				"Created:     2026-09-20T11:30:00Z\n" +
 				"Error:       exit status 1\n" +
+				"Exit reason: memory limit exceeded\n" +
 				"\n--- stdout (tail) ---\n(empty)\n" +
 				"\n--- stderr (tail) ---\nboom\n",
 		},
 		{
 			name: "remote job whose logs could not be fetched",
 			payload: `{"job_id":"job-3","command":"sleep","status":"running","node_id":"node-b",
-				"vm_id":"vm-3","created_at":"2026-09-20T11:31:00Z","logs_error":"peer unreachable"}`,
+				"vm_id":"vm-3","created_at":"2026-09-20T11:31:00Z",
+				"logs":{"stdout":"","stderr":""},"logs_error":"peer unreachable"}`,
 			wantPath: "/api/compute/jobs/job-3",
 			want: "Job ID:      job-3\n" +
 				"Command:     sleep\n" +
@@ -430,18 +505,19 @@ func TestFabricTransfersOutput(t *testing.T) {
 			want:    "No transfers found\n",
 		},
 		{
-			name: "one running transfer",
-			payload: `{"transfers":[{"transfer_id":"tr-1","status":"running","bytes_total":2147483648,
-				"bytes_moved":1073741824,"measured_bps":12582912,"compression":"zstd-multifd",
-				"eta_seconds":85}]}`,
-			want: "TRANSFER ID  STATUS   MOVED    TOTAL    RATE        ETA    COMPRESSION\n" +
-				"tr-1         running  1.0 GiB  2.0 GiB  12.0 MiB/s  1m25s  zstd-multifd\n",
-		},
-		{
-			name:    "queued transfer with nothing measured yet, bare array",
-			payload: `[{"transfer_id":"tr-2","status":"queued","bytes_total":0,"bytes_moved":0,"measured_bps":0,"compression":"none"}]`,
-			want: "TRANSFER ID  STATUS  MOVED  TOTAL  RATE  ETA  COMPRESSION\n" +
-				"tr-2         queued  0 B    0 B    -     -    none\n",
+			name: "completed, queued and failed transfers",
+			payload: `{"transfers":[
+				{"transfer_id":"tr-1","target_node":"node-b","status":"completed","bytes_total":2147483648,
+				 "bytes_moved":2147483648,"measured_bps":12582912.75,"compression":"zstd-multifd"},
+				{"transfer_id":"tr-2","target_node":"node-b","status":"queued","bytes_total":0,"bytes_moved":0,
+				 "measured_bps":0,"compression":"none","queue_position":1,"eta_seconds":85},
+				{"transfer_id":"tr-3","target_node":"node-c","status":"failed","bytes_total":1024,"bytes_moved":0,
+				 "measured_bps":0,"compression":"none","error":"target node \"node-c\" is not registered"}
+			]}`,
+			want: "TRANSFER ID  TARGET  STATUS     MOVED    TOTAL    RATE        ETA    COMPRESSION   ERROR\n" +
+				"tr-1         node-b  completed  2.0 GiB  2.0 GiB  12.0 MiB/s  -      zstd-multifd  -\n" +
+				"tr-2         node-b  queued     0 B      0 B      -           1m25s  none          -\n" +
+				"tr-3         node-c  failed     0 B      1.0 KiB  -           -      none          target node \"node-c\" is not registered\n",
 		},
 	}
 
@@ -510,9 +586,13 @@ func TestFabricInvoicesOutput(t *testing.T) {
 }
 
 func TestFabricTransferDetailOutput(t *testing.T) {
-	const payload = `{"transfer_id":"tr-9","status":"running","bytes_total":2147483648,
-		"bytes_moved":1073741824,"measured_bps":12582912,"compression":"zstd-multifd",
-		"eta_seconds":85,"decision_inputs":{"threshold":0.75,"link_bps":1000000,"sample_ratio":0.1}}`
+	// The server's whole fabricTransfer record of a finished migration.
+	const payload = `{"transfer_id":"tr-9","kind":"migration","vm_id":"vm-1","target_node":"node-b",
+		"migration_type":"live","status":"completed","bytes_total":2147483648,"bytes_moved":2147483648,
+		"measured_bps":12582912.75,"compression":"zstd-multifd",
+		"created_at":"2026-12-01T10:00:00Z","started_at":"2026-12-01T10:00:01Z","finished_at":"2026-12-01T10:02:51Z",
+		"decision_inputs":{"link_bps":1000000,"link_measured":true,"sample_ratio":0.1,"sample_bytes":4096,
+		"threshold_bps":125000000,"threshold_ratio":0.8,"reason":"slow link"}}`
 
 	server, recorded := startFabricServer(t, http.StatusOK, payload)
 
@@ -526,15 +606,26 @@ func TestFabricTransferDetailOutput(t *testing.T) {
 	}
 
 	want := "Transfer ID: tr-9\n" +
-		"Status:      running\n" +
-		"Moved:       1.0 GiB / 2.0 GiB\n" +
+		"Kind:        migration\n" +
+		"VM:          vm-1\n" +
+		"Target:      node-b\n" +
+		"Migration:   live\n" +
+		"Status:      completed\n" +
+		"Moved:       2.0 GiB / 2.0 GiB\n" +
 		"Rate:        12.0 MiB/s\n" +
 		"Compression: zstd-multifd\n" +
-		"ETA:         1m25s\n" +
+		"ETA:         -\n" +
+		"Created:     2026-12-01T10:00:00Z\n" +
+		"Started:     2026-12-01T10:00:01Z\n" +
+		"Finished:    2026-12-01T10:02:51Z\n" +
 		"Decision inputs:\n" +
 		"  link_bps: 1000000\n" +
+		"  link_measured: true\n" +
+		"  reason: slow link\n" +
+		"  sample_bytes: 4096\n" +
 		"  sample_ratio: 0.1\n" +
-		"  threshold: 0.75\n"
+		"  threshold_bps: 125000000\n" +
+		"  threshold_ratio: 0.8\n"
 	if out != want {
 		t.Errorf("output =\n%s\nwant\n%s", out, want)
 	}

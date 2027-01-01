@@ -85,9 +85,13 @@ func newBackupListCommand() *cobra.Command {
 			ctx, cancel := context.WithTimeout(context.Background(), backupTimeout)
 			defer cancel()
 
-			backups, err := svc.List(ctx, vmID)
+			backups, truncated, err := svc.List(ctx, vmID)
 			if err != nil {
 				return err
+			}
+			// Stderr, so -o json|yaml output stays parseable.
+			if truncated {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: more backups exist; only the newest %d are listed\n", len(backups))
 			}
 			return printPayload(cmd, backups, func(w io.Writer) error {
 				return printBackups(w, backups)
@@ -144,7 +148,7 @@ func newBackupRestoreCommand() *cobra.Command {
 		Long: `Create a new VM from a completed backup. Without --node the VM is created on
 the node holding the backup file; with --node the file is streamed to that node,
 checked against its SHA-256 and restored there.`,
-		Args:  cobra.ExactArgs(1),
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if name == "" {
 				return fmt.Errorf("--name is required")

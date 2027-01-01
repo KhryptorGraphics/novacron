@@ -56,6 +56,31 @@ func TestTableOutputFormat(t *testing.T) {
 	}
 }
 
+// TestYAMLOutputUsesAPIFieldNames pins that -o yaml prints the API's field
+// names and value types, as -o json does.
+func TestYAMLOutputUsesAPIFieldNames(t *testing.T) {
+	type identity struct {
+		VMID string `json:"vm_id"`
+	}
+	data := []struct {
+		identity
+		SizeBytes   int64   `json:"size_bytes"`
+		MeasuredBps float64 `json:"measured_bps"`
+		Name        string  `json:"name"`
+		Error       string  `json:"error,omitempty"`
+		Token       string  `json:"-"`
+	}{{identity: identity{VMID: "vm-1"}, SizeBytes: 21430272, MeasuredBps: 12.5, Name: "123", Token: "secret"}}
+
+	var buf bytes.Buffer
+	if err := (&Printer{format: FormatYAML, writer: &buf}).Print(data); err != nil {
+		t.Fatalf("Print: %v", err)
+	}
+	want := "- measured_bps: 12.5\n  name: \"123\"\n  size_bytes: 21430272\n  vm_id: vm-1\n"
+	if got := buf.String(); got != want {
+		t.Errorf("yaml output = %q, want %q", got, want)
+	}
+}
+
 // Golden output: the table layout the CLI printed with tablewriter v0.0.5,
 // which scripts reading `novacron ... -o table` may depend on.
 const (

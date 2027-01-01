@@ -9,17 +9,18 @@ import (
 // Node is one fabric node's live capacity and its measured link to the node
 // that answered. Link is nil for that node itself or an unmeasured peer.
 type Node struct {
-	NodeID         string       `json:"node_id"`
-	Addr           string       `json:"addr,omitempty"`
-	Arch           string       `json:"arch"`
-	Cores          int          `json:"cores"`
-	MemTotalMB     int64        `json:"mem_total_mb"`
-	MemAllocatedMB int64        `json:"mem_allocated_mb"`
-	StorageTotalGB int64        `json:"storage_total_gb"`
-	StorageFreeGB  int64        `json:"storage_free_gb"`
-	VMCount        int          `json:"vm_count"`
-	Reachable      bool         `json:"reachable"`
-	Link           *LinkProfile `json:"link"`
+	NodeID         string `json:"node_id"`
+	Addr           string `json:"addr,omitempty"`
+	Arch           string `json:"arch"`
+	Cores          int    `json:"cores"`
+	MemTotalMB     int64  `json:"mem_total_mb"`
+	MemAllocatedMB int64  `json:"mem_allocated_mb"`
+	StorageTotalGB int64  `json:"storage_total_gb"`
+	StorageFreeGB  int64  `json:"storage_free_gb"`
+	// VMCount is reported to admins only.
+	VMCount   *int         `json:"vm_count,omitempty"`
+	Reachable bool         `json:"reachable"`
+	Link      *LinkProfile `json:"link"`
 }
 
 // LinkProfile is a peer link's round-trip time and directional throughput.
@@ -69,19 +70,25 @@ type JobSubmission struct {
 	Placement *Placement `json:"placement,omitempty"`
 }
 
-// Job is one fabric job. Logs is set by GetJob; LogsError says why a remote
-// job's logs could not be fetched.
+// Job is one fabric job. Logs and ExitReason are set by GetJob; LogsError says
+// why a remote job's logs could not be fetched (Logs then holds empty streams).
 type Job struct {
-	JobID     string   `json:"job_id"`
-	Name      string   `json:"name,omitempty"`
-	Command   string   `json:"command"`
-	Status    string   `json:"status"`
-	NodeID    string   `json:"node_id"`
-	VMID      string   `json:"vm_id"`
-	CreatedAt string   `json:"created_at"`
-	Error     string   `json:"error,omitempty"`
-	Logs      *JobLogs `json:"logs,omitempty"`
-	LogsError string   `json:"logs_error,omitempty"`
+	JobID     string `json:"job_id"`
+	Name      string `json:"name,omitempty"`
+	Command   string `json:"command"`
+	Status    string `json:"status"`
+	NodeID    string `json:"node_id"`
+	VMID      string `json:"vm_id"`
+	CreatedAt string `json:"created_at"`
+	Error     string `json:"error,omitempty"`
+	// PlacedBy is the placement decision that chose the node.
+	PlacedBy string `json:"placed_by,omitempty"`
+	// StatusStale marks a Status the job's node did not confirm (ListJobs).
+	StatusStale bool `json:"status_stale,omitempty"`
+	// ExitReason says why the process driver ended the job, e.g. a memory limit.
+	ExitReason string   `json:"exit_reason,omitempty"`
+	Logs       *JobLogs `json:"logs,omitempty"`
+	LogsError  string   `json:"logs_error,omitempty"`
 }
 
 // JobLogs is the tail of a job's output streams.
@@ -95,6 +102,66 @@ type JobCancellation struct {
 	Cancelled bool   `json:"cancelled"`
 	Status    string `json:"status"`
 	Error     string `json:"error,omitempty"`
+}
+
+// TransferRequest migrates a VM on the server the client talks to onto another
+// fabric node. Only migrations are admitted as transfers.
+type TransferRequest struct {
+	VMID          string `json:"vm_id"`
+	TargetNode    string `json:"target_node"`
+	MigrationType string `json:"migration_type,omitempty"`
+	// BytesEstimated defaults to the VM's memory size.
+	BytesEstimated int64 `json:"bytes_estimated,omitempty"`
+	// CompressionOverride forces "none", "zstd-multifd" or "xbzrle" instead of
+	// the server's automatic choice.
+	CompressionOverride string `json:"compression_override,omitempty"`
+}
+
+// TransferDecisionInputs is what the transfer's compression choice was made
+// from. LinkBps is zero when the link was not measured.
+type TransferDecisionInputs struct {
+	LinkBps        float64 `json:"link_bps"`
+	LinkMeasured   bool    `json:"link_measured"`
+	SampleRatio    float64 `json:"sample_ratio"`
+	SampleBytes    int64   `json:"sample_bytes"`
+	ThresholdBps   float64 `json:"threshold_bps"`
+	ThresholdRatio float64 `json:"threshold_ratio"`
+	Reason         string  `json:"reason"`
+}
+
+// TransferSubmission is the answer of SubmitTransfer. ETASeconds is set only
+// for a queued transfer on a measured link; Warnings carries e.g. a CPU
+// architecture notice.
+type TransferSubmission struct {
+	TransferID     string                 `json:"transfer_id"`
+	Status         string                 `json:"status"`
+	ETASeconds     *float64               `json:"eta_seconds"`
+	QueuePosition  int                    `json:"queue_position"`
+	Compression    string                 `json:"compression"`
+	DecisionInputs TransferDecisionInputs `json:"decision_inputs"`
+	Warnings       []string               `json:"warnings,omitempty"`
+}
+
+// Transfer is one admitted transfer. MeasuredBps is in bytes per second and
+// set once it completes; Error says why a failed one failed.
+type Transfer struct {
+	TransferID     string                 `json:"transfer_id"`
+	Kind           string                 `json:"kind"`
+	VMID           string                 `json:"vm_id"`
+	TargetNode     string                 `json:"target_node"`
+	MigrationType  string                 `json:"migration_type,omitempty"`
+	Status         string                 `json:"status"`
+	Compression    string                 `json:"compression"`
+	BytesTotal     int64                  `json:"bytes_total"`
+	BytesMoved     int64                  `json:"bytes_moved"`
+	MeasuredBps    float64                `json:"measured_bps"`
+	ETASeconds     *float64               `json:"eta_seconds,omitempty"`
+	QueuePosition  int                    `json:"queue_position,omitempty"`
+	Error          string                 `json:"error,omitempty"`
+	DecisionInputs TransferDecisionInputs `json:"decision_inputs"`
+	CreatedAt      string                 `json:"created_at"`
+	StartedAt      *string                `json:"started_at,omitempty"`
+	FinishedAt     *string                `json:"finished_at,omitempty"`
 }
 
 // UsageSummary is an organization's measured consumption over the trailing
@@ -197,6 +264,38 @@ func (c *Client) GetJob(ctx context.Context, id string) (*Job, error) {
 func (c *Client) CancelJob(ctx context.Context, id string) (*JobCancellation, error) {
 	var out JobCancellation
 	if _, err := c.do(ctx, http.MethodPost, "/api/compute/jobs/"+escape(id)+"/cancel", nil, nil, &out, nil); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SubmitTransfer starts a migration, or queues it behind others on that link,
+// and returns at once; follow it with GetTransfer. It needs the operator role.
+func (c *Client) SubmitTransfer(ctx context.Context, req TransferRequest) (*TransferSubmission, error) {
+	body := struct {
+		Kind string `json:"kind"`
+		TransferRequest
+	}{"migration", req}
+	var out TransferSubmission
+	if _, err := c.do(ctx, http.MethodPost, "/api/transfers", nil, body, &out, nil); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListTransfers returns the transfers this server admitted, newest first.
+func (c *Client) ListTransfers(ctx context.Context) ([]Transfer, error) {
+	var out struct {
+		Transfers []Transfer `json:"transfers"`
+	}
+	_, err := c.do(ctx, http.MethodGet, "/api/transfers", nil, nil, &out, nil)
+	return out.Transfers, err
+}
+
+// GetTransfer returns one transfer.
+func (c *Client) GetTransfer(ctx context.Context, id string) (*Transfer, error) {
+	var out Transfer
+	if _, err := c.do(ctx, http.MethodGet, "/api/transfers/"+escape(id), nil, nil, &out, nil); err != nil {
 		return nil, err
 	}
 	return &out, nil

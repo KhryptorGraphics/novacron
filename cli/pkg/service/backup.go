@@ -11,6 +11,10 @@ import (
 // backupBase is the canonical backup route prefix.
 const backupBase = "/api/v1/backups"
 
+// backupListLimit is the largest ?limit= the backup lists accept; they have no
+// pages.
+const backupListLimit = 10000
+
 // BackupService talks to the VM backup routes: full-disk copies of KVM guests
 // taken with the guest paused, restorable on any fabric node.
 type BackupService struct {
@@ -33,20 +37,22 @@ func (s *BackupService) Create(ctx context.Context, vmID string) (*api.VMBackupS
 }
 
 // List returns the caller's backups, newest first; a non-empty vmID narrows
-// the list to that VM.
-func (s *BackupService) List(ctx context.Context, vmID string) ([]api.VMBackup, error) {
+// the list to that VM. The server returns at most 10000; truncated reports
+// that more match.
+func (s *BackupService) List(ctx context.Context, vmID string) (backups []api.VMBackup, truncated bool, err error) {
 	path := backupBase
 	if vmID != "" {
 		path = vmPath(vmID, "backups")
 	}
 
 	var out struct {
-		Backups []api.VMBackup `json:"backups"`
+		Backups   []api.VMBackup `json:"backups"`
+		Truncated bool           `json:"truncated"`
 	}
-	if err := s.client.Get(ctx, path, &out); err != nil {
-		return nil, fmt.Errorf("failed to list backups: %w", err)
+	if err := s.client.Get(ctx, fmt.Sprintf("%s?limit=%d", path, backupListLimit), &out); err != nil {
+		return nil, false, fmt.Errorf("failed to list backups: %w", err)
 	}
-	return out.Backups, nil
+	return out.Backups, out.Truncated, nil
 }
 
 // Get returns one backup.

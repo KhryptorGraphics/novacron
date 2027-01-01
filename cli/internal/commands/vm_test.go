@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
@@ -92,6 +93,22 @@ func TestVMCreateRequestBody(t *testing.T) {
 	}
 }
 
+func TestVMCreatePCIDeviceFlag(t *testing.T) {
+	server, req := startFabricServer(t, http.StatusCreated, `{"id":"vm-9","name":"gpu","state":"stopped"}`)
+	if _, err := runServiceCommand(t, server, "vm", "create", "gpu", "--pci-device", "0000:01:00.0", "--pci-device", "0000:01:00.1"); err != nil {
+		t.Fatal(err)
+	}
+	var body struct {
+		PCIDevices []string `json:"pci_devices"`
+	}
+	if err := json.Unmarshal(req.Body, &body); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(body.PCIDevices, []string{"0000:01:00.0", "0000:01:00.1"}) {
+		t.Errorf("pci_devices = %v (body %s)", body.PCIDevices, req.Body)
+	}
+}
+
 func TestVMCreateRejectsBadInputBeforeRequest(t *testing.T) {
 	server, req := startFabricServer(t, http.StatusCreated, `{}`)
 	for _, args := range [][]string{
@@ -158,15 +175,21 @@ func TestBackupListByVMAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if req.Path != "/api/v1/vms/vm-1/backups" {
-		t.Errorf("path = %s", req.Path)
+	if req.Path != "/api/v1/vms/vm-1/backups" || req.Query != "limit=10000" {
+		t.Errorf("request = %s?%s", req.Path, req.Query)
 	}
-	if !strings.Contains(out, "b-1") || !strings.Contains(out, "completed") || !strings.Contains(out, "1.0 MiB") {
+	if !strings.Contains(out, "b-1") || !strings.Contains(out, "completed") || !strings.Contains(out, "1.0 MiB") || strings.Contains(out, "Warning") {
 		t.Errorf("output = %q", out)
 	}
 
 	if _, err := runServiceCommand(t, server, "backup", "list"); err != nil || req.Path != "/api/v1/backups" {
 		t.Errorf("unfiltered list path = %s, %v", req.Path, err)
+	}
+
+	full, _ := startFabricServer(t, http.StatusOK, `{"backups":[{"id":"b-1","status":"completed"}],"limit":10000,"truncated":true}`)
+	out, err = runServiceCommand(t, full, "backup", "list")
+	if err != nil || !strings.Contains(out, "Warning: more backups exist; only the newest 1 are listed") {
+		t.Errorf("truncated list = %q, %v", out, err)
 	}
 
 	if _, err := runServiceCommand(t, server, "backup", "restore", "b-1"); err == nil || !strings.Contains(err.Error(), "--name") {

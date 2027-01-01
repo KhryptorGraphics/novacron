@@ -14,7 +14,7 @@ import {
   AuthenticationError,
   ConnectionError,
   TimeoutError,
-} from '../src/client';
+} from '../src/errors';
 import {
   FabricAPIError,
   FabricClient,
@@ -22,6 +22,8 @@ import {
   FabricJobSubmission,
   FabricNode,
   Transfer,
+  TransferRequest,
+  TransferSubmission,
 } from '../src/fabric';
 
 interface RecordedRequest {
@@ -185,13 +187,26 @@ const job: FabricJob = {
 
 const transfer: Transfer = {
   transfer_id: 'xfer-1',
+  kind: 'migration',
+  vm_id: 'vm-1',
+  target_node: 'node-b',
   status: 'running',
   bytes_total: 1073741824,
   bytes_moved: 268435456,
-  measured_bps: 94371840,
+  measured_bps: 0,
   compression: 'zstd-multifd',
   eta_seconds: 8.5,
-  decision_inputs: { link_bps: 125000000, sample_ratio: 0.25, threshold: 0.8 },
+  created_at: '2026-09-20T11:30:00Z',
+  started_at: '2026-09-20T11:30:01Z',
+  decision_inputs: {
+    link_bps: 125000000,
+    link_measured: true,
+    sample_ratio: 0.25,
+    sample_bytes: 1048576,
+    threshold_bps: 125000000,
+    threshold_ratio: 0.8,
+    reason: 'compressible guest',
+  },
 };
 
 describe('FabricClient authentication', () => {
@@ -422,6 +437,31 @@ describe('FabricClient jobs', () => {
 });
 
 describe('FabricClient transfers', () => {
+  it('submits a migration and returns the admission', async () => {
+    const admission: TransferSubmission = {
+      transfer_id: 'xfer-2',
+      status: 'queued',
+      eta_seconds: 12,
+      queue_position: 1,
+      compression: 'none',
+      decision_inputs: transfer.decision_inputs,
+    };
+    const server = await startMockServer(() => ({ status: 202, body: admission }));
+    const client = new FabricClient({ baseUrl: server.url, token: 'jwt-1' });
+    const request: TransferRequest = {
+      kind: 'migration',
+      vm_id: 'vm-2',
+      target_node: 'node-b',
+    };
+
+    await expect(client.submitTransfer(request)).resolves.toEqual(admission);
+    expect(server.requests[0]).toMatchObject({
+      method: 'POST',
+      path: '/api/transfers',
+      body: request,
+    });
+  });
+
   it('lists transfers in flight', async () => {
     const server = await startMockServer(() => ({
       body: { transfers: [transfer] },
@@ -447,12 +487,7 @@ describe('FabricClient transfers', () => {
       method: 'GET',
       path: '/api/transfers/xfer-1',
     });
-    expect(fetched.compression).toBe('zstd-multifd');
-    expect(fetched.decision_inputs).toEqual({
-      link_bps: 125000000,
-      sample_ratio: 0.25,
-      threshold: 0.8,
-    });
+    expect(fetched).toEqual(transfer);
   });
 });
 
@@ -625,6 +660,25 @@ describe('FabricClient errors', () => {
     });
   });
 
+  it('reports a 403 as FabricAPIError, not an authentication failure', async () => {
+    const server = await startMockServer(() => ({
+      status: 403,
+      body: { error: 'job submission is restricted to admins' },
+    }));
+    const client = new FabricClient({ baseUrl: server.url, token: 'jwt-1' });
+
+    const error = await client
+      .submitJob({ command: '/bin/echo' })
+      .catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(FabricAPIError);
+    expect(error).not.toBeInstanceOf(AuthenticationError);
+    expect(error).toMatchObject({
+      status: 403,
+      message: expect.stringContaining('job submission is restricted to admins'),
+    });
+  });
+
   it('keeps the status of a non-JSON error body (unrouted P3 path)', async () => {
     const server = await startMockServer(() => ({
       status: 404,
@@ -639,6 +693,22 @@ describe('FabricClient errors', () => {
       status: 404,
       message: expect.stringContaining('404 page not found'),
     });
+  });
+
+  it('lets a call that waits for a VM outlast requestTimeout', async () => {
+    const server = await startMockServer(() => ({
+      status: 201,
+      body: submission,
+      delayMs: 200,
+    }));
+    const client = new FabricClient({
+      baseUrl: server.url,
+      token: 'jwt-1',
+      requestTimeout: 50,
+    });
+
+    await expect(client.submitJob({ command: '/bin/echo' })).resolves.toEqual(submission);
+    await expect(client.submitJob({ command: '/bin/echo' }, 50)).rejects.toThrow(TimeoutError);
   });
 
   it('reports an unreachable server as ConnectionError', async () => {

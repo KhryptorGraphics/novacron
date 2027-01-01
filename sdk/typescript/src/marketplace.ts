@@ -24,10 +24,11 @@ export interface MarketplaceOfferNode {
   reachable: boolean;
 }
 
-// Measured link from the catalog node to the offer's node.
+// Measured link from the catalog node to the offer's node; a half that was not
+// measured is absent.
 export interface MarketplaceOfferLink {
-  rtt_ms: number;
-  throughput_bps: number;
+  rtt_ms?: number;
+  throughput_bps?: number;
 }
 
 export interface MarketplaceReview {
@@ -180,8 +181,10 @@ export class MarketplaceClient extends APIClientBase {
   }
 
   // Buy a guest on an offer; resolves once the guest is created and started.
-  async createOrder(req: MarketplaceOrderRequest): Promise<MarketplaceOrder> {
-    return this.request<MarketplaceOrder>('POST', `${MARKETPLACE_BASE}/orders`, req);
+  async createOrder(req: MarketplaceOrderRequest, timeout?: number): Promise<MarketplaceOrder> {
+    return this.request<MarketplaceOrder>('POST', `${MARKETPLACE_BASE}/orders`, req, {
+      timeout: this.vmCallTimeout(timeout),
+    });
   }
 
   // The caller's purchases (buyer, the default) or the orders placed on the
@@ -192,10 +195,12 @@ export class MarketplaceClient extends APIClientBase {
   }
 
   // Delete an active order's guest and end the order.
-  async cancelOrder(id: string): Promise<MarketplaceOrder> {
+  async cancelOrder(id: string, timeout?: number): Promise<MarketplaceOrder> {
     return this.request<MarketplaceOrder>(
       'POST',
-      `${MARKETPLACE_BASE}/orders/${encodeURIComponent(id)}/cancel`
+      `${MARKETPLACE_BASE}/orders/${encodeURIComponent(id)}/cancel`,
+      undefined,
+      { timeout: this.vmCallTimeout(timeout) }
     );
   }
 

@@ -80,7 +80,7 @@ func TestFabricServiceRequests(t *testing.T) {
 					MemTotalMB:     125748,
 					StorageTotalGB: 3752,
 					StorageFreeGB:  912,
-					VMCount:        2,
+					VMCount:        intPtr(2),
 					Reachable:      true,
 				},
 				{
@@ -173,32 +173,30 @@ func TestFabricServiceRequests(t *testing.T) {
 			},
 		},
 		{
-			name:       "list transfers accepts the wrapped shape",
-			response:   `{"transfers":[{"transfer_id":"tr-1","status":"running","bytes_total":2048,"bytes_moved":1024,"measured_bps":512,"compression":"zstd-multifd","eta_seconds":4}]}`,
+			name:       "list transfers decodes the server's record",
+			response:   `{"transfers":[{"transfer_id":"tr-1","kind":"migration","vm_id":"vm-1","target_node":"node-b","migration_type":"live","status":"failed","bytes_total":2048,"bytes_moved":1024,"measured_bps":512.25,"compression":"zstd-multifd","queue_position":2,"error":"boom","created_at":"2026-12-01T10:00:00.5Z","started_at":"2026-12-01T10:00:01Z","finished_at":"2026-12-01T10:00:02Z"}]}`,
 			wantMethod: http.MethodGet,
 			wantPath:   "/api/transfers",
 			call: func(ctx context.Context, s *FabricService) (interface{}, error) {
 				return s.ListTransfers(ctx)
 			},
 			want: []api.FabricTransfer{{
-				TransferID:  "tr-1",
-				Status:      "running",
-				BytesTotal:  2048,
-				BytesMoved:  1024,
-				MeasuredBps: 512,
-				Compression: "zstd-multifd",
-				ETASeconds:  float64Ptr(4),
+				TransferID:    "tr-1",
+				Kind:          "migration",
+				VMID:          "vm-1",
+				TargetNode:    "node-b",
+				MigrationType: "live",
+				Status:        "failed",
+				BytesTotal:    2048,
+				BytesMoved:    1024,
+				MeasuredBps:   512.25,
+				Compression:   "zstd-multifd",
+				QueuePosition: 2,
+				Error:         "boom",
+				CreatedAt:     "2026-12-01T10:00:00.5Z",
+				StartedAt:     "2026-12-01T10:00:01Z",
+				FinishedAt:    "2026-12-01T10:00:02Z",
 			}},
-		},
-		{
-			name:       "list transfers accepts a bare array",
-			response:   `[{"transfer_id":"tr-2","status":"queued","compression":"none"}]`,
-			wantMethod: http.MethodGet,
-			wantPath:   "/api/transfers",
-			call: func(ctx context.Context, s *FabricService) (interface{}, error) {
-				return s.ListTransfers(ctx)
-			},
-			want: []api.FabricTransfer{{TransferID: "tr-2", Status: "queued", Compression: "none"}},
 		},
 		{
 			name:       "get transfer decodes progress and decision inputs",
@@ -267,5 +265,9 @@ func TestFabricServiceSurfacesAPIReason(t *testing.T) {
 // float64Ptr takes the address of a value in table literals. The module's go
 // directive (1.21) predates the new(expr) form.
 func float64Ptr(value float64) *float64 {
+	return &value
+}
+
+func intPtr(value int) *int {
 	return &value
 }

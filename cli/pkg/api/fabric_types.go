@@ -6,17 +6,18 @@ package api
 
 // FabricNode is one node's live capacity plus its measured link profile.
 type FabricNode struct {
-	NodeID         string             `json:"node_id"`
-	Addr           string             `json:"addr,omitempty"`
-	Arch           string             `json:"arch"`
-	Cores          int                `json:"cores"`
-	MemTotalMB     int64              `json:"mem_total_mb"`
-	MemAllocatedMB int64              `json:"mem_allocated_mb"`
-	StorageTotalGB int64              `json:"storage_total_gb"`
-	StorageFreeGB  int64              `json:"storage_free_gb"`
-	VMCount        int                `json:"vm_count"`
-	Reachable      bool               `json:"reachable"`
-	Link           *FabricLinkProfile `json:"link"`
+	NodeID         string `json:"node_id"`
+	Addr           string `json:"addr,omitempty"`
+	Arch           string `json:"arch"`
+	Cores          int    `json:"cores"`
+	MemTotalMB     int64  `json:"mem_total_mb"`
+	MemAllocatedMB int64  `json:"mem_allocated_mb"`
+	StorageTotalGB int64  `json:"storage_total_gb"`
+	StorageFreeGB  int64  `json:"storage_free_gb"`
+	// VMCount is reported to admins only.
+	VMCount   *int               `json:"vm_count,omitempty"`
+	Reachable bool               `json:"reachable"`
+	Link      *FabricLinkProfile `json:"link"`
 }
 
 // FabricLinkDirection is a bandwidth measurement in one direction relative to
@@ -76,6 +77,11 @@ type FabricJob struct {
 	VMID      string `json:"vm_id"`
 	CreatedAt string `json:"created_at"`
 	Error     string `json:"error,omitempty"`
+	// PlacedBy is the placement decision that chose the node.
+	PlacedBy string `json:"placed_by,omitempty"`
+	// StatusStale marks a Status the job's node did not confirm (unreachable,
+	// unregistered or past the list's time budget): it is the stored one.
+	StatusStale bool `json:"status_stale,omitempty"`
 }
 
 // FabricJobLogs is the tail of a job's captured output streams.
@@ -85,11 +91,15 @@ type FabricJobLogs struct {
 }
 
 // FabricJobDetail is one job plus its log tails. LogsError carries the reason a
-// remote job's logs could not be fetched; Logs is nil when none were returned.
+// remote job's logs could not be fetched (Logs then holds empty streams); Logs
+// is nil when the job's node is not registered.
 type FabricJobDetail struct {
 	FabricJob
-	Logs      *FabricJobLogs `json:"logs,omitempty"`
-	LogsError string         `json:"logs_error,omitempty"`
+	// ExitReason says why the process driver ended the job (e.g. a memory
+	// limit), when it recorded one.
+	ExitReason string         `json:"exit_reason,omitempty"`
+	Logs       *FabricJobLogs `json:"logs,omitempty"`
+	LogsError  string         `json:"logs_error,omitempty"`
 }
 
 // FabricJobCancellation is the response to a job cancel.
@@ -102,13 +112,26 @@ type FabricJobCancellation struct {
 // FabricTransfer is one bulk transfer's progress and the inputs its scheduling
 // decision was made from.
 type FabricTransfer struct {
-	TransferID     string                 `json:"transfer_id"`
-	Status         string                 `json:"status"`
-	BytesTotal     int64                  `json:"bytes_total"`
-	BytesMoved     int64                  `json:"bytes_moved"`
-	MeasuredBps    int64                  `json:"measured_bps"`
-	Compression    string                 `json:"compression"`
-	ETASeconds     *float64               `json:"eta_seconds,omitempty"`
+	TransferID    string `json:"transfer_id"`
+	Kind          string `json:"kind"`
+	VMID          string `json:"vm_id"`
+	TargetNode    string `json:"target_node"`
+	MigrationType string `json:"migration_type,omitempty"`
+	Status        string `json:"status"`
+	BytesTotal    int64  `json:"bytes_total"`
+	BytesMoved    int64  `json:"bytes_moved"`
+	// MeasuredBps is the measured throughput in bytes per second; zero until
+	// the transfer completes.
+	MeasuredBps float64  `json:"measured_bps"`
+	Compression string   `json:"compression"`
+	ETASeconds  *float64 `json:"eta_seconds,omitempty"`
+	// QueuePosition is set while the transfer waits behind others on its link.
+	QueuePosition int `json:"queue_position,omitempty"`
+	// Error says why a failed transfer failed.
+	Error          string                 `json:"error,omitempty"`
+	CreatedAt      string                 `json:"created_at"`
+	StartedAt      string                 `json:"started_at,omitempty"`
+	FinishedAt     string                 `json:"finished_at,omitempty"`
 	DecisionInputs map[string]interface{} `json:"decision_inputs,omitempty"`
 }
 

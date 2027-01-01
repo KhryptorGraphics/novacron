@@ -1,11 +1,10 @@
 /**
- * DWCP TypeScript SDK - Fabric Compute
+ * NovaCron TypeScript SDK - Fabric Compute
  *
  * The fabric surface is the NovaCron api-server's HTTP/JSON API (authed with a
- * Bearer JWT). It is a different transport from the DWCP TCP protocol in
- * ./client — jobs are placed on the node the capacity/bandwidth cost picks and
- * canceled through the peer that owns their VM — so it is a separate client
- * with its own config and auth, sharing the SDK's error model.
+ * Bearer JWT): node inventory, jobs placed on the node the capacity/bandwidth
+ * cost picks (and canceled through the peer that owns their VM), bulk
+ * transfers, usage and invoices.
  *
  * Endpoint shapes are the fixed fabric contract v1 (2026-09-20).
  */
@@ -15,19 +14,24 @@ import {
   ConnectionError,
   DWCPError,
   TimeoutError,
-} from './client';
+} from './errors';
 
-// Default request timeout, mirroring the DWCP client's defaultConfig.
+// Default request timeout in milliseconds.
 export const DEFAULT_FABRIC_TIMEOUT = 60000;
+
+// Least timeout of the calls the server answers only once a VM is created or
+// stopped (the CLI's budget).
+const VM_CALL_TIMEOUT = 120000;
 
 // Largest ?limit= the paged invoice and marketplace lists accept.
 export const LIST_PAGE_LIMIT = 500;
 
 // TRUSTED_OPERATOR_HEADER is the opt-in marker the fabric job / work-unit
-// submit routes require. Those routes run the workload as a native process in
-// the api-server's account (there is no sandbox), so a client must state that
-// it intends that by sending this header. It is an intent marker, not an
-// authorization control - the server still checks the caller's admin role.
+// submit routes require. Those routes run the workload as a native process on
+// a fabric node (sandboxed only where the node enables bubblewrap), so a client
+// must state that it intends that by sending this header. It is an intent
+// marker, not an authorization control - the server still checks the caller's
+// admin role.
 export const TRUSTED_OPERATOR_HEADER = 'X-NovaCron-Trusted-Operator';
 
 // One measured direction relative to the node reporting the link profile.
@@ -59,7 +63,8 @@ export interface FabricNode {
   mem_allocated_mb: number;
   storage_total_gb: number;
   storage_free_gb: number;
-  vm_count: number;
+  /** Reported to admins only. */
+  vm_count?: number;
   reachable: boolean;
   /** null for the local node / a peer that has never been probed. */
   link: FabricLink | null;
@@ -119,8 +124,16 @@ export interface FabricJob {
   vm_id: string;
   created_at: string;
   error?: string;
+  /** The placement decision that chose the node. */
+  placed_by?: string;
+  /** listJobs: the job's node did not confirm status; it is the stored one. */
+  status_stale?: boolean;
+  /** getJob: why the process driver ended the job, e.g. a memory limit. */
+  exit_reason?: string;
   /** Present on getJob: the executing node's captured process output. */
   logs?: FabricJobLogs;
+  /** getJob: why a remote node's logs could not be fetched (logs are empty). */
+  logs_error?: string;
 }
 
 export interface FabricJobCancelResult {
@@ -129,46 +142,71 @@ export interface FabricJobCancelResult {
   error?: string;
 }
 
-export type TransferKind = 'migration' | 'data' | 'job';
+// Only VM migrations are admitted as transfers.
+export type TransferKind = 'migration';
 export type TransferCompression = 'none' | 'zstd-multifd' | 'xbzrle';
-export type TransferStatus =
-  | 'queued'
-  | 'running'
-  | 'completed'
-  | 'failed'
-  | 'cancelled';
+export type TransferStatus = 'queued' | 'running' | 'completed' | 'failed';
 
-// Submit payload for a bulk data move between nodes.
+// Submit payload of a transfer: a migration of a VM on the api-server the
+// client talks to, to another fabric node.
 export interface TransferRequest {
   kind: TransferKind;
+  vm_id: string;
   target_node: string;
-  vm_id?: string;
-  job_id?: string;
+  migration_type?: string;
+  /** Defaults to the VM's memory size. */
   bytes_estimated?: number;
+  /** Forces a mode instead of the server's automatic choice. */
+  compression_override?: TransferCompression;
 }
 
+// The server's answer to a submitted transfer.
 export interface TransferSubmission {
   transfer_id: string;
-  status: 'queued' | 'running';
-  eta_seconds?: number;
-  queue_position?: number;
+  status: TransferStatus;
+  /** Null unless the transfer waits and the link has been measured. */
+  eta_seconds: number | null;
+  /** 0 unless the transfer waits behind others on its link. */
+  queue_position: number;
+  compression: TransferCompression;
+  decision_inputs: TransferDecisionInputs;
+  /** Set e.g. when the target's CPU architecture differs. */
+  warnings?: string[];
 }
 
 // The inputs the transfer's compression/stream decision was made from.
 export interface TransferDecisionInputs {
+  /** Measured outbound link throughput; 0 when link_measured is false. */
   link_bps: number;
+  link_measured: boolean;
+  /** Compression ratio of a sample of the disk image. */
   sample_ratio: number;
-  threshold: number;
+  sample_bytes: number;
+  threshold_bps: number;
+  threshold_ratio: number;
+  reason: string;
 }
 
 export interface Transfer {
   transfer_id: string;
+  kind: TransferKind;
+  vm_id: string;
+  target_node: string;
+  migration_type?: string;
   status: TransferStatus;
   bytes_total: number;
   bytes_moved: number;
+  /** Bytes per second; 0 until the transfer completes. */
   measured_bps: number;
   compression: TransferCompression;
   eta_seconds?: number;
+  /** Set while the transfer waits behind others on its link. */
+  queue_position?: number;
+  /** Why a failed transfer failed. */
+  error?: string;
+  created_at: string;
+  started_at?: string;
+  finished_at?: string;
   decision_inputs: TransferDecisionInputs;
 }
 // Measured consumption over the summary window. All fields are real
@@ -241,6 +279,11 @@ export interface FabricClientConfig {
   /** Credentials used to log in lazily on the first authed call. */
   email?: string;
   password?: string;
+  /**
+   * Milliseconds per request (default 60 s). Submitting or cancelling a job
+   * and placing or cancelling an order wait at least 2 minutes unless the call
+   * is given its own timeout.
+   */
   requestTimeout?: number;
   /** fetch implementation; defaults to the global fetch (Node >=18, browser). */
   fetch?: typeof fetch;
@@ -336,7 +379,7 @@ export abstract class APIClientBase {
     method: string,
     path: string,
     body?: unknown,
-    options: { authenticated?: boolean; extraHeaders?: Record<string, string> } = {}
+    options: { authenticated?: boolean; extraHeaders?: Record<string, string>; timeout?: number } = {}
   ): Promise<T> {
     const fetchImpl = this.fetchImpl;
     if (!fetchImpl) {
@@ -357,9 +400,10 @@ export abstract class APIClientBase {
     }
 
     const url = this.baseUrl + path;
+    const timeout = options.timeout ?? this.requestTimeout;
     const signal =
-      this.requestTimeout > 0 && typeof AbortSignal !== 'undefined'
-        ? AbortSignal.timeout(this.requestTimeout)
+      timeout > 0 && typeof AbortSignal !== 'undefined'
+        ? AbortSignal.timeout(timeout)
         : undefined;
 
     let response: Response;
@@ -373,9 +417,7 @@ export abstract class APIClientBase {
     } catch (error) {
       const cause = error as Error;
       if (cause.name === 'TimeoutError' || cause.name === 'AbortError') {
-        throw new TimeoutError(
-          `Request to ${path} timed out after ${this.requestTimeout}ms`
-        );
+        throw new TimeoutError(`Request to ${path} timed out after ${timeout}ms`);
       }
       throw new ConnectionError(`Request to ${url} failed: ${cause.message}`);
     }
@@ -404,7 +446,7 @@ export abstract class APIClientBase {
         message = text.trim().slice(0, 200) || message;
       }
 
-      if (response.status === 401 || response.status === 403) {
+      if (response.status === 401) {
         throw new AuthenticationError(
           `Authentication failed for ${method} ${path}: ${message}`
         );
@@ -426,6 +468,17 @@ export abstract class APIClientBase {
     // The contract fixes the response shape per endpoint; this is the only
     // place the JSON crosses the wire boundary, so it is the one assertion.
     return payload as T;
+  }
+
+  // The timeout of a call that waits for a VM: the caller's, else the longer of
+  // VM_CALL_TIMEOUT and requestTimeout (a disabled one stays disabled).
+  protected vmCallTimeout(timeout?: number): number {
+    if (timeout !== undefined) {
+      return timeout;
+    }
+    return this.requestTimeout > 0
+      ? Math.max(this.requestTimeout, VM_CALL_TIMEOUT)
+      : this.requestTimeout;
   }
 
   private async requireToken(): Promise<string> {
@@ -460,15 +513,18 @@ export class FabricClient extends APIClientBase {
 
   // Place and start a job; the response carries the placement decision.
   //
-  // The fabric job runs the given command as a native process in the
-  // api-server's account (no sandbox), so the request carries the
-  // trusted-operator opt-in marker the route requires.
-  async submitJob(req: FabricJobRequest): Promise<FabricJobSubmission> {
+  // The fabric job runs the given command as a native process on a fabric node
+  // (sandboxed only where the node enables bubblewrap), so the request carries
+  // the trusted-operator opt-in marker the route requires.
+  async submitJob(req: FabricJobRequest, timeout?: number): Promise<FabricJobSubmission> {
     return this.request<FabricJobSubmission>(
       'POST',
       '/api/compute/jobs',
       req,
-      { extraHeaders: { [TRUSTED_OPERATOR_HEADER]: '1' } }
+      {
+        extraHeaders: { [TRUSTED_OPERATOR_HEADER]: '1' },
+        timeout: this.vmCallTimeout(timeout),
+      }
     );
   }
 
@@ -491,14 +547,22 @@ export class FabricClient extends APIClientBase {
   }
 
   // Stop the job's VM on the node that owns it.
-  async cancelJob(id: string): Promise<FabricJobCancelResult> {
+  async cancelJob(id: string, timeout?: number): Promise<FabricJobCancelResult> {
     return this.request<FabricJobCancelResult>(
       'POST',
-      `/api/compute/jobs/${encodeURIComponent(id)}/cancel`
+      `/api/compute/jobs/${encodeURIComponent(id)}/cancel`,
+      undefined,
+      { timeout: this.vmCallTimeout(timeout) }
     );
   }
 
-  // Transfers in flight.
+  // Start a migration, or queue it behind others on that link, and return at
+  // once; follow it with getTransfer. Needs the operator role.
+  async submitTransfer(req: TransferRequest): Promise<TransferSubmission> {
+    return this.request<TransferSubmission>('POST', '/api/transfers', req);
+  }
+
+  // Transfers this server admitted, newest first.
   async listTransfers(): Promise<Transfer[]> {
     const data = await this.request<{ transfers: Transfer[] }>(
       'GET',

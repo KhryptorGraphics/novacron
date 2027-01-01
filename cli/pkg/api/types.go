@@ -86,6 +86,9 @@ type VMCreateRequest struct {
 	Image      string `json:"image,omitempty"`
 	NodeID     string `json:"node_id,omitempty"`
 	NetworkID  string `json:"network_id,omitempty"`
+	// PCIDevices passes host PCI devices (BDFs) through; admins only, each
+	// listed in the creating node's NOVACRON_PCI_ALLOWLIST.
+	PCIDevices []string `json:"pci_devices,omitempty"`
 }
 
 // VMActionResult is the answer of the start, stop, pause, resume and restart

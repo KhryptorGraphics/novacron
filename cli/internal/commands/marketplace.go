@@ -122,7 +122,7 @@ returns. It is billed at the offer's prices at the time of the order.`,
 	cmd.Flags().IntVar(&req.VCPUs, "vcpus", 0, "virtual CPUs (required)")
 	cmd.Flags().IntVar(&req.MemoryMB, "memory-mb", 0, "memory in MB (required)")
 	cmd.Flags().IntVar(&req.DiskSizeGB, "disk-gb", 0, "disk size in GB (required)")
-	cmd.Flags().StringVar(&req.Image, "image", "", "file name of an image on the offer's node, as listed by 'novacron images --node NODE' (default: the node's default image)")
+	cmd.Flags().StringVar(&req.Image, "image", "", "file name of an image on the offer's node, as listed by 'novacron images --node NODE' (default: none, the guest boots a blank disk)")
 	for _, name := range []string{"offer", "name", "vcpus", "memory-mb", "disk-gb"} {
 		_ = cmd.MarkFlagRequired(name)
 	}
@@ -205,8 +205,10 @@ func newMarketplaceCancelCommand() *cobra.Command {
 				return err
 			}
 
-			fmt.Fprintf(cmd.OutOrStdout(), "Order %s cancelled (status %s)\n", args[0], orDash(order.Status))
-			return nil
+			return printPayload(cmd, order, func(w io.Writer) error {
+				_, err := fmt.Fprintf(w, "Order %s cancelled (status %s)\n", args[0], orDash(order.Status))
+				return err
+			})
 		},
 	}
 }

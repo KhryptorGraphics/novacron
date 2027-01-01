@@ -1,8 +1,8 @@
 # novacron-sdk (Python)
 
 Async client of the NovaCron api-server REST API (`backend/cmd/api-server`):
-sessions, virtual machines, boot images and VM backups. Mirrors the Go SDK in
-`sdk/go/novacron`.
+sessions, virtual machines, boot images, VM backups and migration transfers.
+Fabric jobs, billing and the marketplace are in the Go SDK (`sdk/go/novacron`).
 
 ```python
 import asyncio
@@ -18,6 +18,13 @@ async def main():
 
 asyncio.run(main())
 ```
+
+`list_backups` returns the newest backups, at most 10000; its `truncated`
+attribute is true when more exist.
+
+Each request is bounded by the client's `timeout` (30 s). Creating, powering,
+deleting, migrating and restoring a VM wait up to 2-10 minutes instead; pass
+`timeout=` to the call to change that.
 
 Errors: `ValidationError` (400/422), `AuthenticationError` (401),
 `PermissionDeniedError` (403), `ResourceNotFoundError` (404, also for another

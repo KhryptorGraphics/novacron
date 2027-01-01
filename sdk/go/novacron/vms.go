@@ -41,6 +41,10 @@ type CreateVMRequest struct {
 	Image      string `json:"image,omitempty"`
 	NodeID     string `json:"node_id,omitempty"`
 	NetworkID  string `json:"network_id,omitempty"`
+	// PCIDevices passes host PCI devices (BDFs, e.g. "0000:01:00.0") through
+	// to the guest. Admins only, and each must be listed in the creating node's
+	// NOVACRON_PCI_ALLOWLIST.
+	PCIDevices []string `json:"pci_devices,omitempty"`
 }
 
 // VMState is the answer of a power action.

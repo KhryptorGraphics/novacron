@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -180,7 +181,9 @@ input data would have to be moved to each candidate node.`,
 				return err
 			}
 
-			return printFabricJobSubmission(cmd.OutOrStdout(), submission)
+			return printPayload(cmd, submission, func(w io.Writer) error {
+				return printFabricJobSubmission(w, submission)
+			})
 		},
 	}
 
@@ -218,7 +221,9 @@ func newFabricJobStatusCommand() *cobra.Command {
 				return err
 			}
 
-			return printFabricJobDetail(cmd.OutOrStdout(), job)
+			return printPayload(cmd, job, func(w io.Writer) error {
+				return printFabricJobDetail(w, job)
+			})
 		},
 	}
 }
@@ -252,8 +257,10 @@ func newFabricJobCancelCommand() *cobra.Command {
 				return fmt.Errorf("job %s was not cancelled: %s", args[0], reason)
 			}
 
-			fmt.Fprintf(cmd.OutOrStdout(), "Job %s cancelled (status %s)\n", args[0], result.Status)
-			return nil
+			return printPayload(cmd, result, func(w io.Writer) error {
+				_, err := fmt.Fprintf(w, "Job %s cancelled (status %s)\n", args[0], result.Status)
+				return err
+			})
 		},
 	}
 }
@@ -307,7 +314,9 @@ func newFabricTransferCommand() *cobra.Command {
 				return err
 			}
 
-			return printFabricTransfer(cmd.OutOrStdout(), transfer)
+			return printPayload(cmd, transfer, func(w io.Writer) error {
+				return printFabricTransfer(w, transfer)
+			})
 		},
 	}
 }
@@ -543,7 +552,7 @@ func printFabricJobs(w io.Writer, jobs []api.FabricJob) error {
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			orDash(job.JobID),
 			orDash(job.Name),
-			orDash(job.Status),
+			jobStatus(job),
 			orDash(job.NodeID),
 			orDash(job.VMID),
 			orDash(job.Command),
@@ -552,6 +561,14 @@ func printFabricJobs(w io.Writer, jobs []api.FabricJob) error {
 	}
 
 	return tw.Flush()
+}
+
+// jobStatus renders a job's status, marking one its node did not confirm.
+func jobStatus(job api.FabricJob) string {
+	if job.StatusStale {
+		return orDash(job.Status) + " (stale)"
+	}
+	return orDash(job.Status)
 }
 
 // printFabricJobSubmission writes the accepted job and the placement decision
@@ -582,20 +599,27 @@ func printFabricJobDetail(w io.Writer, job *api.FabricJobDetail) error {
 		field(w, "Name", job.Name)
 	}
 	field(w, "Command", orDash(job.Command))
-	field(w, "Status", orDash(job.Status))
+	field(w, "Status", jobStatus(job.FabricJob))
 	field(w, "Node", orDash(job.NodeID))
+	if job.PlacedBy != "" {
+		field(w, "Placed by", job.PlacedBy)
+	}
 	field(w, "VM", orDash(job.VMID))
 	field(w, "Created", orDash(job.CreatedAt))
 	if job.Error != "" {
 		field(w, "Error", job.Error)
 	}
+	if job.ExitReason != "" {
+		field(w, "Exit reason", job.ExitReason)
+	}
 
+	// The server sends empty streams alongside logs_error, so the error wins.
 	switch {
+	case job.LogsError != "":
+		fmt.Fprintf(w, "\nLogs unavailable: %s\n", job.LogsError)
 	case job.Logs != nil:
 		writeFabricLogTail(w, "stdout", job.Logs.Stdout)
 		writeFabricLogTail(w, "stderr", job.Logs.Stderr)
-	case job.LogsError != "":
-		fmt.Fprintf(w, "\nLogs unavailable: %s\n", job.LogsError)
 	default:
 		fmt.Fprintln(w, "\nLogs unavailable for this job")
 	}
@@ -611,16 +635,18 @@ func printFabricTransfers(w io.Writer, transfers []api.FabricTransfer) error {
 	}
 
 	tw := newTable(w)
-	fmt.Fprintln(tw, "TRANSFER ID\tSTATUS\tMOVED\tTOTAL\tRATE\tETA\tCOMPRESSION")
+	fmt.Fprintln(tw, "TRANSFER ID\tTARGET\tSTATUS\tMOVED\tTOTAL\tRATE\tETA\tCOMPRESSION\tERROR")
 	for _, transfer := range transfers {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			orDash(transfer.TransferID),
+			orDash(transfer.TargetNode),
 			orDash(transfer.Status),
 			formatBytes(transfer.BytesMoved),
 			formatBytes(transfer.BytesTotal),
 			formatRate(transfer.MeasuredBps),
 			formatETA(transfer.ETASeconds),
 			orDash(transfer.Compression),
+			orDash(transfer.Error),
 		)
 	}
 
@@ -631,11 +657,30 @@ func printFabricTransfers(w io.Writer, transfers []api.FabricTransfer) error {
 // scheduling decision was made from.
 func printFabricTransfer(w io.Writer, transfer *api.FabricTransfer) error {
 	field(w, "Transfer ID", orDash(transfer.TransferID))
+	field(w, "Kind", orDash(transfer.Kind))
+	field(w, "VM", orDash(transfer.VMID))
+	field(w, "Target", orDash(transfer.TargetNode))
+	if transfer.MigrationType != "" {
+		field(w, "Migration", transfer.MigrationType)
+	}
 	field(w, "Status", orDash(transfer.Status))
+	if transfer.QueuePosition > 0 {
+		field(w, "Queue pos", strconv.Itoa(transfer.QueuePosition))
+	}
 	field(w, "Moved", fmt.Sprintf("%s / %s", formatBytes(transfer.BytesMoved), formatBytes(transfer.BytesTotal)))
 	field(w, "Rate", formatRate(transfer.MeasuredBps))
 	field(w, "Compression", orDash(transfer.Compression))
 	field(w, "ETA", formatETA(transfer.ETASeconds))
+	field(w, "Created", orDash(transfer.CreatedAt))
+	if transfer.StartedAt != "" {
+		field(w, "Started", transfer.StartedAt)
+	}
+	if transfer.FinishedAt != "" {
+		field(w, "Finished", transfer.FinishedAt)
+	}
+	if transfer.Error != "" {
+		field(w, "Error", transfer.Error)
+	}
 
 	if len(transfer.DecisionInputs) > 0 {
 		fmt.Fprintln(w, "Decision inputs:")
@@ -718,13 +763,13 @@ func formatBytes(bytes int64) string {
 	return fmt.Sprintf("%.1f %s", value, units[unit])
 }
 
-// formatRate renders a measured throughput. An unmeasured rate has no value to
-// report.
-func formatRate(bytesPerSecond int64) string {
+// formatRate renders a measured throughput in bytes per second. An unmeasured
+// rate has no value to report.
+func formatRate(bytesPerSecond float64) string {
 	if bytesPerSecond <= 0 {
 		return "-"
 	}
-	return formatBytes(bytesPerSecond) + "/s"
+	return formatBytes(int64(math.Round(bytesPerSecond))) + "/s"
 }
 
 // formatETA renders an optional estimated time to completion in seconds.

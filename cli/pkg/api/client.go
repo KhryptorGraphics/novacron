@@ -39,10 +39,11 @@ func NewClient(baseURL string, options ...Option) (*Client, error) {
 		return nil, fmt.Errorf("invalid server URL %q: want http://host:port or https://host:port", baseURL)
 	}
 
+	// No client-wide Timeout: it would cut calls whose context allows longer
+	// (migrate, order, restore). Callers bound each request with its context.
 	client := &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
 				Proxy:           http.ProxyFromEnvironment,
 				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},

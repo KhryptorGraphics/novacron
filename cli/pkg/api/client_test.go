@@ -2,10 +2,45 @@ package api
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
+
+// slowTransport answers after the given time unless the request is cancelled
+// first, like a server working on a migration.
+type slowTransport time.Duration
+
+func (d slowTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	select {
+	case <-time.After(time.Duration(d)):
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	}
+}
+
+// A command that allows minutes (migrate, order, restore) is not cut short by
+// a shorter client-wide timeout.
+func TestLongerContextDeadlineIsNotCut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client, err := NewClient("http://api.test")
+		if err != nil {
+			t.Fatalf("NewClient: %v", err)
+		}
+		client.httpClient.Transport = slowTransport(2 * time.Minute)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+		defer cancel()
+		if err := client.Post(ctx, "/api/v1/vms/vm-1/migrate", nil, nil); err != nil {
+			t.Errorf("a 2 minute call with a 10 minute deadline: %v", err)
+		}
+	})
+}
 
 func TestRequestErrorBodies(t *testing.T) {
 	tests := []struct {

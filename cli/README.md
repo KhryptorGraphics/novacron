@@ -43,11 +43,11 @@ server rotates refresh tokens, so the renewed session replaces the old one.
 | `login`, `logout`, `whoami` | Open, revoke and show the session of the current cluster |
 | `config set-cluster`, `use-cluster`, `get-clusters`, `delete-cluster`, `view` | Manage the cluster list |
 | `images [--node NODE]` | Boot images in a node's image directory |
-| `vm list`, `get`, `create`, `delete` | VMs of your organization; `create` lets the scheduler place the guest unless `--node` is given, and `--image` takes a file name from `novacron images` |
+| `vm list`, `get`, `create`, `delete` | VMs of your organization; `create` lets the scheduler place the guest unless `--node` is given, and `--image` takes a file name from `novacron images`; `create --pci-device BDF` (repeatable, admins only) passes a host PCI device through |
 | `vm start`, `stop`, `pause`, `resume`, `restart` | Power actions |
 | `vm migrate VM --to NODE` | Move a VM to another fabric node (live for a running guest) |
 | `vm metrics VM` | Latest recorded CPU and memory usage |
-| `backup create VM`, `list [--vm VM]`, `get`, `restore --name`, `delete` | Full-disk backups of KVM guests; the guest is paused during the copy; `restore --node` restores on another fabric node |
+| `backup create VM`, `list [--vm VM]`, `get`, `restore --name`, `delete` | Full-disk backups of KVM guests; the guest is paused during the copy; `list` shows the newest 10000 and warns when there are more; `restore --node` restores on another fabric node |
 | `fabric nodes`, `jobs`, `job submit/status/cancel`, `transfers`, `transfer`, `usage`, `invoices` | The compute fabric and its billing |
 | `marketplace offers`, `order`, `orders`, `cancel`, `earnings` | Rent capacity from fabric operators, or read your earnings as one |
 | `completion bash/zsh/fish/powershell` | Shell completion script |

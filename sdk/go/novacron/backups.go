@@ -3,9 +3,15 @@ package novacron
 import (
 	"context"
 	"net/http"
+	"net/url"
+	"strconv"
 )
 
 const backupBase = "/api/v1/backups"
+
+// backupListLimit is the largest ?limit= the backup lists accept; they have no
+// pages.
+const backupListLimit = 10000
 
 // Backup is one full-disk copy of a KVM guest, taken with the guest paused.
 type Backup struct {
@@ -41,17 +47,20 @@ func (c *Client) CreateBackup(ctx context.Context, vmID string) (*BackupStarted,
 }
 
 // ListBackups returns the caller's backups, newest first; a non-empty vmID
-// narrows them to that VM.
-func (c *Client) ListBackups(ctx context.Context, vmID string) ([]Backup, error) {
+// narrows them to that VM. The server returns at most 10000; truncated reports
+// that more match.
+func (c *Client) ListBackups(ctx context.Context, vmID string) (backups []Backup, truncated bool, err error) {
 	path := backupBase
 	if vmID != "" {
 		path = vmBase + "/" + escape(vmID) + "/backups"
 	}
 	var out struct {
-		Backups []Backup `json:"backups"`
+		Backups   []Backup `json:"backups"`
+		Truncated bool     `json:"truncated"`
 	}
-	_, err := c.do(ctx, http.MethodGet, path, nil, nil, &out, nil)
-	return out.Backups, err
+	query := url.Values{"limit": {strconv.Itoa(backupListLimit)}}
+	_, err = c.do(ctx, http.MethodGet, path, query, nil, &out, nil)
+	return out.Backups, out.Truncated, err
 }
 
 // GetBackup returns one backup.

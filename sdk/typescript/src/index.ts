@@ -1,61 +1,17 @@
 /**
- * DWCP TypeScript SDK
+ * NovaCron TypeScript SDK
  *
- * TypeScript/JavaScript SDK for the Distributed Worker Control Protocol (DWCP) v3.
- * Supports both Node.js and browser environments.
+ * Clients of the NovaCron api-server REST API: the compute fabric and its
+ * billing (FabricClient) and the compute marketplace (MarketplaceClient).
  */
 
 export {
-  // Client
-  Client,
-  ClientConfig,
-  ClientMetrics,
-  Message,
-  Stream,
-  defaultConfig,
-  PROTOCOL_VERSION,
-  DEFAULT_PORT,
-
-  // Enums
-  MessageType,
-  VMOperation,
-  ErrorCode,
-
   // Errors
   DWCPError,
   ConnectionError,
   AuthenticationError,
-  VMNotFoundError,
   TimeoutError,
-} from './client';
-
-export {
-  // VM Client
-  VMClient,
-
-  // VM types
-  VM,
-  VMConfig,
-  VMState,
-  VMEvent,
-  VMMetrics,
-
-  // Network
-  NetworkConfig,
-  NetworkInterface,
-
-  // Affinity
-  Affinity,
-
-  // Migration
-  MigrationOptions,
-  MigrationStatus,
-  MigrationState,
-
-  // Snapshots
-  Snapshot,
-  SnapshotOptions,
-} from './vm';
+} from './errors';
 
 export {
   // Fabric client
@@ -63,6 +19,8 @@ export {
   FabricClientConfig,
   FabricAPIError,
   DEFAULT_FABRIC_TIMEOUT,
+  LIST_PAGE_LIMIT,
+  TRUSTED_OPERATOR_HEADER,
 
   // Fabric inventory
   FabricNode,
@@ -86,6 +44,13 @@ export {
   TransferKind,
   TransferCompression,
   TransferDecisionInputs,
+
+  // Usage and invoices
+  FabricUsageSummary,
+  FabricUsageTotals,
+  FabricUsageRates,
+  Invoice,
+  InvoiceLine,
 } from './fabric';
 
 export {

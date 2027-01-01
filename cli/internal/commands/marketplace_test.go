@@ -125,7 +125,7 @@ func TestMarketplaceOffersOutput(t *testing.T) {
 			args:      []string{"offers"},
 			payload:   `{"offers":[]}`,
 			wantQuery: "limit=500&offset=0",
-			want:    "No offers found\n",
+			want:      "No offers found\n",
 		},
 	}
 
@@ -325,6 +325,10 @@ func TestMarketplaceCancel(t *testing.T) {
 	}
 	if want := "Order ord-1 cancelled (status cancelled)\n"; out != want {
 		t.Errorf("output = %q, want %q", out, want)
+	}
+
+	if got := runRootJSON(t, "marketplace", "cancel", "ord-1"); got["id"] != "ord-1" || got["status"] != "cancelled" {
+		t.Errorf("cancel -o json = %v", got)
 	}
 }
 

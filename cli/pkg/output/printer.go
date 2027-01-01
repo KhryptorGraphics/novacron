@@ -1,6 +1,7 @@
 package output
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -88,11 +89,44 @@ func (p *Printer) printJSON(data interface{}) error {
 	return encoder.Encode(data)
 }
 
-// printYAML prints data as YAML
+// printYAML prints data as YAML with the keys and values of its JSON form, the
+// API's field names (yaml.v3 on its own lowercases Go field names).
 func (p *Printer) printYAML(data interface{}) error {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var generic interface{}
+	if err := decoder.Decode(&generic); err != nil {
+		return err
+	}
 	encoder := yaml.NewEncoder(p.writer)
 	encoder.SetIndent(2)
-	return encoder.Encode(data)
+	return encoder.Encode(yamlNumbers(generic))
+}
+
+// yamlNumbers replaces each json.Number, which YAML would print as a string,
+// with the number it holds.
+func yamlNumbers(value interface{}) interface{} {
+	switch v := value.(type) {
+	case json.Number:
+		if i, err := v.Int64(); err == nil {
+			return i
+		}
+		f, _ := v.Float64()
+		return f
+	case map[string]interface{}:
+		for key, child := range v {
+			v[key] = yamlNumbers(child)
+		}
+	case []interface{}:
+		for i, child := range v {
+			v[i] = yamlNumbers(child)
+		}
+	}
+	return value
 }
 
 // printTable prints data as a table

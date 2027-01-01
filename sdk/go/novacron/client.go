@@ -32,6 +32,9 @@ const TrustedOperatorHeader = "X-NovaCron-Trusted-Operator"
 // maxErrorBody bounds how much of an error answer is read.
 const maxErrorBody = 64 << 10
 
+// defaultTimeout bounds a request whose context has no deadline.
+const defaultTimeout = 30 * time.Second
+
 // Client talks to one api-server. It is safe for concurrent use.
 type Client struct {
 	baseURL    string
@@ -46,7 +49,8 @@ type Client struct {
 // Option configures a Client.
 type Option func(*Client)
 
-// WithHTTPClient replaces the default HTTP client (30 s timeout).
+// WithHTTPClient replaces the default HTTP client. A Timeout set on it bounds
+// every request, whatever the request's context allows.
 func WithHTTPClient(hc *http.Client) Option {
 	return func(c *Client) { c.httpClient = hc }
 }
@@ -56,7 +60,9 @@ func WithToken(token string) Option {
 	return func(c *Client) { c.token = token }
 }
 
-// NewClient returns a client for an http:// or https:// server URL.
+// NewClient returns a client for an http:// or https:// server URL. Each
+// request is bounded by its context's deadline, or by 30 s without one: give
+// calls that create, migrate or restore a VM a deadline of a few minutes.
 func NewClient(serverURL string, opts ...Option) (*Client, error) {
 	u, err := url.Parse(serverURL)
 	if err != nil {
@@ -67,7 +73,7 @@ func NewClient(serverURL string, opts ...Option) (*Client, error) {
 	}
 	c := &Client{
 		baseURL:    strings.TrimRight(serverURL, "/"),
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		httpClient: &http.Client{},
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -115,6 +121,12 @@ func IsNotFound(err error) bool {
 // do sends one request and decodes a JSON answer into out (when non-nil and
 // the answer has a body). It reports whether the answer was 204 No Content.
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, body, out interface{}, header http.Header) (noContent bool, err error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultTimeout)
+		defer cancel()
+	}
+
 	reqURL := c.baseURL + path
 	if len(query) > 0 {
 		reqURL += "?" + query.Encode()

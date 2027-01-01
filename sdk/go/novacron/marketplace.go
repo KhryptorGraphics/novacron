@@ -65,10 +65,11 @@ type OfferNode struct {
 	Reachable      bool   `json:"reachable"`
 }
 
-// OfferLink is the measured link to an offer's node.
+// OfferLink is the measured link to an offer's node; a half that was not
+// measured is nil.
 type OfferLink struct {
-	RTTMS         float64 `json:"rtt_ms"`
-	ThroughputBps float64 `json:"throughput_bps"`
+	RTTMS         *float64 `json:"rtt_ms,omitempty"`
+	ThroughputBps *float64 `json:"throughput_bps,omitempty"`
 }
 
 // Review is one buyer's rating of an offer.
@@ -93,7 +94,7 @@ type OfferFilter struct {
 }
 
 // OrderRequest buys a KVM guest on an offer. Image is a file name from
-// ListImages on the offer's node; empty uses the node's default image.
+// ListImages on the offer's node; empty boots a blank disk.
 type OrderRequest struct {
 	OfferID    string `json:"offer_id"`
 	Name       string `json:"name"`

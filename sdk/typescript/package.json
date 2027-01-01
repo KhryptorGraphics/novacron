@@ -1,7 +1,7 @@
 {
   "name": "@novacron/dwcp-sdk",
   "version": "3.0.0",
-  "description": "TypeScript/JavaScript SDK for Distributed Worker Control Protocol (DWCP) v3",
+  "description": "TypeScript client of the NovaCron api-server REST API: compute fabric, billing and marketplace",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
@@ -13,11 +13,10 @@
     "prepack": "npm run build"
   },
   "keywords": [
-    "dwcp",
-    "vm",
-    "virtualization",
-    "distributed",
-    "cloud"
+    "novacron",
+    "compute-fabric",
+    "marketplace",
+    "billing"
   ],
   "author": "NovaCron Platform Team",
   "license": "MIT",
@@ -25,13 +24,9 @@
     "type": "git",
     "url": "https://github.com/novacron/dwcp-sdk-typescript"
   },
-  "dependencies": {
-    "ws": "^8.23.1"
-  },
   "devDependencies": {
     "@types/jest": "^29.5.12",
     "@types/node": "^26.6.11",
-    "@types/ws": "^8.18.2",
     "@typescript-eslint/eslint-plugin": "^6.7.0",
     "@typescript-eslint/parser": "^6.7.0",
     "eslint": "^8.50.0",
@@ -41,7 +36,7 @@
     "typescript": "^5.2.0"
   },
   "engines": {
-    "node": ">=16.0.0"
+    "node": ">=18"
   },
   "files": [
     "dist"

@@ -17,6 +17,7 @@ from .exceptions import (
 from .models import (
     VM,
     Backup,
+    BackupList,
     BackupStarted,
     CreateVMRequest,
     Image,
@@ -24,6 +25,8 @@ from .models import (
     MigrateResult,
     PowerResult,
     Session,
+    Transfer,
+    TransferSubmission,
     User,
     VMMetrics,
 )
@@ -33,6 +36,6 @@ __all__ = [
     "APIError", "AuthenticationError", "ConflictError", "NovaCronError",
     "PermissionDeniedError", "ResourceNotFoundError", "TransportError",
     "TwoFactorRequiredError", "ValidationError",
-    "VM", "Backup", "BackupStarted", "CreateVMRequest", "Image", "Me",
-    "MigrateResult", "PowerResult", "Session", "User", "VMMetrics",
+    "VM", "Backup", "BackupList", "BackupStarted", "CreateVMRequest", "Image", "Me",
+    "MigrateResult", "PowerResult", "Session", "Transfer", "TransferSubmission", "User", "VMMetrics",
 ]

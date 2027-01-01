@@ -10,13 +10,13 @@ import (
 
 // VersionInfo contains version information
 type VersionInfo struct {
-	Version    string `json:"version" yaml:"version"`
-	GitCommit  string `json:"gitCommit" yaml:"gitCommit"`
-	BuildDate  string `json:"buildDate" yaml:"buildDate"`
-	GoVersion  string `json:"goVersion" yaml:"goVersion"`
-	OS         string `json:"os" yaml:"os"`
-	Arch       string `json:"arch" yaml:"arch"`
-	APIVersion string `json:"apiVersion" yaml:"apiVersion"`
+	Version    string `json:"version"`
+	GitCommit  string `json:"gitCommit"`
+	BuildDate  string `json:"buildDate"`
+	GoVersion  string `json:"goVersion"`
+	OS         string `json:"os"`
+	Arch       string `json:"arch"`
+	APIVersion string `json:"apiVersion"`
 }
 
 // NewVersionCommand creates the version command

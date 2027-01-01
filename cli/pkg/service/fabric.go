@@ -2,10 +2,7 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 
 	"github.com/novacron/cli/pkg/api"
@@ -38,9 +35,9 @@ func (s *FabricService) ListNodes(ctx context.Context) ([]api.FabricNode, error)
 // SubmitJob places and starts a job, returning its id, executor and the
 // placement decision that chose the node.
 //
-// The fabric job runs the given command as a native process in the
-// api-server's account (no sandbox), so the request carries the
-// trusted-operator opt-in marker the route requires.
+// The fabric job runs the given command as a native process on a fabric node
+// (sandboxed only where the node enables bubblewrap), so the request carries
+// the trusted-operator opt-in marker the route requires.
 func (s *FabricService) SubmitJob(ctx context.Context, spec api.FabricJobSpec) (*api.FabricJobSubmission, error) {
 	var out api.FabricJobSubmission
 	if err := s.client.PostWithHeaders(ctx, "/api/compute/jobs", spec, &out, map[string]string{
@@ -84,33 +81,16 @@ func (s *FabricService) CancelJob(ctx context.Context, id string) (*api.FabricJo
 	return &out, nil
 }
 
-// ListTransfers returns the fabric's bulk transfers, newest first. The contract
-// shape is {"transfers":[...]}; a bare array is accepted too.
+// ListTransfers returns the fabric's bulk transfers, newest first.
 func (s *FabricService) ListTransfers(ctx context.Context) ([]api.FabricTransfer, error) {
-	resp, err := s.client.Request(ctx, http.MethodGet, "/api/transfers", nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to list transfers: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, fmt.Errorf("failed to read transfer list: %w", err)
-	}
-
-	var wrapped struct {
+	var out struct {
 		Transfers []api.FabricTransfer `json:"transfers"`
 	}
-	if err := json.Unmarshal(body, &wrapped); err == nil {
-		return wrapped.Transfers, nil
+	if err := s.client.Get(ctx, "/api/transfers", &out); err != nil {
+		return nil, fmt.Errorf("failed to list transfers: %w", err)
 	}
 
-	var bare []api.FabricTransfer
-	if err := json.Unmarshal(body, &bare); err != nil {
-		return nil, fmt.Errorf("failed to decode transfer list: %w", err)
-	}
-
-	return bare, nil
+	return out.Transfers, nil
 }
 
 // GetTransfer returns one transfer's progress and the inputs its scheduling

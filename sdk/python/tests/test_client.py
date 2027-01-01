@@ -142,14 +142,16 @@ async def test_create_power_delete_and_metrics():
         return httpx.Response(200, json={"id": "vm-1", "status": "deleted"})
 
     async with client_for(handler) as client:
-        vm = await client.create_vm(CreateVMRequest(name="web", vcpus=2, memory_mb=512))
+        vm = await client.create_vm(CreateVMRequest(name="web", vcpus=2, memory_mb=512,
+                                                    pci_devices=["0000:01:00.0"]))
         power = await client.power_vm(vm.id, "start")
         assert await client.get_vm_metrics(vm.id) is None
         await client.delete_vm(vm.id)
         with pytest.raises(ValueError):
             await client.power_vm(vm.id, "reboot")
 
-    assert json.loads(seen[0][2]) == {"name": "web", "vcpus": 2, "memory_mb": 512}
+    assert json.loads(seen[0][2]) == {"name": "web", "vcpus": 2, "memory_mb": 512,
+                                      "pci_devices": ["0000:01:00.0"]}
     assert vm.placed_on == "node-a" and power.state == "running"
     assert seen[3][:2] == ("DELETE", "/api/v1/vms/vm-1")
 
@@ -161,12 +163,62 @@ async def test_ids_are_path_escaped_and_backups_decoded():
         paths.append(request.url.raw_path.decode())
         return httpx.Response(200, json={"backups": [{"id": "b1", "vm_id": "vm/1", "vm_name": "web",
                                                        "node_id": "n", "status": "completed",
-                                                       "size_bytes": 5, "completed_at": None}]})
+                                                       "size_bytes": 5, "completed_at": None}],
+                                         "limit": 10000, "truncated": True})
 
     async with client_for(handler) as client:
         backups = await client.list_backups("vm/1")
-    assert paths == ["/api/v1/vms/vm%2F1/backups"]
+    assert paths == ["/api/v1/vms/vm%2F1/backups?limit=10000"]
+    assert backups.truncated and len(backups) == 1
     assert backups[0].status == "completed" and backups[0].size_bytes == 5
+
+
+async def test_transfers_submit_and_follow():
+    seen = []
+
+    def handler(request):
+        seen.append((request.method, request.url.path, request.content))
+        if request.method == "POST":
+            return httpx.Response(202, json={"transfer_id": "t1", "status": "queued", "eta_seconds": None,
+                                             "queue_position": 1, "compression": "none",
+                                             "decision_inputs": {"link_measured": False}})
+        record = {"transfer_id": "t1", "status": "completed", "measured_bps": 1048576.5}
+        if request.url.path == "/api/transfers":
+            return httpx.Response(200, json={"transfers": [record]})
+        return httpx.Response(200, json=record)
+
+    async with client_for(handler) as client:
+        submission = await client.submit_transfer("vm-1", "node-b", compression_override="none")
+        listed = await client.list_transfers()
+        one = await client.get_transfer("t1")
+
+    assert json.loads(seen[0][2]) == {"kind": "migration", "vm_id": "vm-1", "target_node": "node-b",
+                                      "compression_override": "none"}
+    assert [entry[:2] for entry in seen[1:]] == [("GET", "/api/transfers"), ("GET", "/api/transfers/t1")]
+    assert submission.status == "queued" and submission.eta_seconds is None and submission.queue_position == 1
+    assert listed[0].measured_bps == 1048576.5 and one.transfer_id == "t1"
+
+
+class SlowServer(httpx.AsyncBaseTransport):
+    """Answers after ``seconds``, timing out the way a real transport would."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+
+    async def handle_async_request(self, request):
+        limit = request.extensions["timeout"]["read"]
+        if limit is not None and limit < self.seconds:
+            raise httpx.ReadTimeout("timed out", request=request)
+        return httpx.Response(200, json={"id": "vm-1", "name": "web", "state": "migrated", "node_id": "fab-b"})
+
+
+async def test_slow_calls_outlast_the_client_timeout():
+    async with NovaCronClient("http://api.test:8090", transport=SlowServer(120)) as client:
+        assert (await client.migrate_vm("vm-1", "fab-b")).node_id == "fab-b"
+        with pytest.raises(TransportError):
+            await client.migrate_vm("vm-1", "fab-b", timeout=60)
+        with pytest.raises(TransportError):
+            await client.get_vm("vm-1")
 
 
 async def test_unreachable_server_is_transport_error():

@@ -119,6 +119,9 @@ func newVMCreateCommand() *cobra.Command {
 		Long: `Create a VM. The cluster scheduler picks the node unless --node is given.
 --image is the file name of an image in the target node's image directory
 (list them with ` + "`novacron images --node NODE`" + `); paths and URLs are refused.
+--pci-device passes a host PCI device through to the guest: admins only, and the
+BDF must be in the hosting node's NOVACRON_PCI_ALLOWLIST. Without --node such a
+VM is placed on the node the CLI talks to.
 Creating, powering and deleting VMs needs the operator role or above.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -149,6 +152,7 @@ Creating, powering and deleting VMs needs the operator role or above.`,
 	cmd.Flags().StringVar(&req.Image, "image", "", "file name of an image on the target node, as listed by 'novacron images' (empty: a blank disk)")
 	cmd.Flags().StringVar(&req.NodeID, "node", "", "place on this fabric node instead of letting the scheduler choose")
 	cmd.Flags().StringVar(&req.NetworkID, "network", "", "bridge the primary NIC onto this catalog network (places the VM locally)")
+	cmd.Flags().StringSliceVar(&req.PCIDevices, "pci-device", nil, "pass a host PCI device through by BDF, e.g. 0000:01:00.0 (repeatable, admins only)")
 	return cmd
 }
 

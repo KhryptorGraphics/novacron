@@ -15,10 +15,10 @@ type MarketplaceOfferNode struct {
 }
 
 // MarketplaceOfferLink is the measured link from the catalog node to the
-// offer's node.
+// offer's node; a half that was not measured is nil.
 type MarketplaceOfferLink struct {
-	RTTMS         float64 `json:"rtt_ms"`
-	ThroughputBps float64 `json:"throughput_bps"`
+	RTTMS         *float64 `json:"rtt_ms,omitempty"`
+	ThroughputBps *float64 `json:"throughput_bps,omitempty"`
 }
 
 // MarketplaceReview is one buyer's rating of an offer.

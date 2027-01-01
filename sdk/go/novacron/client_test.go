@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -72,6 +73,41 @@ func (r *recorder) request(key string) (*http.Request, map[string]interface{}) {
 
 const loginAnswer = `{"token":"access-1","refreshToken":"refresh-1","expiresAt":"2026-12-05T12:00:00Z",
 	"user":{"id":"u-1","email":"admin@example.com","role":"admin","roles":["admin"]},"session":{"id":"s-1"}}`
+
+// slowTransport answers after the given time unless the request is cancelled
+// first, like a server working on a migration.
+type slowTransport time.Duration
+
+func (d slowTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	select {
+	case <-time.After(time.Duration(d)):
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	case <-r.Context().Done():
+		return nil, r.Context().Err()
+	}
+}
+
+func TestRequestDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := NewClient("http://api.test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.httpClient.Transport = slowTransport(2 * time.Minute)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+		defer cancel()
+		if _, err := c.MigrateVM(ctx, "vm-1", "fab-b"); err != nil {
+			t.Errorf("a 2 minute call with a 10 minute deadline: %v", err)
+		}
+
+		start := time.Now()
+		_, err = c.MigrateVM(context.Background(), "vm-1", "fab-b")
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 30*time.Second {
+			t.Errorf("without a deadline: %v after %v, want the 30 s default", err, time.Since(start))
+		}
+	})
+}
 
 func TestNewClientRejectsBadURL(t *testing.T) {
 	for _, u := range []string{"", "localhost:8090", "ftp://x", "http://"} {
@@ -202,13 +238,16 @@ func TestVMRequestShapes(t *testing.T) {
 	rec.on("GET /api/v1/vms/vm-9/metrics", 204, ``)
 	rec.on("DELETE /api/v1/vms/vm-9", 200, `{"id":"vm-9","status":"deleted"}`)
 
-	vm, err := c.CreateVM(context.Background(), CreateVMRequest{Name: "api", VCPUs: 2, MemoryMB: 512, DiskSizeGB: 3})
+	vm, err := c.CreateVM(context.Background(), CreateVMRequest{Name: "api", VCPUs: 2, MemoryMB: 512, DiskSizeGB: 3, PCIDevices: []string{"0000:01:00.0"}})
 	if err != nil || vm.PlacedBy != "bandwidth" {
 		t.Fatalf("create = %+v, %v", vm, err)
 	}
 	_, body := rec.request("POST /api/v1/vms")
 	if body["name"] != "api" || body["vcpus"] != 2.0 || body["disk_size_gb"] != 3.0 || body["node_id"] != nil {
 		t.Errorf("create body = %v", body)
+	}
+	if devices, _ := body["pci_devices"].([]any); len(devices) != 1 || devices[0] != "0000:01:00.0" {
+		t.Errorf("create body pci_devices = %v", body["pci_devices"])
 	}
 
 	m, err := c.MigrateVM(context.Background(), "vm-9", "fab-a")
@@ -230,14 +269,17 @@ func TestVMRequestShapes(t *testing.T) {
 
 func TestBackupsAndFabric(t *testing.T) {
 	rec, c := newRecorder(t)
-	rec.on("GET /api/v1/vms/vm-1/backups", 200, `{"backups":[{"id":"b-1","vm_id":"vm-1","status":"completed","completed_at":"2026-12-05T10:00:00Z"}]}`)
+	rec.on("GET /api/v1/vms/vm-1/backups", 200, `{"backups":[{"id":"b-1","vm_id":"vm-1","status":"completed","completed_at":"2026-12-05T10:00:00Z"}],"limit":10000,"truncated":true}`)
 	rec.on("POST /api/v1/backups/b-1/restore", 201, `{"id":"vm-2","name":"copy","restored_from":"b-1"}`)
 	rec.on("POST /api/compute/jobs", 201, `{"job_id":"j-1","vm_id":"vm-3","node_id":"fab-a","status":"running","placement":{"decision":"local","reason":"r"}}`)
 	rec.on("GET /api/billing/invoices", 200, `{"invoices":[{"id":"i-1","number":"INV-202612-AB","total_cents":1234,"status":"open"}]}`)
 
-	backups, err := c.ListBackups(context.Background(), "vm-1")
-	if err != nil || len(backups) != 1 || *backups[0].CompletedAt == "" {
-		t.Fatalf("backups = %+v, %v", backups, err)
+	backups, truncated, err := c.ListBackups(context.Background(), "vm-1")
+	if err != nil || !truncated || len(backups) != 1 || *backups[0].CompletedAt == "" {
+		t.Fatalf("backups = %+v, truncated %v, %v", backups, truncated, err)
+	}
+	if req, _ := rec.request("GET /api/v1/vms/vm-1/backups"); req.URL.RawQuery != "limit=10000" {
+		t.Errorf("backup list query = %q", req.URL.RawQuery)
 	}
 	vm, err := c.RestoreBackup(context.Background(), "b-1", "copy", "fab-c")
 	if err != nil || vm.RestoredFrom != "b-1" {
@@ -276,6 +318,31 @@ func TestMarketplaceQuery(t *testing.T) {
 	q := req.URL.Query()
 	if q.Get("arch") != "x86_64" || q.Get("min_vcpus") != "2" || q.Get("max_price") != "0.05" || q.Get("sort") != "rating" || q.Get("mine") != "1" || q.Has("q") {
 		t.Errorf("query = %q", req.URL.RawQuery)
+	}
+}
+
+func TestTransfers(t *testing.T) {
+	rec, c := newRecorder(t)
+	rec.on("POST /api/transfers", 202, `{"transfer_id":"t-1","status":"queued","eta_seconds":12.5,"queue_position":1,
+		"compression":"none","decision_inputs":{"link_bps":0,"link_measured":false,"reason":"r"},"warnings":["arch differs"]}`)
+	rec.on("GET /api/transfers", 200, `{"transfers":[{"transfer_id":"t-1","status":"completed","measured_bps":1048576.5,
+		"created_at":"2026-12-01T10:00:00Z","finished_at":"2026-12-01T10:00:05Z"}]}`)
+	rec.on("GET /api/transfers/t-1", 200, `{"transfer_id":"t-1","status":"failed","error":"boom"}`)
+
+	sub, err := c.SubmitTransfer(context.Background(), TransferRequest{VMID: "vm-1", TargetNode: "fab-b"})
+	if err != nil || sub.TransferID != "t-1" || *sub.ETASeconds != 12.5 || len(sub.Warnings) != 1 {
+		t.Fatalf("submit = %+v, %v", sub, err)
+	}
+	_, body := rec.request("POST /api/transfers")
+	if len(body) != 3 || body["kind"] != "migration" || body["vm_id"] != "vm-1" || body["target_node"] != "fab-b" {
+		t.Errorf("submit body = %v", body)
+	}
+	list, err := c.ListTransfers(context.Background())
+	if err != nil || len(list) != 1 || list[0].MeasuredBps != 1048576.5 || list[0].FinishedAt == nil {
+		t.Errorf("list = %+v, %v", list, err)
+	}
+	if got, err := c.GetTransfer(context.Background(), "t-1"); err != nil || got.Error != "boom" {
+		t.Errorf("get = %+v, %v", got, err)
 	}
 }
 
