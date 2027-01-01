@@ -47,7 +47,7 @@ export function buildContentSecurityPolicy(nonce: string, requestOrigin: string,
   ].join('; ');
 }
 
-export function middleware(request: NextRequest) {
+export function proxy(request: NextRequest) {
   const nonce = btoa(crypto.randomUUID());
   const policy = buildContentSecurityPolicy(
     nonce,

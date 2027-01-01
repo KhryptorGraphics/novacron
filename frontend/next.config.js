@@ -22,7 +22,7 @@ const nextConfig = {
   },
 
   // The Content-Security-Policy carries a per-request nonce and is set in
-  // src/middleware.ts; these headers are static.
+  // src/proxy.ts; these headers are static.
   async headers() {
     return [
       {
@@ -50,10 +50,7 @@ const nextConfig = {
   trailingSlash: false,
 
   // `npm run lint` and `npx tsc --noEmit` are separate CI gates; the build
-  // fails on a type or lint error as well rather than shipping it.
-  eslint: {
-    ignoreDuringBuilds: false,
-  },
+  // fails on a type error as well rather than shipping it.
   typescript: {
     ignoreBuildErrors: false,
   },

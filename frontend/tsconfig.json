@@ -61,7 +61,7 @@
     "importHelpers": true,
     "isolatedModules": true,
     // JSX Options
-    "jsx": "preserve",
+    "jsx": "react-jsx",
     "jsxImportSource": "react",
     // Advanced Options
     "incremental": true,

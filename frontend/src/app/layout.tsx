@@ -16,7 +16,7 @@ export const metadata: Metadata = {
   description: 'Next-generation distributed cloud hypervisor with advanced monitoring and management',
 };
 
-// Every page renders per request: the CSP nonce (src/middleware.ts) differs
+// Every page renders per request: the CSP nonce (src/proxy.ts) differs
 // on each response, so no HTML may be prerendered with a stale one.
 export const dynamic = 'force-dynamic';
 

@@ -3,7 +3,7 @@
  */
 import { NextRequest } from 'next/server';
 
-import { buildContentSecurityPolicy, middleware } from '@/middleware';
+import { buildContentSecurityPolicy, proxy } from '@/proxy';
 
 function directive(policy: string, name: string): string[] {
   const entry = policy.split('; ').find((part) => part.startsWith(`${name} `));
@@ -52,8 +52,8 @@ describe('Content-Security-Policy', () => {
   });
 
   it('sends a fresh nonce on every response and forwards it to the renderer', () => {
-    const first = middleware(new NextRequest('https://app.example/dashboard'));
-    const second = middleware(new NextRequest('https://app.example/dashboard'));
+    const first = proxy(new NextRequest('https://app.example/dashboard'));
+    const second = proxy(new NextRequest('https://app.example/dashboard'));
     const nonceOf = (header: string | null) => /'nonce-([^']+)'/.exec(header || '')?.[1];
 
     const firstNonce = nonceOf(first.headers.get('Content-Security-Policy'));
