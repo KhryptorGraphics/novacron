@@ -18,11 +18,10 @@ import {
   Settings,
   LogOut,
   ChevronRight,
-  Moon,
-  Sun,
   Share2,
   Store,
   Receipt} from 'lucide-react';
+import { ThemeToggle } from '@/components/theme/theme-toggle';
 import { Button } from './button';
 import { motion, AnimatePresence } from 'framer-motion';
 
@@ -64,7 +63,7 @@ const navigationItems = [
     name: 'Network',
     href: '/network',
     icon: Network,
-    description: 'Network inventory and interfaces'
+    description: 'Bridge networks and VM interfaces'
   },
   {
     name: 'Fabric',
@@ -119,7 +118,6 @@ const navigationItems = [
 
 export function MobileNavigation({ user, onLogout }: MobileNavigationProps) {
   const [isOpen, setIsOpen] = useState(false);
-  const [isDarkMode, setIsDarkMode] = useState(false);
   const pathname = usePathname();
 
   // Close menu on route change
@@ -138,15 +136,6 @@ export function MobileNavigation({ user, onLogout }: MobileNavigationProps) {
       document.body.style.overflow = 'unset';
     };
   }, [isOpen]);
-
-  const toggleDarkMode = () => {
-    setIsDarkMode(!isDarkMode);
-    // In a real app, this would update the theme context
-    document.documentElement.setAttribute(
-      'data-theme',
-      isDarkMode ? 'light' : 'dark'
-    );
-  };
 
   return (
     <>
@@ -174,18 +163,7 @@ export function MobileNavigation({ user, onLogout }: MobileNavigationProps) {
             <span className="font-semibold text-lg">NovaCron</span>
           </Link>
 
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={toggleDarkMode}
-            aria-label="Toggle dark mode"
-          >
-            {isDarkMode ? (
-              <Sun className="h-5 w-5" />
-            ) : (
-              <Moon className="h-5 w-5" />
-            )}
-          </Button>
+          <ThemeToggle />
         </div>
       </div>
 
@@ -286,23 +264,10 @@ export function MobileNavigation({ user, onLogout }: MobileNavigationProps) {
                 {/* Footer Actions */}
                 <div className="border-t px-4 py-4 dark:border-gray-800">
                   <div className="space-y-2">
-                    <Button
-                      variant="outline"
-                      className="w-full justify-start"
-                      onClick={toggleDarkMode}
-                    >
-                      {isDarkMode ? (
-                        <>
-                          <Sun className="mr-2 h-4 w-4" />
-                          Light Mode
-                        </>
-                      ) : (
-                        <>
-                          <Moon className="mr-2 h-4 w-4" />
-                          Dark Mode
-                        </>
-                      )}
-                    </Button>
+                    <div className="flex items-center justify-between px-4 text-sm font-medium">
+                      <span>Theme</span>
+                      <ThemeToggle />
+                    </div>
 
                     {onLogout && (
                       <Button

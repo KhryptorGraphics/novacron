@@ -50,7 +50,6 @@ type CanonicalVolume = {
   name: string;
   size: number;
   tier: 'HOT' | 'WARM' | 'COLD';
-  vmId?: string;
   createdAt: string;
   updatedAt: string;
 };
@@ -176,7 +175,6 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
       name: 'primary-data',
       size: 100,
       tier: 'HOT',
-      vmId: 'vm-1',
       createdAt: now,
       updatedAt: now,
     },
@@ -254,7 +252,6 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
           name: String(input.name),
           size: Number(input.size),
           tier: String(input.tier) as CanonicalVolume['tier'],
-          vmId: typeof input.vmId === 'string' ? input.vmId : undefined,
           createdAt: now,
           updatedAt: now,
         };
@@ -483,8 +480,8 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
         compliance_score: 91,
         last_updated: now,
         frameworks: [
-          { id: 'soc2', name: 'SOC 2', status: 'compliant' },
-          { id: 'cis', name: 'CIS', status: 'partial' },
+          { id: 'soc2', name: 'SOC 2', status: 'compliant', score: 95, description: 'No failed actions in the audit trail.' },
+          { id: 'cis', name: 'CIS', status: 'partially_compliant', score: 80, description: '1 high finding is unresolved.' },
         ],
       });
       return;
@@ -499,6 +496,17 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
     if (path === '/api/security/vulnerabilities' && method === 'GET') {
       await fulfillJson({
         last_scan: now,
+        scans: [
+          {
+            scan_id: 'scan-0',
+            status: 'completed',
+            targets: ['/etc/novacron'],
+            scan_types: ['dependencies'],
+            started_at: now,
+            completed_at: now,
+            results: { findings: [], summary: { critical: 0, high: 0, medium: 0, low: 0, info: 0 } },
+          },
+        ],
         summary: {
           critical: 0,
           high: 1,
@@ -509,12 +517,12 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
         vulnerabilities: [
           {
             id: 'finding-1',
-            title: 'Outdated package',
+            title: 'Sensitive configuration file detected',
+            category: 'secrets',
             severity: 'high',
-            component: 'api-server',
-            description: 'A high-severity package version is present.',
-            remediation: 'Upgrade the package.',
-            exploitable: false,
+            target: '/etc/novacron/.env',
+            description: 'A file name that commonly stores secrets.',
+            recommendation: 'Move secrets into a managed secret store.',
           },
         ],
       });
@@ -544,6 +552,12 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
             name: 'Operator',
             description: 'Operational access to VMs and monitoring.',
             permissions: ['vms:read', 'monitoring:read'],
+          },
+          {
+            id: 'viewer',
+            name: 'Viewer',
+            description: 'Read-only access.',
+            permissions: ['monitoring:read'],
           },
         ],
       });

@@ -1,5 +1,7 @@
 // Form validation utilities for NovaCron
 
+import type { RegisterRequest } from './auth';
+
 export interface ValidationResult {
   isValid: boolean;
   errors: string[];
@@ -181,6 +183,9 @@ export const validatePhone = (phone: string): ValidationResult => {
     }
     if (digitsOnly.length > 15) {
       errors.push('Phone number is too long');
+    } else if (phone.trim().length > 20) {
+      // The server stores at most 20 characters, formatting included.
+      errors.push('Phone number must be at most 20 characters');
     }
   }
   
@@ -213,19 +218,37 @@ export interface RegistrationData {
   password: string;
   confirmPassword: string;
   organizationName?: string;
-  organizationSize?: string;
   phone?: string;
   acceptTerms: boolean;
   enableTwoFactor?: boolean;
 }
 
+// The POST /api/auth/register body for the wizard's answers: only what the
+// server stores, trimmed; the organization name only for organization accounts.
+export function toRegisterRequest(data: RegistrationData): RegisterRequest {
+  const phone = data.phone?.trim();
+  const organizationName = data.accountType === 'organization' ? data.organizationName?.trim() : undefined;
+  return {
+    firstName: data.firstName.trim(),
+    lastName: data.lastName.trim(),
+    email: data.email.trim(),
+    password: data.password,
+    ...(phone ? { phone } : {}),
+    ...(organizationName ? { organizationName } : {}),
+  };
+}
+
+// `step` is the wizard's step number. A personal account has no organization
+// step, so its third step is Security. `requireTerms` is false when there are
+// no terms to accept.
 export const validateRegistrationStep = (
   step: number,
-  data: RegistrationData
+  data: RegistrationData,
+  { requireTerms = true }: { requireTerms?: boolean } = {},
 ): ValidationResult => {
   const errors: string[] = [];
   
-  switch (step) {
+  switch (step === 3 && data.accountType !== 'organization' ? 4 : step) {
     case 1: // Account Type
       if (!data.accountType) {
         errors.push('Please select an account type');
@@ -233,8 +256,8 @@ export const validateRegistrationStep = (
       break;
       
     case 2: { // Personal Information
-      const firstNameValidation = validateName(data.firstName, 'First name');
-      const lastNameValidation = validateName(data.lastName, 'Last name');
+      const firstNameValidation = validateName(data.firstName.trim(), 'First name');
+      const lastNameValidation = validateName(data.lastName.trim(), 'Last name');
       const emailValidation = validateEmail(data.email);
 
       errors.push(...firstNameValidation.errors);
@@ -248,16 +271,11 @@ export const validateRegistrationStep = (
       break;
     }
       
-    case 3: // Organization Details (if applicable)
-      if (data.accountType === 'organization') {
-        const orgValidation = validateOrganization(data.organizationName || '');
-        errors.push(...orgValidation.errors);
-        
-        if (!data.organizationSize) {
-          errors.push('Please select organization size');
-        }
-      }
+    case 3: { // Organization Details
+      const orgValidation = validateOrganization(data.organizationName?.trim() ?? '');
+      errors.push(...orgValidation.errors);
       break;
+    }
       
     case 4: { // Security
       const passwordStrength = validatePassword(data.password);
@@ -270,8 +288,9 @@ export const validateRegistrationStep = (
         errors.push('Passwords do not match');
       }
 
-      const termsValidation = validateTerms(data.acceptTerms);
-      errors.push(...termsValidation.errors);
+      if (requireTerms) {
+        errors.push(...validateTerms(data.acceptTerms).errors);
+      }
       break;
     }
   }

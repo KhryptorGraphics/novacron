@@ -11,10 +11,10 @@ jest.mock('@/components/auth/AuthGuard', () => ({
   default: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 
-// The page reads ?paid=1 to show the payment-confirmed banner.
-const mockSearchParams = { get: (key: string) => (key === 'paid' ? '1' : null) };
+// The query string Stripe redirects back with (?invoice=<id>&paid=1).
+let mockQuery: Record<string, string> = {};
 jest.mock('next/navigation', () => ({
-  useSearchParams: () => mockSearchParams,
+  useSearchParams: () => ({ get: (key: string) => mockQuery[key] ?? null }),
 }));
 
 // The billing page asks the auth service for the caller's role (to gate the
@@ -129,6 +129,7 @@ function routingFetch(summary: unknown, invoices: unknown) {
 describe('BillingPage', () => {
   beforeEach(() => {
     mockRole = 'operator';
+    mockQuery = {};
     window.localStorage.setItem('novacron_token', 'test-token');
   });
 
@@ -266,14 +267,84 @@ describe('BillingPage', () => {
     expect(screen.queryByRole('button', { name: 'Load more invoices' })).not.toBeInTheDocument();
   });
 
-  it('shows the payment-confirmed banner when ?paid=1 is present', async () => {
-    global.fetch = routingFetch(summaryFixture, [invoiceFixture]);
+  // Answers the invoice lookup the redirect notice makes with `lookup`.
+  function fetchForReturn(lookup: () => Response) {
+    return jest.fn(async (url: string) => {
+      if (url.includes('/billing/usage/summary')) return jsonResponse(summaryFixture);
+      if (url.endsWith('/billing/invoices/inv-1')) return lookup();
+      if (url.includes('/billing/invoices')) return jsonResponse({ invoices: [invoiceFixture] });
+      return jsonResponse({});
+    }) as unknown as typeof fetch;
+  }
+
+  it('confirms a returned payment once the invoice is paid', async () => {
+    mockQuery = { invoice: 'inv-1', paid: '1' };
+    global.fetch = fetchForReturn(() => jsonResponse({ ...invoiceFixture, status: 'paid' }));
 
     render(<BillingPage />);
 
-    await waitFor(() => {
-      expect(screen.getByText('Payment confirmed')).toBeInTheDocument();
-    });
+    expect(await screen.findByText('Payment confirmed')).toBeInTheDocument();
+    expect(screen.queryByText('Payment processing')).not.toBeInTheDocument();
+  });
+
+  it('reports processing, not confirmed, when ?paid=1 names an unpaid invoice', async () => {
+    mockQuery = { invoice: 'inv-1', paid: '1' };
+    global.fetch = fetchForReturn(() => jsonResponse(invoiceFixture));
+
+    render(<BillingPage />);
+
+    expect(await screen.findByText(/INV-202610-ABCDEF01 is not confirmed yet/)).toBeInTheDocument();
+    expect(screen.getByText('Payment processing')).toBeInTheDocument();
+    expect(screen.queryByText('Payment confirmed')).not.toBeInTheDocument();
+  });
+
+  it('does not confirm a payment when the invoice cannot be read', async () => {
+    mockQuery = { invoice: 'inv-1', paid: '1' };
+    global.fetch = fetchForReturn(() => jsonResponse({ error: 'invoice not found' }, 404));
+
+    render(<BillingPage />);
+
+    expect(await screen.findByText(/could not be read: invoice not found/)).toBeInTheDocument();
+    expect(screen.queryByText('Payment confirmed')).not.toBeInTheDocument();
+  });
+
+  it('shows no payment notice after a cancelled checkout', async () => {
+    mockQuery = { invoice: 'inv-1' };
+    const fetchMock = fetchForReturn(() => jsonResponse(invoiceFixture));
+    global.fetch = fetchMock;
+
+    render(<BillingPage />);
+    await screen.findByText('INV-202610-ABCDEF01');
+
+    expect(screen.queryByText(/Payment (processing|confirmed)/)).not.toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalledWith(
+      'http://localhost:8090/api/billing/invoices/inv-1',
+      expect.anything(),
+    );
+  });
+
+  it('shows sub-cent unit prices instead of rounding them to $0.00', async () => {
+    const line = { kind: 'job', quantity: 5000, unit: 'job second', amount_cents: 500 };
+    global.fetch = jest.fn(async (url: string) => {
+      if (url.includes('/billing/usage/summary')) return jsonResponse(summaryFixture);
+      if (url.endsWith('/billing/invoices/inv-1')) {
+        return jsonResponse({
+          ...invoiceFixture,
+          lines: [
+            { ...line, description: 'Fabric jobs', unit_price_usd: 0.001 },
+            { ...line, description: 'Tiny meter', unit_price_usd: 0.00002 },
+          ],
+        });
+      }
+      if (url.includes('/billing/invoices')) return jsonResponse({ invoices: [invoiceFixture] });
+      return jsonResponse({});
+    }) as unknown as typeof fetch;
+
+    render(<BillingPage />);
+    await userEvent.click(await screen.findByRole('button', { name: 'View' }));
+
+    expect(await screen.findByText('$0.001')).toBeInTheDocument();
+    expect(screen.getByText('$0.00002')).toBeInTheDocument();
   });
 
   it('Pay follows the returned checkout URL', async () => {

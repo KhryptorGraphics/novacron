@@ -29,11 +29,14 @@ export type OfferNode = {
   mem_available_mb: number;
   storage_free_gb: number;
   reachable: boolean;
+  // 'draining' or 'drained' while the node is in maintenance: no orders.
+  drain_state?: string;
 };
 
+// Only measured figures are sent; an unmeasured one is absent.
 export type OfferLink = {
-  rtt_ms: number;
-  throughput_bps: number;
+  rtt_ms?: number;
+  throughput_bps?: number;
 };
 
 export type OfferReview = {
@@ -108,7 +111,9 @@ export type MarketplaceNode = {
   operator_name: string | null;
 };
 
-export type PayoutStatus = 'accrued' | 'paid';
+// 'paying': the Stripe transfer was started and not yet recorded; paying it
+// again resumes the same transfer.
+export type PayoutStatus = 'accrued' | 'paying' | 'paid';
 
 export type Payout = {
   id: string;
@@ -306,7 +311,8 @@ export function offerQuery(filter: OfferFilter = {}): string {
   if (filter.arch) params.set('arch', filter.arch);
   if (filter.min_vcpus && filter.min_vcpus > 0) params.set('min_vcpus', String(filter.min_vcpus));
   if (filter.min_memory_mb && filter.min_memory_mb > 0) params.set('min_memory_mb', String(filter.min_memory_mb));
-  if (filter.max_price !== undefined && Number.isFinite(filter.max_price) && filter.max_price > 0) {
+  // 0 is a real ceiling: only free offers.
+  if (filter.max_price !== undefined && Number.isFinite(filter.max_price) && filter.max_price >= 0) {
     params.set('max_price', String(filter.max_price));
   }
   if (filter.tag) params.set('tag', filter.tag);

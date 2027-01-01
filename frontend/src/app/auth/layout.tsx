@@ -28,7 +28,7 @@ export default function AuthLayout({ children }: AuthLayoutProps) {
           <div className="relative z-20 mt-auto">
             <blockquote className="space-y-2">
               <p className="text-lg">
-                “Next-Generation Distributed Cloud Hypervisor for Process-based Virtualization.”
+                “Distributed KVM virtual machine management.”
               </p>
               <footer className="text-sm">NovaCron Team</footer>
             </blockquote>

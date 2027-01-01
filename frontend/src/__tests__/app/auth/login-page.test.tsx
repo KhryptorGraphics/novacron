@@ -13,9 +13,10 @@ jest.mock('@/lib/auth', () => ({
   },
 }));
 
+const mockPush = jest.fn();
 jest.mock('next/navigation', () => ({
   useRouter: () => ({
-    push: jest.fn(),
+    push: mockPush,
   }),
 }));
 
@@ -26,9 +27,10 @@ jest.mock('@/components/ui/use-toast', () => {
   return { useToast: () => ({ toast }) };
 });
 
+const mockLogin = jest.fn();
 jest.mock('@/hooks/useAuth', () => ({
   useAuth: () => ({
-    login: jest.fn(),
+    login: mockLogin,
     verify2FA: jest.fn(),
     requires2FA: false,
     tempToken: null,
@@ -38,6 +40,30 @@ jest.mock('@/hooks/useAuth', () => ({
 describe('LoginPage', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    window.history.replaceState(null, '', '/auth/login');
+  });
+
+  async function signIn() {
+    (authService.getServerInfo as jest.Mock).mockResolvedValue({ auth: { providers: ['password'] } });
+    mockLogin.mockResolvedValue('/dashboard');
+    render(<LoginPage />);
+    await userEvent.type(screen.getByLabelText('Email'), 'new@test.local');
+    await userEvent.type(screen.getByLabelText('Password'), 'SecurePassword123!');
+    await userEvent.click(screen.getByRole('button', { name: /sign in/i }));
+    await waitFor(() => expect(mockPush).toHaveBeenCalled());
+  }
+
+  // Registration with "Enable Two-Factor" checked links here with setup2fa=1.
+  it('sends a first sign-in that asked for 2FA to its setup', async () => {
+    window.history.replaceState(null, '', '/auth/login?registered=1&setup2fa=1');
+    await signIn();
+    expect(mockPush).toHaveBeenCalledWith('/auth/setup-2fa');
+  });
+
+  it('goes to the usual destination otherwise', async () => {
+    window.history.replaceState(null, '', '/auth/login?registered=1');
+    await signIn();
+    expect(mockPush).toHaveBeenCalledWith('/dashboard');
   });
 
   it('hides the GitHub button when the backend does not advertise the github provider', async () => {

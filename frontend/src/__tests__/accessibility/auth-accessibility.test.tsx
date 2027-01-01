@@ -2,7 +2,6 @@ import { render } from '@testing-library/react';
 import { axe, toHaveNoViolations } from 'jest-axe';
 import { RegistrationWizard } from '@/components/auth/RegistrationWizard';
 import { PasswordStrengthIndicator } from '@/components/auth/PasswordStrengthIndicator';
-import { EmailVerificationFlow } from '@/components/auth/EmailVerificationFlow';
 
 expect.extend(toHaveNoViolations);
 
@@ -37,18 +36,6 @@ describe('Authentication Components Accessibility', () => {
     const { container } = render(
       <PasswordStrengthIndicator password="TestPassword123!" />
     );
-    const results = await axe(container);
-    expect(results).toHaveNoViolations();
-  });
-
-  it('EmailVerificationFlow should not have accessibility violations', async () => {
-    const mockProps = {
-      email: 'test@test.local',
-      onVerificationComplete: jest.fn(),
-      onSkip: jest.fn(),
-    };
-    
-    const { container } = render(<EmailVerificationFlow {...mockProps} />);
     const results = await axe(container);
     expect(results).toHaveNoViolations();
   });
@@ -153,24 +140,6 @@ describe('Authentication Components Accessibility', () => {
       const name = group.getAttribute('aria-labelledby') || 
                   group.getAttribute('aria-label');
       expect(name).toBeTruthy();
-    });
-  });
-
-  it('loading states are announced to screen readers', async () => {
-    const { container } = render(<EmailVerificationFlow
-      email="test@test.local"
-      onVerificationComplete={jest.fn()}
-      onSkip={jest.fn()}
-    />);
-    
-    // Check for loading indicators
-    const loadingElements = container.querySelectorAll('[aria-live]') ||
-                           container.querySelectorAll('.animate-spin');
-    
-    loadingElements.forEach((element) => {
-      const ariaLive = element.getAttribute('aria-live');
-      const role = element.getAttribute('role');
-      expect(ariaLive || role === 'status').toBeTruthy();
     });
   });
 });

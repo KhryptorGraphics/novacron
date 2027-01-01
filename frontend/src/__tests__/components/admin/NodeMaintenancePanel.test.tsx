@@ -132,6 +132,7 @@ describe('NodeMaintenancePanel', () => {
           node_id: 'node-a',
           drain_state: detailCalls === 1 ? 'active' : 'drained',
           vm_count: 2,
+          jobs_running: detailCalls === 1 ? 1 : 0,
         });
       }
       throw new Error(`Unexpected fetch: ${method} ${url}`);
@@ -145,7 +146,7 @@ describe('NodeMaintenancePanel', () => {
     expect(screen.getByText('12.5 ms')).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole('button', { name: 'Inspect' }));
-    expect(await screen.findByText(/drain state active/)).toBeInTheDocument();
+    expect(await screen.findByText('2 VMs · drain state active · running jobs: 1')).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole('button', { name: /Drain/ }));
     expect(screen.getByText('Drain node node-a')).toBeInTheDocument();
@@ -192,5 +193,85 @@ describe('NodeMaintenancePanel', () => {
     await userEvent.click(screen.getByRole('button', { name: /Start drain/ }));
 
     expect(await screen.findByText('node is already draining')).toBeInTheDocument();
+  });
+
+  it('shows a drained node and returns it to service after confirmation', async () => {
+    let drainState = 'drained';
+    const fetchMock = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.endsWith('/api/cluster')) {
+        return jsonResponse(clusterFixture);
+      }
+      if (url.endsWith('/api/cluster/nodes')) {
+        return jsonResponse({
+          nodes: [drainState === 'active' ? nodeFixture : { ...nodeFixture, drain_state: drainState }],
+        });
+      }
+      if (url.endsWith('/api/cluster/links')) {
+        return jsonResponse({ links: [] });
+      }
+      if (url.endsWith('/api/nodes/node-a/activate') && method === 'POST') {
+        drainState = 'active';
+        return jsonResponse({ node_id: 'node-a', drain_state: 'active', migrations_cancelled: 0, vms_restored: 0 });
+      }
+      if (url.endsWith('/api/nodes/node-a')) {
+        return jsonResponse({ node_id: 'node-a', drain_state: drainState, vm_count: 0 });
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    renderPanel();
+
+    expect(await screen.findByText('drained')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Drain' })).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Return to service' }));
+    const activated = () =>
+      fetchMock.mock.calls.filter(([input]) => String(input).endsWith('/api/nodes/node-a/activate'));
+    expect(activated()).toHaveLength(0);
+    expect(screen.getByText('Return node node-a to service')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+
+    expect(await screen.findByText('active')).toBeInTheDocument();
+    expect(activated()).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'Drain' })).toBeInTheDocument();
+  });
+
+  it('does not guess the state of a peer that cannot be asked', async () => {
+    global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (url.endsWith('/api/cluster')) {
+        return jsonResponse(clusterFixture);
+      }
+      if (url.endsWith('/api/cluster/nodes')) {
+        return jsonResponse({
+          nodes: [
+            { ...nodeFixture, drain_state: 'drained' },
+            { ...nodeFixture, node_id: 'node-b', reachable: false },
+          ],
+        });
+      }
+      if (url.endsWith('/api/cluster/links')) {
+        return jsonResponse({ links: [] });
+      }
+      if (url.endsWith('/api/nodes/node-a/activate') && method === 'POST') {
+        return jsonResponse({ error: 'node "node-a" did not answer; retry when it is reachable' }, 409);
+      }
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    }) as unknown as typeof fetch;
+
+    renderPanel();
+
+    expect(await screen.findByText('unknown')).toBeInTheDocument();
+    expect(screen.queryByText('active')).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('button', { name: 'Return to service' }));
+    await userEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+
+    expect(await screen.findByText('Return to service was refused')).toBeInTheDocument();
+    expect(screen.getByText('node "node-a" did not answer; retry when it is reachable')).toBeInTheDocument();
   });
 });

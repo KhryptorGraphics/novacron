@@ -7,18 +7,23 @@ import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
-import { Checkbox } from '@/components/ui/checkbox';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { useToast } from '@/components/ui/use-toast';
-import { securityAPI, type SecurityPermissionDefinition, type SecurityRoleDefinition } from '@/lib/api/security';
+import {
+  ROLE_PERMISSIONS_NOTE,
+  securityAPI,
+  type SecurityPermissionDefinition,
+  type SecurityRoleDefinition,
+} from '@/lib/api/security';
 
 export function RolePermissionManager() {
   const { toast } = useToast();
   const [roles, setRoles] = useState<SecurityRoleDefinition[]>([]);
   const [permissions, setPermissions] = useState<SecurityPermissionDefinition[]>([]);
   const [userId, setUserId] = useState('');
-  const [selectedRoles, setSelectedRoles] = useState<string[]>([]);
+  const [selectedRole, setSelectedRole] = useState('');
   const [loadingCatalog, setLoadingCatalog] = useState(true);
   const [loadingAssignments, setLoadingAssignments] = useState(false);
   const [savingAssignments, setSavingAssignments] = useState(false);
@@ -64,31 +69,13 @@ export function RolePermissionManager() {
     };
   }, []);
 
-  const selectedRoleDefinitions = useMemo(
-    () => roles.filter((role) => selectedRoles.includes(role.id)),
-    [roles, selectedRoles],
-  );
-
-  const selectedPermissionIds = useMemo(() => {
-    const permissionSet = new Set<string>();
-    for (const role of selectedRoleDefinitions) {
-      for (const permission of role.permissions) {
-        permissionSet.add(permission);
-      }
-    }
-    return Array.from(permissionSet).sort((a, b) => a.localeCompare(b));
-  }, [selectedRoleDefinitions]);
-
-  const selectedPermissionDefinitions = useMemo(
-    () => permissions.filter((permission) => selectedPermissionIds.includes(permission.id)),
-    [permissions, selectedPermissionIds],
-  );
-
-  const toggleRole = (roleId: string, checked: boolean) => {
-    setSelectedRoles((current) =>
-      checked ? Array.from(new Set([...current, roleId])) : current.filter((role) => role !== roleId),
-    );
-  };
+  const selectedPermissionDefinitions = useMemo(() => {
+    const granted = roles.find((role) => role.id === selectedRole)?.permissions ?? [];
+    // "*" (super-admin) names every permission.
+    return granted.includes('*')
+      ? permissions
+      : permissions.filter((permission) => granted.includes(permission.id));
+  }, [permissions, roles, selectedRole]);
 
   const loadAssignments = async () => {
     if (!userId.trim()) {
@@ -104,8 +91,8 @@ export function RolePermissionManager() {
     setError(null);
 
     try {
-      const assignments = await securityAPI.getUserRoleAssignments(userId.trim());
-      setSelectedRoles(assignments);
+      const [assigned = ''] = await securityAPI.getUserRoleAssignments(userId.trim());
+      setSelectedRole(assigned);
     } catch (assignmentError) {
       setError(
         assignmentError instanceof Error
@@ -127,10 +114,10 @@ export function RolePermissionManager() {
       return;
     }
 
-    if (selectedRoles.length === 0) {
+    if (!selectedRole) {
       toast({
         title: 'Role required',
-        description: 'Select at least one role before saving.',
+        description: 'Select a role before saving.',
         variant: 'destructive',
       });
       return;
@@ -140,11 +127,11 @@ export function RolePermissionManager() {
     setError(null);
 
     try {
-      const assignments = await securityAPI.assignUserRoles(userId.trim(), selectedRoles);
-      setSelectedRoles(assignments);
+      const [assigned = selectedRole] = await securityAPI.assignUserRoles(userId.trim(), [selectedRole]);
+      setSelectedRole(assigned);
       toast({
-        title: 'Assignments saved',
-        description: `Canonical RBAC assignments were updated for user ${userId.trim()}.`,
+        title: 'Role saved',
+        description: `User ${userId.trim()} now has the ${assigned} role.`,
       });
     } catch (assignmentError) {
       setError(
@@ -166,7 +153,7 @@ export function RolePermissionManager() {
             Roles & Permissions
           </h2>
           <p className="text-sm text-muted-foreground">
-            Assignment-only RBAC management backed by the canonical security API.
+            Assignment-only RBAC management backed by the canonical security API. Each user holds one role.
           </p>
         </div>
         <Badge variant="outline">Release Path</Badge>
@@ -183,7 +170,7 @@ export function RolePermissionManager() {
         <CardHeader>
           <CardTitle>Load User Assignments</CardTitle>
           <CardDescription>
-            Enter a user ID, load the current role assignments, then save an updated canonical role set.
+            Enter a user ID, load the current role, then save the new one.
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-4 md:flex-row md:items-end">
@@ -191,7 +178,7 @@ export function RolePermissionManager() {
             <Label htmlFor="rbac-user-id">User ID</Label>
             <Input
               id="rbac-user-id"
-              placeholder="e.g. 42"
+              placeholder="User UUID"
               value={userId}
               onChange={(event) => setUserId(event.target.value)}
             />
@@ -212,7 +199,7 @@ export function RolePermissionManager() {
           <CardHeader>
             <CardTitle>Canonical Roles</CardTitle>
             <CardDescription>
-              Assign roles from the canonical catalog. Custom roles are managed in the Security
+              Pick one role from the canonical catalog. Custom roles are managed in the Security
               dashboard&apos;s role editor; built-in roles are protected from deletion.
             </CardDescription>
           </CardHeader>
@@ -223,44 +210,42 @@ export function RolePermissionManager() {
                 Loading canonical role catalog…
               </div>
             ) : (
-              roles.map((role) => (
-                <div key={role.id} className="rounded-lg border p-4">
-                  <div className="flex items-start gap-3">
-                    <Checkbox
-                      id={`role-${role.id}`}
-                      checked={selectedRoles.includes(role.id)}
-                      onCheckedChange={(checked) => toggleRole(role.id, checked === true)}
-                    />
-                    <div className="space-y-2">
-                      <Label htmlFor={`role-${role.id}`} className="flex cursor-pointer items-center gap-2 text-base font-medium">
-                        <Shield className="h-4 w-4" />
-                        {role.name}
-                      </Label>
-                      <p className="text-sm text-muted-foreground">{role.description}</p>
-                      <div className="flex flex-wrap gap-2">
-                        {role.permissions.map((permission) => (
-                          <Badge key={permission} variant="secondary">
-                            {permission}
-                          </Badge>
-                        ))}
+              <RadioGroup value={selectedRole} onValueChange={setSelectedRole} aria-label="Role" className="gap-4">
+                {roles.map((role) => (
+                  <div key={role.id} className="rounded-lg border p-4">
+                    <div className="flex items-start gap-3">
+                      <RadioGroupItem id={`role-${role.id}`} value={role.id} />
+                      <div className="space-y-2">
+                        <Label htmlFor={`role-${role.id}`} className="flex cursor-pointer items-center gap-2 text-base font-medium">
+                          <Shield className="h-4 w-4" />
+                          {role.name}
+                        </Label>
+                        <p className="text-sm text-muted-foreground">{role.description}</p>
+                        <div className="flex flex-wrap gap-2">
+                          {role.permissions.map((permission) => (
+                            <Badge key={permission} variant="secondary">
+                              {permission}
+                            </Badge>
+                          ))}
+                        </div>
                       </div>
                     </div>
                   </div>
-                </div>
-              ))
+                ))}
+              </RadioGroup>
             )}
           </CardContent>
         </Card>
 
         <Card>
           <CardHeader>
-            <CardTitle>Effective Permissions</CardTitle>
-            <CardDescription>Permissions implied by the selected canonical roles.</CardDescription>
+            <CardTitle>Role Permissions</CardTitle>
+            <CardDescription>{ROLE_PERMISSIONS_NOTE}</CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
             {selectedPermissionDefinitions.length === 0 ? (
               <p className="text-sm text-muted-foreground">
-                Load or choose at least one role to inspect the effective permission set.
+                {selectedRole ? 'This role lists no permissions.' : 'Load or choose a role to see its permissions.'}
               </p>
             ) : (
               selectedPermissionDefinitions.map((permission) => (

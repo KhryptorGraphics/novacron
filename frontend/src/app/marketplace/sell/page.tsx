@@ -305,6 +305,9 @@ function OperatorDashboard({ profile }: { profile: MarketplaceOperator }) {
                       <TableCell className="text-right font-mono">{formatPrice(offer.usd_per_vcpu_hour)}</TableCell>
                       <TableCell>
                         <Badge variant={OFFER_VARIANT[offer.status]}>{offer.status}</Badge>
+                        {offer.node?.drain_state ? (
+                          <p className="mt-1 text-xs text-muted-foreground">Node in maintenance: not listed</p>
+                        ) : null}
                       </TableCell>
                       <TableCell>
                         <Switch

@@ -4,7 +4,6 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import useWebSocket from 'react-use-websocket';
 import {
   Activity,
-  AlertCircle,
   AlertTriangle,
   Download,
   FileText,
@@ -13,8 +12,6 @@ import {
   Zap,
 } from 'lucide-react';
 import {
-  Area,
-  AreaChart,
   Bar,
   BarChart,
   CartesianGrid,
@@ -44,6 +41,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Progress } from '@/components/ui/progress';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -57,15 +55,14 @@ import {
   useVulnerabilityScans,
 } from '@/hooks/useSecurity';
 import { buildWebSocketUrls } from '@/lib/api/origin';
+import authService from '@/lib/auth';
 import {
   SECURITY_ADMIN_ONLY,
   deriveSecurityPosture,
   normalizeStreamEvent,
   securityAPI,
-  securityCapabilities,
   type ComplianceRequirement,
   type SecurityEvent,
-  type VulnerabilityFinding,
 } from '@/lib/api/security';
 import { isAdminRole, useRole } from '@/lib/roles';
 
@@ -75,10 +72,18 @@ import RoleEditorPanel from './RoleEditorPanel';
 import SecurityEventsPanel from './SecurityEventsPanel';
 import { formatTimestamp, severityClass } from './securityPresentation';
 
+// The scan types the server's scanner implements.
+const SCAN_TYPES = [
+  { type: 'secrets', label: 'Secrets Scan' },
+  { type: 'filesystem', label: 'Filesystem Scan' },
+  { type: 'dependencies', label: 'Dependency Scan' },
+] as const;
+
 const SecurityComplianceContent: React.FC = () => {
   const { toast } = useToast();
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [detailRequirement, setDetailRequirement] = useState<ComplianceRequirement | null>(null);
+  const [scanPath, setScanPath] = useState('');
   const refreshInterval = 30;
 
   const {
@@ -107,13 +112,18 @@ const SecurityComplianceContent: React.FC = () => {
 
   const {
     metrics,
-    threatTrends,
     loading: metricsLoading,
     error: metricsError,
   } = useSecurityMetrics(autoRefresh, 60000);
 
   const streamUrl = useMemo(() => buildWebSocketUrls('/api/ws/security/events')[0] ?? null, []);
-  const { lastMessage } = useWebSocket(streamUrl, { shouldReconnect: () => true });
+  // Browsers cannot set Authorization on a WebSocket handshake: the token
+  // travels as a Sec-WebSocket-Protocol entry.
+  const streamToken = authService.getToken();
+  const { lastMessage } = useWebSocket(streamUrl, {
+    ...(streamToken ? { protocols: ['bearer', streamToken] } : {}),
+    shouldReconnect: () => true,
+  });
 
   // The server pushes {timestamp, events:[...], threats:[...]} every few
   // seconds on the live channel; merge the events into the same list the REST
@@ -144,7 +154,6 @@ const SecurityComplianceContent: React.FC = () => {
           { name: 'Low', value: 0, color: '#65a30d' },
           { name: 'Info', value: 0, color: '#0891b2' },
         ],
-        threatTrends: [] as Array<{ time: string; threats: number; blocked: number }>,
       };
     }
 
@@ -158,16 +167,8 @@ const SecurityComplianceContent: React.FC = () => {
         { name: 'Low', value: metrics.vulnerabilityCount.low, color: '#65a30d' },
         { name: 'Info', value: metrics.vulnerabilityCount.info, color: '#0891b2' },
       ],
-      threatTrends: threatTrends.map((trend) => ({
-        time: new Date(trend.timestamp).toLocaleTimeString('en-US', {
-          hour: '2-digit',
-          minute: '2-digit',
-        }),
-        threats: trend.threats,
-        blocked: trend.blocked,
-      })),
     };
-  }, [metrics, threatTrends]);
+  }, [metrics]);
 
   const securityPosture = useMemo(
     () => deriveSecurityPosture(metrics, securityEvents),
@@ -177,21 +178,6 @@ const SecurityComplianceContent: React.FC = () => {
   const vulnerabilityTotal = chartData.vulnerabilityDistribution.reduce(
     (sum, entry) => sum + entry.value,
     0,
-  );
-
-  const handleRunScan = useCallback(
-    async (type: string, target = 'production-cluster') => {
-      try {
-        await startScan(target, type);
-      } catch {
-        toast({
-          title: 'Error',
-          description: `Failed to start ${type} vulnerability scan`,
-          variant: 'destructive',
-        });
-      }
-    },
-    [startScan, toast],
   );
 
   const handleExportReport = useCallback(
@@ -213,17 +199,17 @@ const SecurityComplianceContent: React.FC = () => {
     [toast],
   );
 
-  const handleRemediateVulnerability = useCallback(
-    async (finding: VulnerabilityFinding) => {
-      toast({
-        title: 'Unavailable',
-        description: `Remediation for ${finding.title} is not available on the canonical server yet.`,
-      });
-    },
-    [toast],
-  );
+  // The spinner covers the first load only: a refresh must not unmount the
+  // tabs and panels (and lose their state).
+  const loading = eventsLoading || complianceLoading || scansLoading || metricsLoading;
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    if (!loading) setReady(true);
+  }, [loading]);
 
-  if (eventsLoading || complianceLoading || scansLoading || metricsLoading) {
+  const lastFinishedScan = vulnerabilityScans.find((scan) => scan.endTime);
+
+  if (!ready) {
     return (
       <div className="flex h-96 items-center justify-center">
         <div className="text-center">
@@ -246,12 +232,9 @@ const SecurityComplianceContent: React.FC = () => {
             <Switch checked={autoRefresh} onCheckedChange={setAutoRefresh} id="auto-refresh" />
             <Label htmlFor="auto-refresh">Auto-refresh</Label>
           </div>
-          <Button
-            disabled={!securityCapabilities.exportSecurityReports}
-            onClick={() => handleExportReport('security')}
-          >
+          <Button onClick={() => handleExportReport('security')}>
             <Download className="mr-2 h-4 w-4" />
-            {securityCapabilities.exportSecurityReports ? 'Export Report' : 'Export Unavailable'}
+            Export Report
           </Button>
         </div>
       </div>
@@ -262,19 +245,6 @@ const SecurityComplianceContent: React.FC = () => {
           <AlertTitle>Partial security data unavailable</AlertTitle>
           <AlertDescription>
             {[eventsError, complianceError, scansError, metricsError].filter(Boolean).join(' ')}
-          </AlertDescription>
-        </Alert>
-      )}
-
-      {(!securityCapabilities.remediateFindings ||
-        !securityCapabilities.manageSecurityConfig ||
-        !securityCapabilities.performHealthChecks) && (
-        <Alert>
-          <AlertCircle className="h-4 w-4" />
-          <AlertTitle>Some actions are unavailable</AlertTitle>
-          <AlertDescription>
-            Vulnerability remediation, security configuration, and security health checks remain
-            deferred on the canonical server.
           </AlertDescription>
         </Alert>
       )}
@@ -329,7 +299,6 @@ const SecurityComplianceContent: React.FC = () => {
               >
                 {(metrics?.threatLevel || 'low').toUpperCase()}
               </Badge>
-              <Badge variant="secondary">{metrics?.blockedThreats ?? 0} Blocked</Badge>
             </div>
           </CardContent>
         </Card>
@@ -341,24 +310,13 @@ const SecurityComplianceContent: React.FC = () => {
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold">
-              {vulnerabilityScans[0]?.endTime
-                ? formatTimestamp(vulnerabilityScans[0].endTime)
-                : 'No scans'}
+              {lastFinishedScan?.endTime ? formatTimestamp(lastFinishedScan.endTime) : 'No scans'}
             </div>
             <p className="mt-2 text-xs text-muted-foreground">
               {vulnerabilityScans.length > 0
-                ? `${vulnerabilityScans.length} scan records available`
-                : 'No completed scan history reported'}
+                ? `${vulnerabilityScans.length} most recent scan records`
+                : 'No scans yet'}
             </p>
-            <Button
-              size="sm"
-              variant="outline"
-              className="mt-2 w-full"
-              onClick={() => handleRunScan('full')}
-            >
-              <RefreshCw className="mr-1 h-3 w-3" />
-              Run Now
-            </Button>
           </CardContent>
         </Card>
       </div>
@@ -403,46 +361,6 @@ const SecurityComplianceContent: React.FC = () => {
                       />
                       <Tooltip />
                     </RadarChart>
-                  </ResponsiveContainer>
-                )}
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader>
-                <CardTitle>Threat Activity</CardTitle>
-                <CardDescription>Detected vs blocked threats over time</CardDescription>
-              </CardHeader>
-              <CardContent>
-                {chartData.threatTrends.length === 0 ? (
-                  <div className="flex h-[300px] items-center justify-center rounded-lg border border-dashed p-6 text-center text-sm text-muted-foreground">
-                    The server does not report threat trend samples yet.
-                  </div>
-                ) : (
-                  <ResponsiveContainer width="100%" height={300}>
-                    <AreaChart data={chartData.threatTrends}>
-                      <CartesianGrid strokeDasharray="3 3" />
-                      <XAxis dataKey="time" />
-                      <YAxis />
-                      <Tooltip />
-                      <Legend />
-                      <Area
-                        type="monotone"
-                        dataKey="threats"
-                        stackId="1"
-                        stroke="#ef4444"
-                        fill="#ef4444"
-                        fillOpacity={0.6}
-                      />
-                      <Area
-                        type="monotone"
-                        dataKey="blocked"
-                        stackId="2"
-                        stroke="#22c55e"
-                        fill="#22c55e"
-                        fillOpacity={0.6}
-                      />
-                    </AreaChart>
                   </ResponsiveContainer>
                 )}
               </CardContent>
@@ -571,50 +489,20 @@ const SecurityComplianceContent: React.FC = () => {
                         <div className="flex-1 space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="font-medium">{req.name}</span>
-                            <Badge className={severityClass(req.severity)}>{req.severity}</Badge>
+                            {req.score !== undefined && <Badge variant="outline">{req.score}%</Badge>}
                             <Badge variant={req.status === 'compliant' ? 'default' : 'destructive'}>
                               {req.status}
                             </Badge>
                           </div>
                           <p className="text-sm text-muted-foreground">{req.description}</p>
                           <div className="text-xs text-muted-foreground">
-                            Category: {req.category} | Last checked: {formatTimestamp(req.lastChecked)}
+                            Last checked: {formatTimestamp(req.lastChecked)}
                           </div>
-                          {req.remediationSteps && (
-                            <Alert className="mt-2">
-                              <AlertTriangle className="h-4 w-4" />
-                              <AlertTitle>Remediation Required</AlertTitle>
-                              <AlertDescription>
-                                <ul className="mt-2 list-inside list-disc">
-                                  {req.remediationSteps.map((step, idx) => (
-                                    <li key={idx}>{step}</li>
-                                  ))}
-                                </ul>
-                              </AlertDescription>
-                            </Alert>
-                          )}
-                          {req.evidence && (
-                            <div className="mt-2 flex gap-2">
-                              {req.evidence.map((file, idx) => (
-                                <Badge key={idx} variant="secondary">
-                                  <FileText className="mr-1 h-3 w-3" />
-                                  {file}
-                                </Badge>
-                              ))}
-                            </div>
-                          )}
                         </div>
                         <div className="flex gap-2">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={!securityCapabilities.triggerComplianceChecks}
-                            onClick={() => triggerComplianceCheck(req.id)}
-                          >
+                          <Button size="sm" variant="outline" onClick={() => triggerComplianceCheck(req.id)}>
                             <RefreshCw className="mr-1 h-4 w-4" />
-                            {securityCapabilities.triggerComplianceChecks
-                              ? 'Recheck'
-                              : 'Recheck Unavailable'}
+                            Recheck
                           </Button>
                           <Button size="sm" variant="outline" onClick={() => setDetailRequirement(req)}>
                             <FileText className="mr-1 h-4 w-4" />
@@ -637,23 +525,33 @@ const SecurityComplianceContent: React.FC = () => {
               <CardDescription>Scan and review security vulnerabilities</CardDescription>
             </CardHeader>
             <CardContent>
-              <div className="mb-6 flex flex-wrap gap-4">
-                <Button onClick={() => handleRunScan('network')}>
-                  <Zap className="mr-2 h-4 w-4" />
-                  Network Scan
-                </Button>
-                <Button onClick={() => handleRunScan('application')}>
-                  <Zap className="mr-2 h-4 w-4" />
-                  Application Scan
-                </Button>
-                <Button onClick={() => handleRunScan('container')}>
-                  <Zap className="mr-2 h-4 w-4" />
-                  Container Scan
-                </Button>
-                <Button onClick={() => handleRunScan('infrastructure')}>
-                  <Zap className="mr-2 h-4 w-4" />
-                  Infrastructure Scan
-                </Button>
+              <div className="mb-6 space-y-3">
+                <div className="space-y-2">
+                  <Label htmlFor="scan-path">Path on the API server</Label>
+                  <Input
+                    id="scan-path"
+                    value={scanPath}
+                    onChange={(event) => setScanPath(event.target.value)}
+                    placeholder="/etc/novacron"
+                    aria-describedby="scan-path-help"
+                  />
+                  <p id="scan-path-help" className="text-xs text-muted-foreground">
+                    Checks file names and permissions under an absolute path on the server (the first
+                    256 entries). The dependency scan lists manifests; it does not look up CVEs.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-4">
+                  {SCAN_TYPES.map(({ type, label }) => (
+                    <Button
+                      key={type}
+                      disabled={!scanPath.trim()}
+                      onClick={() => void startScan(scanPath.trim(), type)}
+                    >
+                      <Zap className="mr-2 h-4 w-4" />
+                      {label}
+                    </Button>
+                  ))}
+                </div>
               </div>
 
               {activeScan && (
@@ -690,14 +588,15 @@ const SecurityComplianceContent: React.FC = () => {
                         <div key={finding.id} className="rounded-lg bg-accent/50 p-3">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="text-sm font-medium">{finding.title}</span>
-                            {finding.cve && <Badge variant="outline">{finding.cve}</Badge>}
                             <Badge className={severityClass(finding.severity)}>
                               {finding.severity}
                             </Badge>
-                            {finding.exploitable && <Badge variant="destructive">Exploitable</Badge>}
                           </div>
                           <p className="text-xs text-muted-foreground">{finding.description}</p>
                           <p className="text-xs">Component: {finding.component}</p>
+                          {finding.recommendation && (
+                            <p className="text-xs">Recommendation: {finding.recommendation}</p>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -708,18 +607,18 @@ const SecurityComplianceContent: React.FC = () => {
               <div className="space-y-4">
                 {vulnerabilityScans.length === 0 ? (
                   <div className="rounded-lg border border-dashed p-8 text-center text-sm text-muted-foreground">
-                    The server has no completed vulnerability scans. Start one above to read its findings.
+                    No scans yet. Enter a path above to run one.
                   </div>
                 ) : (
                   vulnerabilityScans.map((scan) => (
                     <div key={scan.id} className="rounded-lg border p-4">
-                      <div className="mb-4 flex items-center justify-between">
+                      <div className="mb-4 flex items-center justify-between gap-3">
                         <div>
-                          <h4 className="font-medium">{scan.target}</h4>
+                          <h4 className="break-all font-medium">{scan.targets.join(', ')}</h4>
                           <p className="text-sm text-muted-foreground">
-                            Type: {scan.type} | Status: {scan.status} | Started:{' '}
-                            {formatTimestamp(scan.startTime)}
+                            Checks: {scan.scanTypes.join(', ')} | Started: {formatTimestamp(scan.startTime)}
                           </p>
+                          {scan.error && <p className="text-sm text-destructive">{scan.error}</p>}
                         </div>
                         <Badge variant={scan.status === 'completed' ? 'default' : 'secondary'}>
                           {scan.status}
@@ -743,37 +642,19 @@ const SecurityComplianceContent: React.FC = () => {
                         ))}
                       </div>
 
-                      {scan.findings && scan.findings.length > 0 && (
+                      {scan.findings.length > 0 && (
                         <div className="space-y-2">
                           <p className="text-sm font-medium">Top Findings:</p>
                           {scan.findings.slice(0, 3).map((finding) => (
-                            <div key={finding.id} className="rounded-lg bg-accent/50 p-3">
-                              <div className="flex items-start justify-between">
-                                <div className="space-y-1">
-                                  <div className="flex flex-wrap items-center gap-2">
-                                    <span className="text-sm font-medium">{finding.title}</span>
-                                    {finding.cve && <Badge variant="outline">{finding.cve}</Badge>}
-                                    <Badge className={severityClass(finding.severity)}>
-                                      {finding.severity}
-                                    </Badge>
-                                    {finding.exploitable && (
-                                      <Badge variant="destructive">Exploitable</Badge>
-                                    )}
-                                  </div>
-                                  <p className="text-xs text-muted-foreground">{finding.description}</p>
-                                  <p className="text-xs">Component: {finding.component}</p>
-                                </div>
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  disabled={!securityCapabilities.remediateFindings}
-                                  onClick={() => handleRemediateVulnerability(finding)}
-                                >
-                                  {securityCapabilities.remediateFindings
-                                    ? 'Remediate'
-                                    : 'Remediation Unavailable'}
-                                </Button>
+                            <div key={finding.id} className="space-y-1 rounded-lg bg-accent/50 p-3">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-medium">{finding.title}</span>
+                                <Badge className={severityClass(finding.severity)}>
+                                  {finding.severity}
+                                </Badge>
                               </div>
+                              <p className="text-xs text-muted-foreground">{finding.description}</p>
+                              <p className="text-xs">Component: {finding.component}</p>
                             </div>
                           ))}
                         </div>
@@ -791,31 +672,11 @@ const SecurityComplianceContent: React.FC = () => {
         </TabsContent>
 
         <TabsContent value="access" className="space-y-4">
-          <Card>
-            <CardHeader>
-              <CardTitle>Access Control Policies</CardTitle>
-              <CardDescription>Manage resource access and permissions</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <Alert>
-                <AlertTriangle className="h-4 w-4" />
-                <AlertTitle>Access-control policy management unavailable</AlertTitle>
-                <AlertDescription>
-                  The current backend exposes RBAC metadata but does not provide the
-                  access-control policy management endpoints this view expects. Role and
-                  permission administration below uses the live RBAC routes.
-                </AlertDescription>
-              </Alert>
-            </CardContent>
-          </Card>
           <RoleEditorPanel />
         </TabsContent>
 
         <TabsContent value="audit" className="space-y-4">
-          <AuditLogsPanel
-            onExport={() => handleExportReport('audit')}
-            exportEnabled={securityCapabilities.exportSecurityReports}
-          />
+          <AuditLogsPanel onExport={() => handleExportReport('audit')} />
         </TabsContent>
       </Tabs>
 
@@ -834,58 +695,24 @@ const SecurityComplianceContent: React.FC = () => {
             <div className="space-y-4">
               <dl className="grid grid-cols-1 gap-2 text-sm sm:grid-cols-2">
                 <div>
-                  <dt className="text-muted-foreground">Category</dt>
-                  <dd className="font-medium">{detailRequirement.category}</dd>
-                </div>
-                <div>
                   <dt className="text-muted-foreground">Status</dt>
                   <dd className="font-medium">{detailRequirement.status}</dd>
                 </div>
-                <div>
-                  <dt className="text-muted-foreground">Severity</dt>
-                  <dd>
-                    <Badge className={severityClass(detailRequirement.severity)}>
-                      {detailRequirement.severity}
-                    </Badge>
-                  </dd>
-                </div>
+                {detailRequirement.score !== undefined && (
+                  <div>
+                    <dt className="text-muted-foreground">Score</dt>
+                    <dd className="font-medium">{detailRequirement.score}%</dd>
+                  </div>
+                )}
                 <div>
                   <dt className="text-muted-foreground">Last checked</dt>
                   <dd className="font-medium">{formatTimestamp(detailRequirement.lastChecked)}</dd>
                 </div>
-                {detailRequirement.nextCheck && (
-                  <div>
-                    <dt className="text-muted-foreground">Next check</dt>
-                    <dd className="font-medium">{formatTimestamp(detailRequirement.nextCheck)}</dd>
-                  </div>
-                )}
               </dl>
               <div>
                 <p className="text-sm text-muted-foreground">Description</p>
                 <p className="mt-1 text-sm">{detailRequirement.description}</p>
               </div>
-              {detailRequirement.remediationSteps && (
-                <div>
-                  <p className="text-sm text-muted-foreground">Remediation steps</p>
-                  <ul className="mt-1 list-inside list-disc text-sm">
-                    {detailRequirement.remediationSteps.map((step, idx) => (
-                      <li key={idx}>{step}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              {detailRequirement.evidence && detailRequirement.evidence.length > 0 && (
-                <div>
-                  <p className="text-sm text-muted-foreground">Evidence</p>
-                  <div className="mt-1 flex flex-wrap gap-2">
-                    {detailRequirement.evidence.map((file, idx) => (
-                      <Badge key={idx} variant="secondary">
-                        {file}
-                      </Badge>
-                    ))}
-                  </div>
-                </div>
-              )}
               <div className="flex justify-end">
                 <Button variant="outline" onClick={() => setDetailRequirement(null)}>
                   Close

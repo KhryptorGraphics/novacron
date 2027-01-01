@@ -7,7 +7,6 @@ import {
   ComplianceRequirement,
   VulnerabilityScan,
   SecurityMetrics,
-  ThreatTrend,
   ComplianceByCategory,
   SecurityIncident,
   AuditStatistics,
@@ -91,12 +90,17 @@ export function useSecurityEvents(autoRefresh = true, refreshInterval = 30000) {
         title: 'Event Acknowledged',
         description: 'Security event has been acknowledged',
       });
+      // Events known only from the live channel are not in the REST list.
+      const mark = (list: SecurityEvent[]) =>
+        list.map((event) => (event.id === eventId ? { ...event, acknowledged: true } : event));
+      streamedRef.current = mark(streamedRef.current);
+      setEvents(mark);
       // Refresh events
       fetchEvents();
     } catch (err) {
       toast({
         title: 'Error',
-        description: 'Failed to acknowledge security event',
+        description: err instanceof Error ? err.message : 'Failed to acknowledge security event',
         variant: 'destructive',
       });
     }
@@ -261,8 +265,8 @@ export function useVulnerabilityScans() {
       fetchScans();
     } catch (err) {
       toast({
-        title: 'Error',
-        description: 'Failed to start vulnerability scan',
+        title: 'Scan not started',
+        description: err instanceof Error ? err.message : 'Failed to start vulnerability scan',
         variant: 'destructive',
       });
     }
@@ -425,7 +429,6 @@ export function useRbacCatalog() {
 
 export function useSecurityMetrics(autoRefresh = true, refreshInterval = 60000) {
   const [metrics, setMetrics] = useState<SecurityMetrics | null>(null);
-  const [threatTrends, setThreatTrends] = useState<ThreatTrend[]>([]);
   const allowed = useSecurityAccess();
   const restricted = allowed === false;
   const [loading, setLoading] = useState(true);
@@ -437,17 +440,11 @@ export function useSecurityMetrics(autoRefresh = true, refreshInterval = 60000) 
     try {
       setLoading(true);
       setError(null);
-      const [metricsData, trendsData] = await Promise.all([
-        securityAPI.getSecurityMetrics(),
-        securityAPI.getThreatTrends()
-      ]);
-      setMetrics(metricsData);
-      setThreatTrends(trendsData);
+      setMetrics(await securityAPI.getSecurityMetrics());
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : 'Failed to fetch security metrics';
       setError(errorMessage);
       setMetrics(null);
-      setThreatTrends([]);
     } finally {
       setLoading(false);
     }
@@ -473,7 +470,6 @@ export function useSecurityMetrics(autoRefresh = true, refreshInterval = 60000) 
   return {
     restricted,
     metrics,
-    threatTrends,
     loading: loading && !restricted,
     error,
     fetchMetrics,

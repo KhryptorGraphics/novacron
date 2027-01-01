@@ -95,10 +95,6 @@ describe('RegistrationWizard', () => {
     await user.type(screen.getByLabelText('Password *'), 'SecurePassword123!');
     await user.type(screen.getByLabelText('Confirm Password *'), 'SecurePassword123!');
 
-    // Accept terms
-    const termsCheckbox = screen.getByLabelText(/I accept the Terms of Service/);
-    await user.click(termsCheckbox);
-
     // Complete registration
     const completeButton = screen.getByRole('button', { name: /complete registration/i });
     await user.click(completeButton);
@@ -140,7 +136,6 @@ describe('RegistrationWizard', () => {
     await waitFor(() => {
       expect(screen.getByText(/Step 3 of 4/)).toBeInTheDocument();
       expect(screen.getByLabelText('Organization Name *')).toBeInTheDocument();
-      expect(screen.getByLabelText('Organization Size *')).toBeInTheDocument();
     });
   });
 
@@ -236,7 +231,6 @@ describe('RegistrationWizard', () => {
 
     await user.type(screen.getByLabelText('Password *'), 'SecurePassword123!');
     await user.type(screen.getByLabelText('Confirm Password *'), 'SecurePassword123!');
-    await user.click(screen.getByLabelText(/I accept the Terms of Service/));
 
     const completeButton = screen.getByRole('button', { name: /complete registration/i });
     await user.click(completeButton);
@@ -260,13 +254,85 @@ describe('RegistrationWizard', () => {
     await user.click(screen.getByRole('button', { name: /next/i }));
     await user.type(screen.getByLabelText('Password *'), 'SecurePassword123!');
     await user.type(screen.getByLabelText('Confirm Password *'), 'SecurePassword123!');
-    await user.click(screen.getByLabelText(/I accept the Terms of Service/));
     await user.click(screen.getByRole('button', { name: /complete registration/i }));
 
     expect(
       await screen.findByText('Self-registration is disabled on this server. Ask an administrator to create your account.'),
     ).toBeInTheDocument();
   });
+
+  /** Steps through the wizard to the Security step and fills a valid password. */
+  async function fillToSecurityStep(accountType: 'Personal Account' | 'Organization Account') {
+    await user.click(screen.getByLabelText(accountType));
+    await user.click(screen.getByRole('button', { name: /next/i }));
+    await user.type(screen.getByLabelText('First Name *'), 'John');
+    await user.type(screen.getByLabelText('Last Name *'), 'Doe');
+    await user.type(screen.getByLabelText('Email Address *'), 'john@test.local');
+    await user.type(screen.getByLabelText('Phone Number (Optional)'), '+1 555 123 4567');
+    await user.click(screen.getByRole('button', { name: /next/i }));
+    if (accountType === 'Organization Account') {
+      await user.type(screen.getByLabelText('Organization Name *'), 'Acme Corp');
+      await user.click(screen.getByRole('button', { name: /next/i }));
+    }
+    await user.type(screen.getByLabelText('Password *'), 'SecurePassword123!');
+    await user.type(screen.getByLabelText('Confirm Password *'), 'SecurePassword123!');
+  }
+
+  it('sends the phone and organization name, and asks for no terms when there are none', async () => {
+    render(<RegistrationWizard />);
+    await fillToSecurityStep('Organization Account');
+
+    expect(screen.queryByRole('checkbox', { name: /terms/i })).toBeNull();
+    expect(screen.queryByText(/you agree to/i)).toBeNull();
+    await user.click(screen.getByRole('button', { name: /complete registration/i }));
+
+    await waitFor(() => expect(authService.register).toHaveBeenCalledWith({
+      firstName: 'John',
+      lastName: 'Doe',
+      email: 'john@test.local',
+      password: 'SecurePassword123!',
+      phone: '+1 555 123 4567',
+      organizationName: 'Acme Corp',
+    }));
+  });
+
+  describe('with terms configured', () => {
+    beforeEach(() => {
+      process.env.NEXT_PUBLIC_TERMS_URL = 'https://example.test/terms';
+      process.env.NEXT_PUBLIC_PRIVACY_URL = 'https://example.test/privacy';
+    });
+    afterEach(() => {
+      delete process.env.NEXT_PUBLIC_TERMS_URL;
+      delete process.env.NEXT_PUBLIC_PRIVACY_URL;
+    });
+
+    it('links them and requires acceptance', async () => {
+      render(<RegistrationWizard />);
+      await fillToSecurityStep('Personal Account');
+
+      expect(screen.getByRole('link', { name: 'Terms of Service' })).toHaveAttribute('href', 'https://example.test/terms');
+      expect(screen.getByRole('link', { name: 'Privacy Policy' })).toHaveAttribute('href', 'https://example.test/privacy');
+      await user.click(screen.getByRole('button', { name: /complete registration/i }));
+      expect(await screen.findByText('You must accept the terms and conditions')).toBeInTheDocument();
+      expect(authService.register).not.toHaveBeenCalled();
+
+      await user.click(screen.getByLabelText(/I accept the Terms of Service/));
+      await user.click(screen.getByRole('button', { name: /complete registration/i }));
+      await waitFor(() => expect(authService.register).toHaveBeenCalledTimes(1));
+    });
+  });
+
+  it('sends a user who asked for 2FA to sign in and set it up', async () => {
+    render(<RegistrationWizard />);
+    await fillToSecurityStep('Personal Account');
+    await user.click(screen.getByLabelText('Enable Two-Factor Authentication'));
+    await user.click(screen.getByRole('button', { name: /complete registration/i }));
+
+    await waitFor(
+      () => expect(mockPush).toHaveBeenCalledWith('/auth/login?registered=1&setup2fa=1'),
+      { timeout: 4000 },
+    );
+  }, 15000);
 
   it('can navigate back through steps', async () => {
     render(<RegistrationWizard onComplete={mockOnComplete} />);

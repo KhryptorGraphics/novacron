@@ -9,7 +9,6 @@ import { PasswordInput } from '@/components/ui/password-input';
 import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Progress } from '@/components/ui/progress';
 import { Icons } from '@/components/ui/icons';
@@ -20,6 +19,7 @@ import {
   validateEmail,
   debounce,
   describeRegistrationError,
+  toRegisterRequest,
   RegistrationData
 } from '@/lib/validation';
 import { authService } from '@/lib/auth';
@@ -46,12 +46,16 @@ export function RegistrationWizard({ onComplete }: RegistrationWizardProps) {
     password: '',
     confirmPassword: '',
     organizationName: '',
-    organizationSize: '',
     phone: '',
     acceptTerms: false,
     enableTwoFactor: false
   });
   
+  // Acceptance is asked for only when this deployment has terms to show.
+  const termsUrl = process.env.NEXT_PUBLIC_TERMS_URL;
+  const privacyUrl = process.env.NEXT_PUBLIC_PRIVACY_URL;
+  const legal = termsUrl && privacyUrl ? { termsUrl, privacyUrl } : null;
+
   const totalSteps = formData.accountType === 'organization' ? 4 : 3;
   const progress = (currentStep / totalSteps) * 100;
   
@@ -111,18 +115,19 @@ export function RegistrationWizard({ onComplete }: RegistrationWizardProps) {
     }
 
     const redirectTimer = window.setTimeout(() => {
-      router.push('/auth/login?registered=1');
+      // The sign-in page sends a user who asked for 2FA on to its setup.
+      router.push(formData.enableTwoFactor ? '/auth/login?registered=1&setup2fa=1' : '/auth/login?registered=1');
     }, 3000);
 
     return () => window.clearTimeout(redirectTimer);
-  }, [registrationFlow, router]);
+  }, [registrationFlow, router, formData.enableTwoFactor]);
 
   const finishRegistration = () => {
     setRegistrationFlow('success');
   };
   
   const handleNext = async () => {
-    const validation = validateRegistrationStep(currentStep, formData);
+    const validation = validateRegistrationStep(currentStep, formData, { requireTerms: legal !== null });
     
     if (!validation.isValid) {
       setErrors(validation.errors);
@@ -139,16 +144,10 @@ export function RegistrationWizard({ onComplete }: RegistrationWizardProps) {
       try {
         if (onComplete) {
           await onComplete(formData);
-          finishRegistration();
         } else {
-          await authService.register({
-            firstName: formData.firstName,
-            lastName: formData.lastName,
-            email: formData.email,
-            password: formData.password,
-          });
-          finishRegistration();
+          await authService.register(toRegisterRequest(formData));
         }
+        finishRegistration();
       } catch (error) {
         setErrors([describeRegistrationError(error)]);
       } finally {
@@ -179,7 +178,11 @@ export function RegistrationWizard({ onComplete }: RegistrationWizardProps) {
         <CardContent className="pt-6">
           <SuccessAnimation
             title="Welcome to NovaCron!"
-            description="Your account has been created successfully. Redirecting you to sign in."
+            description={
+              formData.enableTwoFactor
+                ? 'Your account has been created successfully. Sign in to set up two-factor authentication.'
+                : 'Your account has been created successfully. Redirecting you to sign in.'
+            }
           />
         </CardContent>
       </Card>
@@ -258,21 +261,10 @@ export function RegistrationWizard({ onComplete }: RegistrationWizardProps) {
                           <div>
                             <h3 className="font-semibold">Personal Account</h3>
                             <p className="text-sm text-gray-600 dark:text-gray-400">
-                              For individual developers and small projects
+                              Your organization is named after your account
                             </p>
                           </div>
                         </div>
-                        <ul className="mt-2 text-sm text-gray-600 dark:text-gray-400 space-y-1">
-                          <li className="flex items-center gap-1">
-                            <span className="text-green-500">✓</span> Up to 5 VMs
-                          </li>
-                          <li className="flex items-center gap-1">
-                            <span className="text-green-500">✓</span> Basic monitoring
-                          </li>
-                          <li className="flex items-center gap-1">
-                            <span className="text-green-500">✓</span> Community support
-                          </li>
-                        </ul>
                       </div>
                     </label>
                     
@@ -292,28 +284,17 @@ export function RegistrationWizard({ onComplete }: RegistrationWizardProps) {
                           <div>
                             <h3 className="font-semibold">Organization Account</h3>
                             <p className="text-sm text-gray-600 dark:text-gray-400">
-                              For teams and enterprise deployments
+                              You name your organization
                             </p>
                           </div>
                         </div>
-                        <ul className="mt-2 text-sm text-gray-600 dark:text-gray-400 space-y-1">
-                          <li className="flex items-center gap-1">
-                            <span className="text-green-500">✓</span> Unlimited VMs
-                          </li>
-                          <li className="flex items-center gap-1">
-                            <span className="text-green-500">✓</span> Advanced analytics
-                          </li>
-                          <li className="flex items-center gap-1">
-                            <span className="text-green-500">✓</span> Priority support
-                          </li>
-                          <li className="flex items-center gap-1">
-                            <span className="text-green-500">✓</span> Team management
-                          </li>
-                        </ul>
                       </div>
                     </label>
                   </div>
                 </RadioGroup>
+                <p className="text-sm text-gray-600 dark:text-gray-400">
+                  A new account gets its own organization with read-only access; an administrator can grant more.
+                </p>
               </div>
             )}
             
@@ -392,7 +373,7 @@ export function RegistrationWizard({ onComplete }: RegistrationWizardProps) {
                     value={formData.phone}
                     onChange={(e) => updateFormData('phone', e.target.value)}
                   />
-                  <p className="text-xs text-gray-500">For account recovery and security notifications</p>
+                  <p className="text-xs text-gray-500">Saved on your account profile</p>
                 </div>
               </div>
             )}
@@ -409,49 +390,6 @@ export function RegistrationWizard({ onComplete }: RegistrationWizardProps) {
                     onChange={(e) => updateFormData('organizationName', e.target.value)}
                     className={errors.some(e => e.includes('Organization')) ? 'border-red-500' : ''}
                   />
-                </div>
-                
-                <div className="space-y-2">
-                  <Label htmlFor="orgSize">Organization Size *</Label>
-                  <Select
-                    value={formData.organizationSize ?? ''}
-                    onValueChange={(value) => updateFormData('organizationSize', value)}
-                  >
-                    <SelectTrigger
-                      id="orgSize"
-                      className={errors.some(e => e.includes('size')) ? 'border-red-500' : ''}
-                    >
-                      <SelectValue placeholder="Select organization size" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="1-10">1-10 employees</SelectItem>
-                      <SelectItem value="11-50">11-50 employees</SelectItem>
-                      <SelectItem value="51-200">51-200 employees</SelectItem>
-                      <SelectItem value="201-500">201-500 employees</SelectItem>
-                      <SelectItem value="501-1000">501-1000 employees</SelectItem>
-                      <SelectItem value="1000+">1000+ employees</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                
-                <div className="p-4 bg-blue-50 dark:bg-blue-900/20 rounded-lg">
-                  <h4 className="font-medium text-blue-900 dark:text-blue-100 mb-2">
-                    Organization Benefits
-                  </h4>
-                  <ul className="text-sm text-blue-800 dark:text-blue-200 space-y-1">
-                    <li className="flex items-center gap-2">
-                      <span className="text-blue-600">✓</span> Centralized billing
-                    </li>
-                    <li className="flex items-center gap-2">
-                      <span className="text-blue-600">✓</span> Team member management
-                    </li>
-                    <li className="flex items-center gap-2">
-                      <span className="text-blue-600">✓</span> Advanced access controls
-                    </li>
-                    <li className="flex items-center gap-2">
-                      <span className="text-blue-600">✓</span> Dedicated support channel
-                    </li>
-                  </ul>
                 </div>
               </div>
             )}
@@ -508,34 +446,36 @@ export function RegistrationWizard({ onComplete }: RegistrationWizardProps) {
                     </div>
                   </div>
                   
-                  <div className="flex items-start space-x-3">
-                    <Checkbox
-                      id="terms"
-                      checked={formData.acceptTerms}
-                      onCheckedChange={(checked) => updateFormData('acceptTerms', checked as boolean)}
-                      className={errors.some(e => e.includes('terms')) ? 'border-red-500' : ''}
-                    />
-                    <div className="space-y-1">
-                      <label
-                        htmlFor="terms"
-                        className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70 cursor-pointer"
-                      >
-                        I accept the Terms of Service and Privacy Policy *
-                      </label>
-                      <p className="text-xs text-gray-500">
-                        By creating an account, you agree to our{' '}
-                        <a href="/terms" className="text-blue-600 hover:underline">Terms of Service</a>
-                        {' '}and{' '}
-                        <a href="/privacy" className="text-blue-600 hover:underline">Privacy Policy</a>
-                      </p>
+                  {legal && (
+                    <div className="flex items-start space-x-3">
+                      <Checkbox
+                        id="terms"
+                        checked={formData.acceptTerms}
+                        onCheckedChange={(checked) => updateFormData('acceptTerms', checked as boolean)}
+                        className={errors.some(e => e.includes('terms')) ? 'border-red-500' : ''}
+                      />
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="terms"
+                          className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70 cursor-pointer"
+                        >
+                          I accept the Terms of Service and Privacy Policy *
+                        </label>
+                        <p className="text-xs text-gray-500">
+                          By creating an account, you agree to our{' '}
+                          <a href={legal.termsUrl} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">Terms of Service</a>
+                          {' '}and{' '}
+                          <a href={legal.privacyUrl} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline">Privacy Policy</a>
+                        </p>
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </div>
                 
                 {formData.enableTwoFactor && (
                   <div className="p-3 bg-green-50 dark:bg-green-900/20 rounded-lg">
                     <p className="text-sm text-green-800 dark:text-green-200">
-                      📱 You&apos;ll set up two-factor authentication after creating your account
+                      📱 You&apos;ll set up two-factor authentication after you sign in
                     </p>
                   </div>
                 )}

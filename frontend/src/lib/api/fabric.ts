@@ -29,6 +29,8 @@ export type FabricNode = {
   storage_free_gb: number;
   vm_count?: number;
   reachable: boolean;
+  // Sent while the node is in maintenance: 'draining' or 'drained'.
+  drain_state?: string;
   link: FabricLinkProfile | null;
 };
 
@@ -98,10 +100,17 @@ export type FabricTransfer = {
   error?: string | null;
 };
 
+// The inputs the transfer's compression decision was made from
+// (transferDecisionInputs, fabric_transfers.go). Rates are in bits per second;
+// a transfer queued by node drain or healing carries only the reason.
 export type FabricTransferDecisionInputs = {
   link_bps: number;
+  link_measured: boolean;
   sample_ratio: number;
-  threshold: number;
+  sample_bytes: number;
+  threshold_bps: number;
+  threshold_ratio: number;
+  reason: string;
 };
 
 export type FabricTransferDetail = FabricTransfer & {

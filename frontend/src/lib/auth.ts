@@ -10,6 +10,9 @@ export interface RegisterRequest {
   lastName: string;
   email: string;
   password: string;
+  phone?: string;
+  /** Name of the account's new organization; the username when omitted. */
+  organizationName?: string;
 }
 
 interface ForgotPasswordRequest {
@@ -21,6 +24,8 @@ export interface UserResponse {
   email: string;
   firstName: string;
   lastName: string;
+  phone?: string | undefined;
+  organizationName?: string | undefined;
   tenantId?: string | undefined;
   status: string;
   two_factor_enabled?: boolean | undefined;
@@ -66,6 +71,11 @@ export interface SessionResponse {
   createdAt: string;
   lastAccessedAt: string;
   selectedClusterId?: string;
+  /** Address and browser of the sign-in, on the session list. */
+  ipAddress?: string;
+  userAgent?: string;
+  /** The session this request was made with. */
+  current?: boolean;
 }
 
 export interface AuthResponse {
@@ -443,6 +453,18 @@ class AuthService {
 
   async listSessions(): Promise<SessionResponse[]> {
     return this.request<SessionResponse[]>('/api/auth/sessions', { method: 'GET' });
+  }
+
+  /** Ends one of the caller's sessions; its tokens stop working at once. */
+  async revokeSession(sessionId: string): Promise<{ success: boolean }> {
+    return this.request<{ success: boolean }>(`/api/auth/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /** Ends every session of the caller except the one making the request. */
+  async revokeOtherSessions(): Promise<{ revoked: number }> {
+    return this.request<{ revoked: number }>('/api/auth/sessions/revoke-others', { method: 'POST' });
   }
 
   async listAdmissions(): Promise<AdmissionResponse[]> {

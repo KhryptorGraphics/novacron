@@ -75,10 +75,23 @@ beforeEach(() => {
       id: 'eth0',
       vm_id: 'vm-1',
       network_id: production.id,
+      bridge_name: production.bridge,
       name: 'eth0',
       mac_address: '00:16:3e:12:34:56',
       ip_address: '192.168.10.25',
-      status: 'attached',
+      status: 'recorded',
+      created_at: '2026-04-18T00:00:00Z',
+      updated_at: '2026-04-18T00:00:00Z',
+    },
+    {
+      id: 'eth1',
+      vm_id: 'vm-1',
+      network_id: null,
+      bridge_name: null,
+      name: 'eth1',
+      mac_address: '00:16:3e:12:34:57',
+      ip_address: null,
+      status: 'recorded',
       created_at: '2026-04-18T00:00:00Z',
       updated_at: '2026-04-18T00:00:00Z',
     },
@@ -107,6 +120,44 @@ describe('NetworkPage', () => {
     expect(deleteButtons).toHaveLength(2);
     expect(deleteButtons[0]).toBeDisabled();
     expect(deleteButtons[1]).toBeEnabled();
+  });
+
+  it('names the network of each interface record and says records do not change the guest', async () => {
+    render(<NetworkPage />);
+
+    expect(await screen.findByText(/Network Production \(ncbr-0f3c2a9e51\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Network none/)).toBeInTheDocument();
+    expect(screen.getByText(/does not change the guest/)).toBeInTheDocument();
+    expect(screen.getByText('Utilized Networks').nextElementSibling).toHaveTextContent('1');
+    expect(screen.getByRole('button', { name: 'Record Interface' })).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: 'Remove record' })).toHaveLength(2);
+  });
+
+  it('counts networks VMs joined at creation as utilized, each once', async () => {
+    mockNetworkApi.listNetworks.mockResolvedValue([
+      production,
+      { ...lab, vm_count: 1 },
+      { ...lab, id: 'recorded-only', name: 'Recorded' },
+      { ...lab, id: 'idle', name: 'Idle' },
+    ]);
+    mockNetworkApi.listVmInterfaces.mockResolvedValue(
+      [production.id, 'recorded-only'].map((network_id, i) => ({
+        id: `eth${i}`,
+        vm_id: 'vm-1',
+        network_id,
+        bridge_name: 'ncbr-0f3c2a9e51',
+        name: `eth${i}`,
+        mac_address: `00:16:3e:12:34:5${i}`,
+        status: 'recorded',
+        created_at: '2026-04-18T00:00:00Z',
+        updated_at: '2026-04-18T00:00:00Z',
+      })),
+    );
+    render(<NetworkPage />);
+
+    await waitFor(() =>
+      expect(screen.getByText('Utilized Networks').nextElementSibling).toHaveTextContent('3'),
+    );
   });
 
   it('hides create/delete controls from non-admins', async () => {

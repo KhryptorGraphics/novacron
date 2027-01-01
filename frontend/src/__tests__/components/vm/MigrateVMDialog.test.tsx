@@ -132,6 +132,26 @@ describe('MigrateVMDialog', () => {
     expect(onOpenChange).not.toHaveBeenCalledWith(false);
   });
 
+  it('offers no cold migration and sends the block type when chosen', async () => {
+    const calls = mockFetch((call) => {
+      if (call.url === '/api/cluster/nodes') return respond(200, nodes());
+      if (call.method === 'POST') return respond(202, { transfer_id: 'transfer-2', status: 'queued' });
+      return respond(200, { transfer_id: 'transfer-2', status: 'completed', target_node: 'node-b' });
+    });
+    renderDialog();
+
+    await screen.findByRole('option', { name: /node-b/ });
+    const type = screen.getAllByRole('combobox')[1];
+    expect(Array.from(type.querySelectorAll('option')).map((option) => option.value)).toEqual(['default', 'block']);
+    fireEvent.change(screen.getAllByRole('combobox')[0], { target: { value: 'node-b' } });
+    fireEvent.change(type, { target: { value: 'block' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Migrate' }));
+
+    expect(await screen.findByText(/completed/)).toBeInTheDocument();
+    const post = calls.find((call) => call.method === 'POST');
+    expect(JSON.parse(post?.body ?? '{}')).toMatchObject({ migration_type: 'block' });
+  });
+
   it('surfaces the same-architecture gate message', async () => {
     mockFetch((call) => {
       if (call.url === '/api/cluster/nodes') return respond(200, nodes());

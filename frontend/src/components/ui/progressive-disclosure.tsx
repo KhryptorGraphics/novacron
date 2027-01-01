@@ -435,7 +435,7 @@ export function LazyTabs({
   return (
     <div className={className}>
       {/* Tab headers */}
-      <div className="flex gap-1 p-1 bg-gray-100 dark:bg-gray-800 rounded-lg">
+      <div className="flex gap-1 overflow-x-auto whitespace-nowrap p-1 bg-gray-100 dark:bg-gray-800 rounded-lg">
         {tabs.map((tab) => (
           <button
             key={tab.id}

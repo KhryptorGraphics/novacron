@@ -60,7 +60,7 @@ function toOfferFilter(f: Filters): OfferFilter {
     q: f.q.trim() || undefined,
     arch: f.arch || undefined,
     min_vcpus: f.minVcpus || undefined,
-    max_price: Number.isFinite(maxPrice) && maxPrice > 0 ? maxPrice : undefined,
+    max_price: Number.isFinite(maxPrice) && maxPrice >= 0 ? maxPrice : undefined,
     sort: f.sort,
   };
 }

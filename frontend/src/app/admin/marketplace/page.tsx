@@ -277,6 +277,19 @@ function PayoutsCard({ operators }: { operators: MarketplaceOperator[] }) {
       setPaying(null);
     } catch (err) {
       setPayError(errorText(err));
+      // A failed Stripe transfer leaves the payout 'paying': show it.
+      void payouts.refetch();
+    }
+  };
+
+  // Paying a 'paying' payout again resumes its Stripe transfer; the server
+  // looks the transfer up before sending anything.
+  const retry = async (payout: Payout) => {
+    try {
+      await pay.mutateAsync({ id: payout.id });
+      toast({ title: 'Payout paid', description: `${formatCents(payout.net_cents)} to ${payout.operator_name}` });
+    } catch (err) {
+      toast({ title: 'Payout not paid', description: errorText(err), variant: 'destructive' });
     }
   };
 
@@ -343,6 +356,11 @@ function PayoutsCard({ operators }: { operators: MarketplaceOperator[] }) {
                           }}
                         >
                           Pay
+                        </Button>
+                      ) : null}
+                      {payout.status === 'paying' ? (
+                        <Button size="sm" variant="outline" disabled={pay.isPending} onClick={() => void retry(payout)}>
+                          Retry
                         </Button>
                       ) : null}
                     </TableCell>

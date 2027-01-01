@@ -3,27 +3,18 @@
 // Disable static generation for this page
 export const dynamic = 'force-dynamic';
 
-import { useState } from 'react';
 import Link from 'next/link';
 import { RegistrationWizard } from '@/components/auth/RegistrationWizard';
-import { RegistrationData, describeRegistrationError } from '@/lib/validation';
+import { RegistrationData, describeRegistrationError, toRegisterRequest } from '@/lib/validation';
 import { authService } from '@/lib/auth';
 import { useToast } from '@/components/ui/use-toast';
 
 export default function RegisterPage() {
-  const [, setIsLoading] = useState(false);
   const { toast } = useToast();
 
   async function onComplete(data: RegistrationData) {
-    setIsLoading(true);
-    
     try {
-      await authService.register({
-        firstName: data.firstName,
-        lastName: data.lastName,
-        email: data.email,
-        password: data.password,
-      });
+      await authService.register(toRegisterRequest(data));
     } catch (error) {
       toast({
         title: 'Registration Failed',
@@ -31,8 +22,6 @@ export default function RegisterPage() {
         variant: 'destructive',
       });
       throw error; // Re-throw to be handled by the wizard
-    } finally {
-      setIsLoading(false);
     }
   }
 
@@ -48,9 +37,9 @@ export default function RegisterPage() {
         </div>
         <div className="relative z-20 mt-auto space-y-6">
           <div className="space-y-4">
-            <h2 className="text-3xl font-bold">Enterprise-Grade VM Management</h2>
+            <h2 className="text-3xl font-bold">Distributed VM Management</h2>
             <p className="text-lg text-gray-300">
-              Join thousands of organizations using NovaCron to manage their distributed infrastructure
+              Manage KVM virtual machines across your own nodes
             </p>
           </div>
           
@@ -60,8 +49,8 @@ export default function RegisterPage() {
                 <span className="text-xs text-blue-400">✓</span>
               </div>
               <div>
-                <h3 className="font-semibold">Automated VM Lifecycle</h3>
-                <p className="text-sm text-gray-400">Provision, monitor, and manage VMs at scale</p>
+                <h3 className="font-semibold">VM Lifecycle</h3>
+                <p className="text-sm text-gray-400">Create, start, stop and back up KVM guests</p>
               </div>
             </div>
             
@@ -71,7 +60,7 @@ export default function RegisterPage() {
               </div>
               <div>
                 <h3 className="font-semibold">Live Migration</h3>
-                <p className="text-sm text-gray-400">Zero-downtime migrations with WAN optimization</p>
+                <p className="text-sm text-gray-400">Move running guests between nodes, compressed on slow links</p>
               </div>
             </div>
             
@@ -80,18 +69,11 @@ export default function RegisterPage() {
                 <span className="text-xs text-blue-400">✓</span>
               </div>
               <div>
-                <h3 className="font-semibold">Advanced Monitoring</h3>
-                <p className="text-sm text-gray-400">Real-time metrics with predictive analytics</p>
+                <h3 className="font-semibold">Monitoring and Billing</h3>
+                <p className="text-sm text-gray-400">VM metrics, alerts and metered usage invoices</p>
               </div>
             </div>
           </div>
-          
-          <blockquote className="border-l-2 border-blue-500 pl-4 space-y-2">
-            <p className="text-lg italic">
-              &quot;NovaCron has revolutionized how we manage our distributed infrastructure. The automation capabilities are unmatched.&quot;
-            </p>
-            <footer className="text-sm text-gray-400">— Sofia Davis, CTO at TechCorp</footer>
-          </blockquote>
         </div>
       </div>
       

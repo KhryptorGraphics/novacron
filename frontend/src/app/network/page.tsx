@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link2, Loader2, Network, Plus, Trash2, Unplug } from 'lucide-react';
+import { Link2, Loader2, Network, Plus, Trash2 } from 'lucide-react';
 
 import AuthGuard from '@/components/auth/AuthGuard';
 import { Badge } from '@/components/ui/badge';
@@ -125,18 +125,20 @@ export default function NetworkPage() {
 
   const stats = useMemo(() => {
     const interfaceCount = Object.values(interfacesByVm).reduce((sum, current) => sum + current.length, 0);
-    const attachedNetworks = new Set(
-      Object.values(interfacesByVm)
+    // Utilized: VMs joined it when created (vm_count) or a record names it.
+    const utilized = new Set([
+      ...networks.filter((entry) => entry.vm_count > 0).map((entry) => entry.id),
+      ...Object.values(interfacesByVm)
         .flat()
         .map((entry) => entry.network_id)
         .filter(Boolean),
-    );
+    ]);
 
     return {
       totalNetworks: networks.length,
       attachedVMs: networks.reduce((sum, entry) => sum + entry.vm_count, 0),
       totalInterfaces: interfaceCount,
-      utilizedNetworks: attachedNetworks.size,
+      utilizedNetworks: utilized.size,
     };
   }, [interfacesByVm, networks]);
 
@@ -205,13 +207,13 @@ export default function NetworkPage() {
       setInterfaceForm(emptyInterfaceForm);
       setInterfaceDialogOpen(false);
       toast({
-        title: 'Interface attached',
-        description: `${attachedInterface.name} was attached through the canonical network API.`,
+        title: 'Interface recorded',
+        description: `${attachedInterface.name} was recorded; the guest is unchanged.`,
       });
     } catch (attachError) {
       toast({
-        title: 'Interface attachment failed',
-        description: attachError instanceof Error ? attachError.message : 'Failed to attach interface.',
+        title: 'Interface could not be recorded',
+        description: attachError instanceof Error ? attachError.message : 'Failed to record interface.',
         variant: 'destructive',
       });
     } finally {
@@ -220,7 +222,7 @@ export default function NetworkPage() {
   };
 
   const deleteInterface = async (vmId: string, entry: CanonicalVmInterface) => {
-    if (!window.confirm(`Detach interface ${entry.name} from VM ${vmId}?`)) {
+    if (!window.confirm(`Remove the record of interface ${entry.name} on VM ${vmId}?`)) {
       return;
     }
 
@@ -231,16 +233,22 @@ export default function NetworkPage() {
         [vmId]: (current[vmId] || []).filter((candidate) => candidate.id !== entry.id),
       }));
       toast({
-        title: 'Interface detached',
-        description: `${entry.name} was removed from VM ${vmId}.`,
+        title: 'Interface record removed',
+        description: `${entry.name} of VM ${vmId} is no longer recorded.`,
       });
     } catch (deleteError) {
       toast({
-        title: 'Interface detach failed',
-        description: deleteError instanceof Error ? deleteError.message : 'Failed to delete interface.',
+        title: 'Interface record not removed',
+        description: deleteError instanceof Error ? deleteError.message : 'Failed to remove interface record.',
         variant: 'destructive',
       });
     }
+  };
+
+  const recordedNetwork = (entry: CanonicalVmInterface) => {
+    if (!entry.bridge_name) return 'none';
+    const network = networks.find((candidate) => candidate.id === entry.network_id);
+    return network ? `${network.name} (${entry.bridge_name})` : entry.bridge_name;
   };
 
   return (
@@ -257,7 +265,7 @@ export default function NetworkPage() {
           <div className="flex gap-2">
             <Button variant="outline" onClick={() => setInterfaceDialogOpen(true)}>
               <Link2 className="mr-2 h-4 w-4" />
-              Attach Interface
+              Record Interface
             </Button>
             {canManageNetworks ? (
               <Button onClick={() => setNetworkDialogOpen(true)}>
@@ -302,7 +310,7 @@ export default function NetworkPage() {
               <Badge variant="outline">{stats.utilizedNetworks}</Badge>
             </CardHeader>
             <CardContent>
-              <div className="text-sm text-muted-foreground">Based on current canonical VM interface attachments.</div>
+              <div className="text-sm text-muted-foreground">Networks with VMs attached or named by an interface record.</div>
             </CardContent>
           </Card>
         </div>
@@ -376,11 +384,13 @@ export default function NetworkPage() {
         <Card>
           <CardHeader>
             <CardTitle>VM Interfaces</CardTitle>
-            <CardDescription>Attach or detach interfaces from the current canonical VM inventory.</CardDescription>
+            <CardDescription>
+              Records only: adding or deleting one does not change the guest. A VM joins a network when it is created.
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             {vms.length === 0 ? (
-              <div className="text-sm text-muted-foreground">No VMs are available for interface attachment.</div>
+              <div className="text-sm text-muted-foreground">No VMs are available for interface records.</div>
             ) : (
               vms.map((vm) => {
                 const vmInterfaces = interfacesByVm[vm.id] || [];
@@ -394,7 +404,7 @@ export default function NetworkPage() {
                       <Badge variant="outline">{vmInterfaces.length} interface(s)</Badge>
                     </div>
                     {vmInterfaces.length === 0 ? (
-                      <div className="text-sm text-muted-foreground">No interfaces attached.</div>
+                      <div className="text-sm text-muted-foreground">No interfaces recorded.</div>
                     ) : (
                       <div className="space-y-2">
                         {vmInterfaces.map((entry) => (
@@ -402,12 +412,12 @@ export default function NetworkPage() {
                             <div className="text-sm">
                               <div className="font-medium">{entry.name}</div>
                               <div className="text-muted-foreground">
-                                MAC {entry.mac_address} · IP {entry.ip_address || 'unassigned'} · Network {entry.network_id || 'detached'}
+                                MAC {entry.mac_address} · IP {entry.ip_address || 'unassigned'} · Network {recordedNetwork(entry)}
                               </div>
                             </div>
                             <Button size="sm" variant="outline" onClick={() => deleteInterface(vm.id, entry)}>
-                              <Unplug className="mr-2 h-4 w-4" />
-                              Detach
+                              <Trash2 className="mr-2 h-4 w-4" />
+                              Remove record
                             </Button>
                           </div>
                         ))}
@@ -492,8 +502,11 @@ export default function NetworkPage() {
         <Dialog open={interfaceDialogOpen} onOpenChange={setInterfaceDialogOpen}>
           <DialogContent>
             <DialogHeader>
-              <DialogTitle>Attach VM Interface</DialogTitle>
-              <DialogDescription>Create a canonical VM interface attachment.</DialogDescription>
+              <DialogTitle>Record VM Interface</DialogTitle>
+              <DialogDescription>
+                Records an interface for this VM. Nothing is attached to the guest; to put a VM on a network, choose the
+                network when you create it.
+              </DialogDescription>
             </DialogHeader>
             <div className="space-y-4">
               <div className="space-y-2">
@@ -564,7 +577,7 @@ export default function NetworkPage() {
                 disabled={saving || !interfaceForm.vmId || !interfaceForm.name || !interfaceForm.macAddress}
               >
                 {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
-                Attach Interface
+                Record Interface
               </Button>
             </DialogFooter>
           </DialogContent>

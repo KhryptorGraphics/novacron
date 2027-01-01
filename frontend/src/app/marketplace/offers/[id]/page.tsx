@@ -136,16 +136,22 @@ function OfferDetail({ offer }: { offer: Offer }) {
                     <Figure label="Cores" value={String(node.cores)} />
                     <Figure label="Free memory" value={formatMemory(node.mem_available_mb)} />
                     <Figure label="Free storage" value={`${Math.round(node.storage_free_gb)} GB`} />
-                    <Figure label="Round trip" value={offer.link ? `${offer.link.rtt_ms.toFixed(1)} ms` : 'not measured'} />
+                    <Figure
+                      label="Round trip"
+                      value={offer.link?.rtt_ms ? `${offer.link.rtt_ms.toFixed(1)} ms` : 'not measured'}
+                    />
                     <Figure
                       label="Throughput"
-                      value={offer.link ? formatThroughput(offer.link.throughput_bps) : 'not measured'}
+                      value={offer.link?.throughput_bps ? formatThroughput(offer.link.throughput_bps) : 'not measured'}
                     />
                     <div className="rounded-lg border p-3">
                       <dt className="text-xs text-muted-foreground">Status</dt>
                       <dd className="mt-1">
-                        <StatusIndicator variant={node.reachable ? 'success' : 'error'} size="sm">
-                          {node.reachable ? 'Reachable' : 'Unreachable'}
+                        <StatusIndicator
+                          variant={node.drain_state ? 'warning' : node.reachable ? 'success' : 'error'}
+                          size="sm"
+                        >
+                          {node.drain_state ? 'In maintenance' : node.reachable ? 'Reachable' : 'Unreachable'}
                         </StatusIndicator>
                       </dd>
                     </div>
@@ -175,7 +181,7 @@ function OfferDetail({ offer }: { offer: Offer }) {
               <Button
                 className="w-full"
                 size="lg"
-                disabled={!canDeploy || offer.status !== 'active' || !node?.reachable}
+                disabled={!canDeploy || offer.status !== 'active' || !node?.reachable || Boolean(node.drain_state)}
                 onClick={() => setDeployOpen(true)}
               >
                 <Rocket className="mr-2 h-4 w-4" aria-hidden="true" />

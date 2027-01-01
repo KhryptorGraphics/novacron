@@ -22,7 +22,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { securityCapabilities, type SecurityEvent } from '@/lib/api/security';
+import type { SecurityEvent } from '@/lib/api/security';
 
 import { formatTimestamp, severityClass, StatusIcon } from './securityPresentation';
 
@@ -138,6 +138,7 @@ export function SecurityEventsPanel({ events, onAcknowledge }: SecurityEventsPan
                         <span className="font-medium">{event.action}</span>
                         <Badge className={severityClass(event.severity)}>{event.severity}</Badge>
                         <Badge variant="outline">{event.type}</Badge>
+                        {event.acknowledged && <Badge variant="secondary">acknowledged</Badge>}
                       </div>
                       <p className="text-sm text-muted-foreground">{event.details}</p>
                       <div className="flex flex-wrap items-center gap-4 text-xs text-muted-foreground">
@@ -228,6 +229,12 @@ export function SecurityEventsPanel({ events, onAcknowledge }: SecurityEventsPan
                     <dd className="font-medium">{selectedEvent.location}</dd>
                   </div>
                 )}
+                {selectedEvent.acknowledged_by && (
+                  <div>
+                    <dt className="text-muted-foreground">Acknowledged by</dt>
+                    <dd className="font-medium">{selectedEvent.acknowledged_by}</dd>
+                  </div>
+                )}
               </dl>
               <div>
                 <p className="text-sm text-muted-foreground">Details</p>
@@ -239,13 +246,13 @@ export function SecurityEventsPanel({ events, onAcknowledge }: SecurityEventsPan
                 </Button>
                 <Button
                   onClick={handleAcknowledge}
-                  disabled={!securityCapabilities.acknowledgeEvents || acknowledging}
+                  disabled={selectedEvent.acknowledged || acknowledging}
                 >
-                  {securityCapabilities.acknowledgeEvents
-                    ? acknowledging
+                  {selectedEvent.acknowledged
+                    ? 'Acknowledged'
+                    : acknowledging
                       ? 'Acknowledging...'
-                      : 'Acknowledge'
-                    : 'Acknowledge Unavailable'}
+                      : 'Acknowledge'}
                 </Button>
               </div>
             </div>

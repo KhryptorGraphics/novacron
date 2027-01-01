@@ -16,7 +16,6 @@ import { formatTimestamp } from './securityPresentation';
 
 interface AuditLogsPanelProps {
   onExport: () => void;
-  exportEnabled: boolean;
 }
 
 function matchesAuditSearch(event: SecurityEvent, query: string): boolean {
@@ -27,7 +26,7 @@ function matchesAuditSearch(event: SecurityEvent, query: string): boolean {
     .some((value) => value.toLowerCase().includes(needle));
 }
 
-export function AuditLogsPanel({ onExport, exportEnabled }: AuditLogsPanelProps) {
+export function AuditLogsPanel({ onExport }: AuditLogsPanelProps) {
   const { events, statistics, loading, error, refresh } = useAuditTrail();
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -90,9 +89,9 @@ export function AuditLogsPanel({ onExport, exportEnabled }: AuditLogsPanelProps)
             <CardTitle>Audit Logs</CardTitle>
             <CardDescription>Comprehensive audit trail of all system activities</CardDescription>
           </div>
-          <Button variant="outline" disabled={!exportEnabled} onClick={onExport}>
+          <Button variant="outline" onClick={onExport}>
             <Download className="mr-2 h-4 w-4" />
-            {exportEnabled ? 'Export Logs' : 'Export Unavailable'}
+            Export Logs
           </Button>
         </CardHeader>
         <CardContent className="space-y-4">

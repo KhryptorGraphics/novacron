@@ -26,6 +26,7 @@ import {
   type CatalogNetwork,
   type CreatedVM,
 } from '@/lib/api/vms';
+import { isAdminRole, useRole } from '@/lib/roles';
 
 // "auto" is the server's best-fit placement across the fabric; a node id is an
 // explicit placement (this node's own id lands locally, a peer id dispatches).
@@ -47,6 +48,7 @@ type FormState = {
   image: string;
   nodeId: string;
   networkId: string;
+  pciDevices: string;
 };
 
 const INITIAL_FORM: FormState = {
@@ -57,6 +59,7 @@ const INITIAL_FORM: FormState = {
   image: '',
   nodeId: AUTO_PLACEMENT,
   networkId: NO_NETWORK,
+  pciDevices: '',
 };
 
 function errorText(err: unknown): string {
@@ -75,6 +78,8 @@ function parsePositiveInt(value: string): number | null {
 export function CreateVMDialog({ open, onOpenChange, onCreated }: CreateVMDialogProps) {
   const { toast } = useToast();
   const queryClient = useQueryClient();
+  // Only admins may pass host devices through; the server answers 403 otherwise.
+  const isAdmin = useRole(isAdminRole) === true;
   const [form, setForm] = useState<FormState>(INITIAL_FORM);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -152,6 +157,7 @@ export function CreateVMDialog({ open, onOpenChange, onCreated }: CreateVMDialog
     // placement; sending a peer node id with it would be a 400.
     const networkId = form.networkId === NO_NETWORK ? '' : form.networkId;
     const nodeId = networkId !== '' ? '' : form.nodeId === AUTO_PLACEMENT ? '' : form.nodeId;
+    const pciDevices = form.pciDevices.split(/[\s,]+/).filter(Boolean);
 
     setSubmitting(true);
     try {
@@ -163,6 +169,7 @@ export function CreateVMDialog({ open, onOpenChange, onCreated }: CreateVMDialog
         ...(form.image ? { image: form.image } : {}),
         ...(nodeId ? { node_id: nodeId } : {}),
         ...(networkId ? { network_id: networkId } : {}),
+        ...(pciDevices.length ? { pci_devices: pciDevices } : {}),
       });
       toast({
         title: 'VM created',
@@ -307,6 +314,24 @@ export function CreateVMDialog({ open, onOpenChange, onCreated }: CreateVMDialog
                 : 'Optional. Attaching a catalog network bridges the primary NIC and forces local placement.'}
             </p>
           </div>
+
+          {isAdmin ? (
+            <div className="space-y-2">
+              <Label htmlFor="create-vm-pci">PCI devices (passthrough)</Label>
+              <Input
+                id="create-vm-pci"
+                aria-describedby="create-vm-pci-help"
+                value={form.pciDevices}
+                onChange={(event) => update('pciDevices', event.target.value)}
+                placeholder="0000:01:00.0, 0000:01:00.1"
+                autoComplete="off"
+              />
+              <p id="create-vm-pci-help" className="text-xs text-muted-foreground">
+                Optional. Bus addresses of host devices handed to the guest; each must be in the hosting
+                node&apos;s NOVACRON_PCI_ALLOWLIST. With automatic placement the guest is built on this node.
+              </p>
+            </div>
+          ) : null}
 
           {error ? (
             <Alert variant="destructive">

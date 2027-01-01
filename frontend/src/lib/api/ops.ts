@@ -79,7 +79,16 @@ export type ClusterLink = {
 export type NodeDetail = {
   node_id: string;
   drain_state: 'active' | 'draining' | 'drained' | string;
+  // Finished job VMs are not counted; running jobs are.
   vm_count: number;
+  jobs_running: number;
+};
+
+export type NodeActivation = {
+  node_id: string;
+  drain_state: string;
+  migrations_cancelled: number;
+  vms_restored: number;
 };
 
 export type DrainResult = {
@@ -90,6 +99,7 @@ export type DrainResult = {
   vms_queued: number;
   vms_unplaced: number;
   vms_duplicating: number;
+  jobs_running: number;
 };
 
 export type WorkUnitLimits = {
@@ -270,6 +280,9 @@ export const opsApi = {
 
   drainNode: (nodeId: string) =>
     request<DrainResult>(`/api/nodes/${encodeURIComponent(nodeId)}/drain`, { method: 'POST' }),
+
+  activateNode: (nodeId: string) =>
+    request<NodeActivation>(`/api/nodes/${encodeURIComponent(nodeId)}/activate`, { method: 'POST' }),
 
   // Work-unit submission runs a native process on the node, so the route
   // requires the trusted-operator opt-in marker (see fabric_jobs.go).

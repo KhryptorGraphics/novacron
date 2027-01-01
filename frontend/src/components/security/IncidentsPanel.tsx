@@ -148,6 +148,10 @@ export function IncidentsPanel() {
                     {incident.user && <span>User: {incident.user}</span>}
                     {incident.sourceIp && <span>IP: {incident.sourceIp}</span>}
                     {incident.target && <span>Target: {incident.target}</span>}
+                    {incident.type && <span>Type: {incident.type}</span>}
+                    {incident.affectedSystems && (
+                      <span>Affected: {incident.affectedSystems.join(', ')}</span>
+                    )}
                   </div>
                 </div>
               ))}

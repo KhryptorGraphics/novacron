@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import {
   CartesianGrid,
@@ -13,21 +13,114 @@ import {
 } from 'recharts';
 
 import { Alert, AlertDescription } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Progress } from '@/components/ui/progress';
-import { getVMMetrics, type VMMetrics } from '@/lib/api/vms';
+import {
+  getVMMetrics,
+  getVMMetricsHistory,
+  type VMMetricsHistory,
+  type VMMetricsRange,
+} from '@/lib/api/vms';
 
-// GET /vms/{id}/metrics answers only the newest sample, so the panel polls and
-// charts the samples observed while this page has been open. Nothing is
-// back-filled: the line starts at the first sample this page saw.
+// The bars show the newest sample (GET /vms/{id}/metrics) and the chart the
+// node's recorded history (GET /vms/{id}/metrics/history); both are polled.
 const DEFAULT_POLL_MS = 30_000;
-const MAX_POINTS = 30;
-
-type Point = { at: string; cpu: number; memory: number };
+const RANGES: VMMetricsRange[] = ['1h', '6h', '24h', '7d'];
 
 function clampPercent(value: number): number {
   if (!Number.isFinite(value)) return 0;
   return Math.min(100, Math.max(0, value));
+}
+
+// Loads now and every pollMs. data stays undefined until the current load
+// first answers.
+function usePolled<T>(load: () => Promise<T>, pollMs: number) {
+  const [data, setData] = useState<T>();
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setData(undefined);
+    setError(null);
+    const run = async () => {
+      try {
+        const next = await load();
+        if (cancelled) return;
+        setData(next);
+        setError(null);
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      }
+    };
+    void run();
+    const timer = setInterval(() => void run(), pollMs);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [load, pollMs]);
+
+  return { data, error };
+}
+
+// One entry per bin, plus an empty one where bins are missing (the guest was off
+// or unsampled) so the lines break there instead of bridging the gap.
+function chartPoints({ points, step_seconds }: VMMetricsHistory) {
+  const data: { time: number; cpu: number | null; memory: number | null }[] = [];
+  for (const point of points) {
+    const time = Date.parse(point.timestamp);
+    const previous = data[data.length - 1];
+    if (previous && time - previous.time > step_seconds * 2500) {
+      data.push({ time: previous.time + step_seconds * 1000, cpu: null, memory: null });
+    }
+    data.push({
+      time,
+      cpu: point.cpu_usage === null ? null : clampPercent(point.cpu_usage),
+      memory: point.memory_usage === null ? null : clampPercent(point.memory_usage),
+    });
+  }
+  return data;
+}
+
+const loading = (
+  <div className="flex items-center text-sm text-muted-foreground">
+    <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
+    Loading metrics…
+  </div>
+);
+
+function HistoryChart({ history, range }: { history: VMMetricsHistory; range: VMMetricsRange }) {
+  if (history.points.length === 0) {
+    return <p className="text-sm text-muted-foreground">No samples were recorded in the last {range}.</p>;
+  }
+  return (
+    <div role="img" aria-label={`CPU and memory usage over the last ${range}`}>
+      <ResponsiveContainer width="100%" height={160}>
+        <LineChart data={chartPoints(history)} margin={{ top: 8, right: 8, bottom: 0, left: -16 }}>
+          <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
+          <XAxis
+            dataKey="time"
+            type="number"
+            domain={['dataMin', 'dataMax']}
+            tickFormatter={(time: number) =>
+              range === '7d'
+                ? new Date(time).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+                : new Date(time).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+            }
+            tick={{ fontSize: 10 }}
+          />
+          <YAxis domain={[0, 100]} tick={{ fontSize: 10 }} unit="%" />
+          <Tooltip
+            labelFormatter={(time) => new Date(Number(time)).toLocaleString()}
+            formatter={(value) => `${Number(value).toFixed(1)}%`}
+          />
+          <Line type="monotone" dataKey="cpu" name="CPU" stroke="#2563eb" dot={{ r: 1 }} isAnimationActive={false} />
+          <Line type="monotone" dataKey="memory" name="Memory" stroke="#16a34a" dot={{ r: 1 }} isAnimationActive={false} />
+        </LineChart>
+      </ResponsiveContainer>
+    </div>
+  );
 }
 
 export type VMMetricsCardProps = {
@@ -36,56 +129,13 @@ export type VMMetricsCardProps = {
 };
 
 export function VMMetricsCard({ vmId, pollMs = DEFAULT_POLL_MS }: VMMetricsCardProps) {
-  const [sample, setSample] = useState<VMMetrics | null>(null);
-  const [history, setHistory] = useState<Point[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [range, setRange] = useState<VMMetricsRange>('1h');
+  const loadLatest = useCallback(() => getVMMetrics(vmId), [vmId]);
+  const loadHistory = useCallback(() => getVMMetricsHistory(vmId, range), [vmId, range]);
+  const latest = usePolled(loadLatest, pollMs);
+  const history = usePolled(loadHistory, pollMs);
 
-  useEffect(() => {
-    if (!vmId) {
-      return undefined;
-    }
-    let cancelled = false;
-    setLoading(true);
-    setSample(null);
-    setHistory([]);
-    setError(null);
-
-    const load = async () => {
-      try {
-        const next = await getVMMetrics(vmId);
-        if (cancelled) return;
-        setSample(next);
-        setError(null);
-        if (next) {
-          setHistory((current) =>
-            [
-              ...current,
-              {
-                at: new Date().toLocaleTimeString(),
-                cpu: clampPercent(next.cpu_usage),
-                memory: clampPercent(next.memory_usage),
-              },
-            ].slice(-MAX_POINTS),
-          );
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    };
-
-    void load();
-    const timer = setInterval(() => void load(), pollMs);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [vmId, pollMs]);
-
+  const sample = latest.data;
   const cpu = sample ? clampPercent(sample.cpu_usage) : 0;
   const memory = sample ? clampPercent(sample.memory_usage) : 0;
 
@@ -94,21 +144,19 @@ export function VMMetricsCard({ vmId, pollMs = DEFAULT_POLL_MS }: VMMetricsCardP
       <CardHeader>
         <CardTitle>Metrics</CardTitle>
         <CardDescription>
-          The newest CPU and memory sample the node recorded for this guest, refreshed every{' '}
-          {Math.round(pollMs / 1000)} seconds while this page is open.
+          CPU and memory use the node recorded for this guest: the newest sample, and its history
+          averaged over the chosen range. Refreshed every {Math.round(pollMs / 1000)} seconds while
+          this page is open.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        {loading ? (
-          <div className="flex items-center text-sm text-muted-foreground">
-            <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
-            Loading metrics…
-          </div>
-        ) : error ? (
+        {latest.error ? (
           <Alert variant="destructive">
-            <AlertDescription>Metrics could not be loaded: {error}</AlertDescription>
+            <AlertDescription>Metrics could not be loaded: {latest.error}</AlertDescription>
           </Alert>
-        ) : !sample ? (
+        ) : sample === undefined ? (
+          loading
+        ) : sample === null ? (
           <p className="text-sm text-muted-foreground">
             No metrics sample has been recorded for this VM yet. The node writes one while the guest runs.
           </p>
@@ -130,24 +178,31 @@ export function VMMetricsCard({ vmId, pollMs = DEFAULT_POLL_MS }: VMMetricsCardP
                 <Progress value={memory} aria-label="Memory usage" />
               </div>
             </div>
-            {history.length >= 2 ? (
-              <div role="img" aria-label="CPU and memory usage observed while this page has been open">
-                <ResponsiveContainer width="100%" height={160}>
-                  <LineChart data={history} margin={{ top: 8, right: 8, bottom: 0, left: -16 }}>
-                    <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
-                    <XAxis dataKey="at" tick={{ fontSize: 10 }} />
-                    <YAxis domain={[0, 100]} tick={{ fontSize: 10 }} unit="%" />
-                    <Tooltip />
-                    <Line type="monotone" dataKey="cpu" name="CPU %" stroke="#2563eb" dot={false} />
-                    <Line type="monotone" dataKey="memory" name="Memory %" stroke="#16a34a" dot={false} />
-                  </LineChart>
-                </ResponsiveContainer>
+            <div className="space-y-2">
+              <div role="group" aria-label="History range" className="flex gap-1">
+                {RANGES.map((value) => (
+                  <Button
+                    key={value}
+                    type="button"
+                    size="sm"
+                    variant={value === range ? 'default' : 'outline'}
+                    aria-pressed={value === range}
+                    onClick={() => setRange(value)}
+                  >
+                    {value}
+                  </Button>
+                ))}
               </div>
-            ) : (
-              <p className="text-xs text-muted-foreground">
-                The chart appears once a second sample is recorded while this page stays open.
-              </p>
-            )}
+              {history.error ? (
+                <Alert variant="destructive">
+                  <AlertDescription>Metrics history could not be loaded: {history.error}</AlertDescription>
+                </Alert>
+              ) : history.data === undefined || history.data.range !== range ? (
+                loading
+              ) : (
+                <HistoryChart history={history.data} range={range} />
+              )}
+            </div>
           </>
         )}
       </CardContent>

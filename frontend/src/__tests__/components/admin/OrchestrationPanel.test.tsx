@@ -138,6 +138,17 @@ const healingTarget = {
   updated_at: '2026-12-01T00:00:00Z',
 };
 
+const placementDecision = {
+  request_id: 'placement-1',
+  vm_id: 'vm-9',
+  selected_node: 'node-1',
+  score: 0.9,
+  confidence: 0.8,
+  explanation: 'best fit for the request',
+  alternatives: [],
+  timestamp: '2026-12-09T12:00:00Z',
+};
+
 const policy = {
   id: 'p-1',
   name: 'Spread across nodes',
@@ -167,7 +178,7 @@ function installFetch(): Call[] {
         start_time: '2026-12-01T00:00:00Z',
         active_policies: 2,
         events_processed: 17,
-        metrics: { scaling_triggered_total: 1 },
+        metrics: { scaling_recommendations_total: 1 },
       });
     }
     if (url.pathname === '/api/orchestration/autoscaling/status') {
@@ -178,8 +189,8 @@ function installFetch(): Call[] {
         predictions_count: 2,
         last_decision_time: '2026-12-09T10:00:00Z',
         model_info: {
-          model_type: 'arima',
-          version: '1.0',
+          model_type: 'linear_trend',
+          version: '1.0.0',
           trained_at: '2026-12-01T00:00:00Z',
           data_points: 120,
           accuracy: 0.82,
@@ -195,7 +206,8 @@ function installFetch(): Call[] {
         healing_attempts: 4,
         successful_healing: 3,
         failed_healing: 1,
-        success_rate: 0.75,
+        // Percent, as the healing controller reports it (0 to 100).
+        success_rate: 75,
         monitoring_interval: 30_000_000_000,
       });
     }
@@ -204,6 +216,17 @@ function installFetch(): Call[] {
         return jsonResponse(body, 201);
       }
       return jsonResponse({ targets: [autoscalingTarget], count: 1 });
+    }
+    if (url.pathname === '/api/orchestration/autoscaling/targets/vm-1/decision') {
+      // No current_scale/target_scale: the server counts no replicas.
+      return jsonResponse({
+        recommendation_only: true,
+        target_id: 'vm-1',
+        decision_time: '2026-12-09T10:00:00Z',
+        action: 'scale_up',
+        reason: 'CPU usage 91.00% exceeds threshold 80.00%',
+        confidence: 0.5,
+      });
     }
     if (url.pathname.startsWith('/api/orchestration/autoscaling/targets/')) {
       return jsonResponse(method === 'PUT' ? body : autoscalingTarget);
@@ -236,6 +259,8 @@ function installFetch(): Call[] {
         consecutive_failures: 0,
         consecutive_success: 4,
         uptime_percentage: 99.5,
+        healthy_checks: 199,
+        total_checks: 200,
       });
     }
     if (url.pathname === '/api/orchestration/policies') {
@@ -248,19 +273,23 @@ function installFetch(): Call[] {
       return jsonResponse(method === 'PUT' ? body : policy);
     }
     if (url.pathname === '/api/orchestration/policies/new/validate') {
+      if (body.name === 'Broken policy') {
+        return jsonResponse({
+          valid: false,
+          errors: [{ field: 'rules[0].name', code: 'required', message: 'Rule name is required' }],
+          warnings: [],
+        });
+      }
       return jsonResponse({ valid: true, errors: [], warnings: [] });
     }
     if (url.pathname === '/api/orchestration/placement') {
-      return jsonResponse({
-        request_id: 'placement-1',
-        vm_id: 'vm-9',
-        selected_node: 'node-1',
-        score: 0.9,
-        confidence: 0.8,
-        explanation: 'best fit for the request',
-        alternatives: [],
-        timestamp: '2026-12-09T12:00:00Z',
-      });
+      return jsonResponse(placementDecision);
+    }
+    if (url.pathname === '/api/orchestration/placement/placement-1') {
+      return jsonResponse(placementDecision);
+    }
+    if (url.pathname.startsWith('/api/orchestration/placement/')) {
+      return jsonResponse({ error: 'Placement decision not found', status: 404 }, 404);
     }
 
     return jsonResponse({ error: `unhandled ${method} ${url.pathname}` }, 500);
@@ -286,6 +315,7 @@ describe('OrchestrationPanel', () => {
     expect(await screen.findByText('Events processed')).toBeInTheDocument();
     expect(screen.getByText('17')).toBeInTheDocument();
     expect(screen.getByText('Active policies')).toBeInTheDocument();
+    expect(screen.getByText('75.0%')).toBeInTheDocument();
     expect(screen.getAllByText('running').length).toBeGreaterThan(0);
 
     expect(await axe(container)).toHaveNoViolations();
@@ -308,7 +338,17 @@ describe('OrchestrationPanel', () => {
     const createCall = calls.find(
       (call) => call.method === 'POST' && call.url === '/api/orchestration/autoscaling/targets',
     );
-    expect(createCall?.body).toMatchObject({ id: 'vm-2', type: 'vm', enabled: true });
+    expect(createCall?.body).toMatchObject({
+      id: 'vm-2',
+      type: 'vm',
+      enabled: true,
+      thresholds: {
+        cpu_scale_up_threshold: 0.8,
+        cpu_scale_down_threshold: 0.2,
+        memory_scale_up_threshold: 0.85,
+        memory_scale_down_threshold: 0.3,
+      },
+    });
   });
 
   it('edits an autoscaling target from its fresh single-target read', async () => {
@@ -334,6 +374,18 @@ describe('OrchestrationPanel', () => {
       id: 'vm-1',
       thresholds: { cpu_scale_up_threshold: 0.9 },
     });
+  });
+
+  it('shows a recommendation without replica counts as a direction only', async () => {
+    render(<OrchestrationPanel />);
+    await openTab('Autoscaling');
+    await screen.findByText('vm-1');
+
+    await userEvent.click(screen.getByRole('button', { name: 'View scaling decision for vm-1' }));
+
+    expect(await screen.findByText('scale_up')).toBeInTheDocument();
+    expect(screen.getByText('direction only: the replica count is not measured')).toBeInTheDocument();
+    expect(screen.queryByText(/recommended replicas/)).not.toBeInTheDocument();
   });
 
   it('heals a target after a confirmation with a reason', async () => {
@@ -371,6 +423,36 @@ describe('OrchestrationPanel', () => {
       vm_spec: { cpu_cores: 2, memory_mb: 2048, storage_gb: 20 },
       strategy: 'balanced',
     });
+
+    // The new decision's id is ready to be looked up.
+    expect(screen.getByLabelText('Request id')).toHaveValue('placement-1');
+    await userEvent.click(screen.getByRole('button', { name: 'Look up' }));
+    expect(await screen.findByText('Stored decision placement-1 for VM vm-9')).toBeInTheDocument();
+    expect(calls.some((call) => call.method === 'GET' && call.url === '/api/orchestration/placement/placement-1')).toBe(true);
+  });
+
+  it('reports a placement id the server does not know', async () => {
+    render(<OrchestrationPanel />);
+    await openTab('Placement');
+
+    await userEvent.type(await screen.findByLabelText('Request id'), 'placement-404');
+    await userEvent.click(screen.getByRole('button', { name: 'Look up' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Placement decision not found');
+    expect(screen.queryByText(/Stored decision/)).not.toBeInTheDocument();
+  });
+
+  it('lists the errors of an invalid policy', async () => {
+    render(<OrchestrationPanel />);
+    await openTab('Policies');
+    await screen.findByText('Spread across nodes');
+
+    await userEvent.click(screen.getByRole('button', { name: /new policy/i }));
+    await userEvent.type(screen.getByLabelText('Name'), 'Broken policy');
+    await userEvent.click(screen.getByRole('button', { name: 'Validate' }));
+
+    expect(await screen.findByText('Policy is invalid')).toBeInTheDocument();
+    expect(screen.getByText('rules[0].name: Rule name is required')).toBeInTheDocument();
   });
 
   it('creates a policy and validates the draft body', async () => {

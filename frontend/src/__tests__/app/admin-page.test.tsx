@@ -80,6 +80,11 @@ jest.mock('@/components/admin/BackupsInventoryPanel', () => ({
   default: () => <div data-testid="backups-panel" />,
 }));
 
+jest.mock('@/components/admin/OrchestrationPanel', () => ({
+  __esModule: true,
+  default: () => <div data-testid="orchestration-panel" />,
+}));
+
 jest.mock('@/components/admin/LogsViewerPanel', () => ({
   __esModule: true,
   default: () => <div data-testid="logs-panel" />,
@@ -168,6 +173,12 @@ describe('AdminPage', () => {
     expect(screen.getByText('Nodes')).toBeInTheDocument();
     expect(screen.getByText('Backups')).toBeInTheDocument();
     expect(screen.getByText('Logs')).toBeInTheDocument();
+    expect(screen.getByText('Orchestration')).toBeInTheDocument();
+    expect(screen.getByTestId('orchestration-panel')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Marketplace' })).toHaveAttribute(
+      'href',
+      '/admin/marketplace',
+    );
     expect(screen.queryByText('Overview')).not.toBeInTheDocument();
     expect(screen.getByTestId('security-dashboard')).toBeInTheDocument();
     expect(screen.getByTestId('role-permission-manager')).toBeInTheDocument();

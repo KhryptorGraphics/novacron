@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import Link from 'next/link';
 import { useQuery } from '@tanstack/react-query';
 import useWebSocket from 'react-use-websocket';
 import {
@@ -13,9 +14,8 @@ import {
   Title,
   Tooltip,
   Legend,
-  ArcElement,
 } from 'chart.js';
-import { Line, Bar, Doughnut } from 'react-chartjs-2';
+import { Line, Bar } from 'react-chartjs-2';
 import { format } from 'date-fns';
 import {
   Card,
@@ -35,14 +35,12 @@ import {
   Clock,
   HardDrive,
   Info,
-  Layers,
   RefreshCw,
   Server,
   Cpu,
   MemoryStick,
   Network,
-  Database,
-  Activity
+  Database
 } from 'lucide-react';
 import { useToast } from '@/components/ui/use-toast';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -69,8 +67,7 @@ ChartJS.register(
   BarElement,
   Title,
   Tooltip,
-  Legend,
-  ArcElement
+  Legend
 );
 
 // Types
@@ -156,17 +153,27 @@ const failureMessage = async (response: Response): Promise<string> => {
   return body || `HTTP ${response.status}`;
 };
 
+// One VM of GET /monitoring/vms.
 export interface VMMetrics {
   vmId: string;
   name: string;
-  cpuUsage: number;
-  memoryUsage: number;
-  diskUsage: number;
-  networkRx: number;
-  networkTx: number;
-  iops: number;
-  status: 'running' | 'stopped' | 'error' | 'unknown';
+  status: string;
+  // Percent; absent when the node has no sample for the VM.
+  cpuUsage?: number | undefined;
+  memoryUsage?: number | undefined;
 }
+
+// One bucket of GET /monitoring/metrics?timeRange=: this node's averages,
+// null where nothing was measured. Network is MiB/s, the rest percent.
+interface MetricPoint {
+  timestamp: string;
+  cpuUsage: number | null;
+  memoryUsage: number | null;
+  diskUsage: number | null;
+  networkUsage: number | null;
+}
+
+type MetricKey = Exclude<keyof MetricPoint, 'timestamp'>;
 
 interface TimeRangeOption {
   label: string;
@@ -182,17 +189,72 @@ const TIME_RANGES: TimeRangeOption[] = [
   { label: 'Last 7 days', value: '7d', seconds: 7 * 24 * 60 * 60 },
 ];
 
+// The largest page GET /monitoring/vms serves.
+const VM_PAGE_SIZE = 1000;
+
+const TIMELINE_BUCKETS = 12;
+
+const TIMELINE_SERIES: { severity: Alert['severity']; label: string; color: string }[] = [
+  { severity: 'critical', label: 'Critical', color: 'rgba(220, 38, 38, 0.8)' },
+  { severity: 'error', label: 'Error', color: 'rgba(234, 88, 12, 0.8)' },
+  { severity: 'warning', label: 'Warning', color: 'rgba(245, 158, 11, 0.8)' },
+  { severity: 'info', label: 'Info', color: 'rgba(59, 130, 246, 0.8)' },
+];
+
 // Helper functions
-const formatBytes = (bytes: number, decimals = 2): string => {
-  if (bytes === 0) return '0 Bytes';
-  
-  const k = 1024;
-  const dm = decimals < 0 ? 0 : decimals;
-  const sizes = ['Bytes', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB'];
-  
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(dm))  } ${  sizes[i]}`;
+
+// Alerts raised in the last rangeSeconds, counted per severity in equal
+// intervals. A "resolved" entry ends an earlier alert, so it is not counted.
+const alertTimeline = (alerts: Alert[], rangeSeconds: number, now: number, timeFormat: string) => {
+  const width = (rangeSeconds * 1000) / TIMELINE_BUCKETS;
+  const start = now - rangeSeconds * 1000;
+  const raised = alerts.filter((a) => a.status !== 'resolved');
+  return {
+    labels: Array.from({ length: TIMELINE_BUCKETS }, (_, i) => format(new Date(start + i * width), timeFormat)),
+    datasets: TIMELINE_SERIES.map(({ severity, label, color }) => {
+      const data = new Array<number>(TIMELINE_BUCKETS).fill(0);
+      for (const alert of raised) {
+        if (alert.severity !== severity) continue;
+        const at = Date.parse(alert.startTime);
+        if (at < start) continue;
+        // The browser clock may run behind the server's: count into "now".
+        const i = Math.min(Math.floor((at - start) / width), TIMELINE_BUCKETS - 1);
+        data[i] = (data[i] ?? 0) + 1;
+      }
+      return { label, data, backgroundColor: color };
+    }),
+  };
+};
+
+// Reads every page of GET /monitoring/vms, so that the counts, the averages
+// and the table cover all VMs. A VM created between two pages shifts the
+// offsets, so rows are keyed by id.
+const fetchMonitoringVMs = async (): Promise<VMMetrics[]> => {
+  const byId = new Map<string, VMMetrics>();
+  let offset = 0;
+  let more = true;
+  while (more) {
+    const response = await fetch(buildApiV1Url(`/monitoring/vms?limit=${VM_PAGE_SIZE}&offset=${offset}`), {
+      headers: authHeaders(),
+    });
+    if (!response.ok) {
+      throw new Error('Failed to fetch VM metrics');
+    }
+    const page = (await response.json()) as { vms: VMMetrics[]; has_more: boolean };
+    for (const vm of page.vms) {
+      // Only running VMs are sampled, so another VM's values are from an
+      // earlier run.
+      byId.set(vm.vmId, vm.status === 'running' ? vm : { vmId: vm.vmId, name: vm.name, status: vm.status });
+    }
+    offset += page.vms.length;
+    more = page.has_more && page.vms.length > 0;
+  }
+  return Array.from(byId.values());
+};
+
+const average = (values: (number | undefined)[]): number | null => {
+  const present = values.filter((v): v is number => typeof v === 'number');
+  return present.length > 0 ? present.reduce((sum, v) => sum + v, 0) / present.length : null;
 };
 
 const formatPercentage = (value: number | null | undefined): string => {
@@ -242,9 +304,8 @@ const MetricCard: React.FC<{
   title: string;
   value: string | number;
   icon: React.ReactNode;
-  change?: number;
   sparklineData?: number[];
-}> = ({ title, value, icon, change, sparklineData }) => {
+}> = ({ title, value, icon, sparklineData }) => {
   return (
     <Card>
       <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
@@ -253,11 +314,6 @@ const MetricCard: React.FC<{
       </CardHeader>
       <CardContent>
         <div className="text-2xl font-bold">{value}</div>
-        {change !== undefined && (
-          <p className={`text-xs ${change >= 0 ? 'text-green-500' : 'text-red-500'}`}>
-            {change > 0 ? '+' : ''}{change}% from last period
-          </p>
-        )}
         {sparklineData && sparklineData.length > 0 && (
           <div className="h-10 mt-2">
             <Line
@@ -359,9 +415,6 @@ const VMMetricsTable: React.FC<{ vms: VMMetrics[] }> = ({ vms }) => {
           <TableHead>Status</TableHead>
           <TableHead>CPU</TableHead>
           <TableHead>Memory</TableHead>
-          <TableHead>Disk</TableHead>
-          <TableHead>Network</TableHead>
-          <TableHead>IOPS</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -373,31 +426,14 @@ const VMMetricsTable: React.FC<{ vms: VMMetrics[] }> = ({ vms }) => {
                 {vm.status}
               </Badge>
             </TableCell>
-            <TableCell>
-              <div className="flex flex-col">
-                <span className="text-sm">{formatPercentage(vm.cpuUsage)}</span>
-                <Progress value={vm.cpuUsage} className="h-1 w-24" />
-              </div>
-            </TableCell>
-            <TableCell>
-              <div className="flex flex-col">
-                <span className="text-sm">{formatPercentage(vm.memoryUsage)}</span>
-                <Progress value={vm.memoryUsage} className="h-1 w-24" />
-              </div>
-            </TableCell>
-            <TableCell>
-              <div className="flex flex-col">
-                <span className="text-sm">{formatPercentage(vm.diskUsage)}</span>
-                <Progress value={vm.diskUsage} className="h-1 w-24" />
-              </div>
-            </TableCell>
-            <TableCell>
-              <div className="text-sm">
-                <span className="block">↑ {formatBytes(vm.networkTx)}/s</span>
-                <span className="block">↓ {formatBytes(vm.networkRx)}/s</span>
-              </div>
-            </TableCell>
-            <TableCell>{vm.iops} IOPS</TableCell>
+            {[vm.cpuUsage, vm.memoryUsage].map((usage, column) => (
+              <TableCell key={column}>
+                <div className="flex flex-col">
+                  <span className="text-sm">{formatPercentage(usage)}</span>
+                  {usage !== undefined && <Progress value={usage} className="h-1 w-24" />}
+                </div>
+              </TableCell>
+            ))}
           </TableRow>
         ))}
       </TableBody>
@@ -412,25 +448,45 @@ const MonitoringDashboard: React.FC = () => {
   const canAcknowledge = useRole(isOperatorRole) === true;
   const [timeRange, setTimeRange] = useState<string>(TIME_RANGES[1].value);
   const [activeTab, setActiveTab] = useState<string>('overview');
+  const rangeSeconds = TIME_RANGES.find((r) => r.value === timeRange)?.seconds ?? 3600;
+  const timeFormat = rangeSeconds > 24 * 60 * 60 ? 'MMM d HH:mm' : 'HH:mm';
   
   // API Queries
   const { 
     data: systemMetrics,
-    isPending: _isLoadingMetrics,
     refetch: refetchMetrics,
   } = useQuery({
-    queryKey: ['systemMetrics', timeRange],
+    queryKey: ['systemMetrics'],
     queryFn: async () => {
-      const rangeSeconds = TIME_RANGES.find(r => r.value === timeRange)?.seconds || 3600;
-      const response = await fetch(buildApiV1Url(`/monitoring/metrics?timeRange=${rangeSeconds}`), {
-        headers: authHeaders(),
-      });
+      const response = await fetch(buildApiV1Url('/monitoring/metrics'), { headers: authHeaders() });
       if (!response.ok) {
         throw new Error('Failed to fetch system metrics');
       }
       return response.json();
     },
     refetchInterval: 30000, // Refetch every 30 seconds
+  });
+
+  // The history is read apart from the current sample: it changes once per
+  // collector interval (30 s), not with every live metrics message.
+  const {
+    data: history,
+    isPending: isLoadingHistory,
+    isError: historyFailed,
+    refetch: refetchHistory,
+  } = useQuery({
+    queryKey: ['metricsHistory', rangeSeconds],
+    queryFn: async (): Promise<MetricPoint[]> => {
+      const response = await fetch(buildApiV1Url(`/monitoring/metrics?timeRange=${rangeSeconds}`), {
+        headers: authHeaders(),
+      });
+      if (!response.ok) {
+        throw new Error('Failed to fetch metric history');
+      }
+      const body = (await response.json()) as { history?: { points?: MetricPoint[] } };
+      return body.history?.points ?? [];
+    },
+    refetchInterval: 30000,
   });
 
   const { 
@@ -456,15 +512,7 @@ const MonitoringDashboard: React.FC = () => {
     refetch: refetchVMs,
   } = useQuery({
     queryKey: ['vms'],
-    queryFn: async () => {
-      const response = await fetch(buildApiV1Url('/monitoring/vms'), { headers: authHeaders() });
-      if (!response.ok) {
-        throw new Error('Failed to fetch VM metrics');
-      }
-      // Paged answer {vms, limit, offset, has_more}: the newest 100 VMs.
-      const body = await response.json();
-      return Array.isArray(body) ? body : Array.isArray(body?.vms) ? body.vms : [];
-    },
+    queryFn: fetchMonitoringVMs,
     refetchInterval: 30000, // Refetch every 30 seconds
   });
 
@@ -551,44 +599,44 @@ const MonitoringDashboard: React.FC = () => {
   };
 
   // Prepare chart data
-  const cpuData = systemMetrics?.cpuTimeseriesData || [];
-  const memoryData = systemMetrics?.memoryTimeseriesData || [];
-  const diskData = systemMetrics?.diskTimeseriesData || [];
-  const networkData = systemMetrics?.networkTimeseriesData || [];
-  
-  const timeLabels = systemMetrics?.timeLabels || 
-    Array(24).fill(0).map((_, i) => format(new Date(Date.now() - (23 - i) * 3600 * 1000), 'HH:mm'));
+  const points = history ?? [];
+  const series = (key: MetricKey) => points.map((point) => point[key]);
+  const sparkline = (key: MetricKey) => series(key).filter((v): v is number => v !== null).slice(-10);
+  const hasHistory = (['cpuUsage', 'memoryUsage', 'diskUsage', 'networkUsage'] as const).some(
+    (key) => sparkline(key).length > 0,
+  );
 
   const chartData = {
-    labels: timeLabels,
+    labels: points.map((point) => format(new Date(point.timestamp), timeFormat)),
     datasets: [
       {
         label: 'CPU Usage (%)',
-        data: cpuData,
+        data: series('cpuUsage'),
         borderColor: 'rgba(75, 192, 192, 1)',
         backgroundColor: 'rgba(75, 192, 192, 0.2)',
         tension: 0.4,
       },
       {
         label: 'Memory Usage (%)',
-        data: memoryData,
+        data: series('memoryUsage'),
         borderColor: 'rgba(153, 102, 255, 1)',
         backgroundColor: 'rgba(153, 102, 255, 0.2)',
         tension: 0.4,
       },
       {
         label: 'Disk Usage (%)',
-        data: diskData,
+        data: series('diskUsage'),
         borderColor: 'rgba(255, 159, 64, 1)',
         backgroundColor: 'rgba(255, 159, 64, 0.2)',
         tension: 0.4,
       },
       {
-        label: 'Network (Mbps)',
-        data: networkData,
+        label: 'Network (MiB/s)',
+        data: series('networkUsage'),
         borderColor: 'rgba(54, 162, 235, 1)',
         backgroundColor: 'rgba(54, 162, 235, 0.2)',
         tension: 0.4,
+        yAxisID: 'network',
       },
     ],
   };
@@ -608,6 +656,14 @@ const MonitoringDashboard: React.FC = () => {
     scales: {
       y: {
         beginAtZero: true,
+        max: 100,
+      },
+      network: {
+        beginAtZero: true,
+        position: 'right' as const,
+        grid: {
+          drawOnChartArea: false,
+        },
       },
     },
   };
@@ -626,23 +682,26 @@ const MonitoringDashboard: React.FC = () => {
 
   // VM statistics
   const vmStats = React.useMemo(() => {
-    if (!vms) return { running: 0, stopped: 0, error: 0, total: 0, avgCpu: 0, avgMemory: 0, avgDisk: 0 };
+    const list = vms ?? [];
+    // A dash until the list has loaded: 0 would claim there are no VMs.
+    const count = (status?: string) => (vms ? list.filter((vm) => !status || vm.status === status).length : '—');
     
-    const running = vms.filter((vm: VMMetrics) => vm.status === 'running').length;
-    const stopped = vms.filter((vm: VMMetrics) => vm.status === 'stopped').length;
-    const error = vms.filter((vm: VMMetrics) => vm.status === 'error').length;
-    const total = vms.length;
-    
-    const avgCpu = vms.reduce((acc: number, vm: VMMetrics) => acc + vm.cpuUsage, 0) / (total || 1);
-    const avgMemory = vms.reduce((acc: number, vm: VMMetrics) => acc + vm.memoryUsage, 0) / (total || 1);
-    const avgDisk = vms.reduce((acc: number, vm: VMMetrics) => acc + vm.diskUsage, 0) / (total || 1);
-    
-    return { running, stopped, error, total, avgCpu, avgMemory, avgDisk };
+    return {
+      running: count('running'),
+      stopped: count('stopped'),
+      error: count('error'),
+      total: count(),
+      avgCpu: average(list.map((vm) => vm.cpuUsage)),
+      avgMemory: average(list.map((vm) => vm.memoryUsage)),
+    };
   }, [vms]);
+
+  const timeline = alertTimeline(alerts ?? [], rangeSeconds, Date.now(), timeFormat);
 
   // Handling refresh
   const handleRefresh = () => {
     refetchMetrics();
+    refetchHistory();
     refetchAlerts();
     refetchVMs();
     toast({
@@ -675,12 +734,11 @@ const MonitoringDashboard: React.FC = () => {
         </div>
       </div>
 
-      <Tabs defaultValue={activeTab} onValueChange={setActiveTab}>
-        <TabsList className="grid w-full grid-cols-4">
+      <Tabs value={activeTab} onValueChange={setActiveTab}>
+        <TabsList className="grid w-full grid-cols-3">
           <TabsTrigger value="overview">Overview</TabsTrigger>
           <TabsTrigger value="vms">Virtual Machines</TabsTrigger>
           <TabsTrigger value="alerts">Alerts</TabsTrigger>
-          <TabsTrigger value="analytics">Analytics</TabsTrigger>
         </TabsList>
         
         {/* Overview Tab */}
@@ -690,29 +748,25 @@ const MonitoringDashboard: React.FC = () => {
               title="System CPU Usage"
               value={formatPercentage(systemMetrics?.currentCpuUsage)}
               icon={<Cpu />}
-              change={systemMetrics?.cpuChangePercentage}
-              sparklineData={cpuData.slice(-10)}
+              sparklineData={sparkline('cpuUsage')}
             />
             <MetricCard
               title="Memory Usage"
               value={formatPercentage(systemMetrics?.currentMemoryUsage)}
               icon={<MemoryStick />}
-              change={systemMetrics?.memoryChangePercentage}
-              sparklineData={memoryData.slice(-10)}
+              sparklineData={sparkline('memoryUsage')}
             />
             <MetricCard
               title="Disk Usage"
               value={formatPercentage(systemMetrics?.currentDiskUsage)}
               icon={<HardDrive />}
-              change={systemMetrics?.diskChangePercentage}
-              sparklineData={diskData.slice(-10)}
+              sparklineData={sparkline('diskUsage')}
             />
             <MetricCard
               title="Network Usage"
-              value={typeof systemMetrics?.currentNetworkUsage === 'number' ? `${Math.round(systemMetrics.currentNetworkUsage)} Mbps` : 'N/A'}
+              value={typeof systemMetrics?.currentNetworkUsage === 'number' ? `${systemMetrics.currentNetworkUsage.toFixed(2)} MiB/s` : 'N/A'}
               icon={<Network />}
-              change={systemMetrics?.networkChangePercentage}
-              sparklineData={networkData.slice(-10)}
+              sparklineData={sparkline('networkUsage')}
             />
           </div>
 
@@ -721,12 +775,22 @@ const MonitoringDashboard: React.FC = () => {
               <CardHeader>
                 <CardTitle>System Metrics Over Time</CardTitle>
                 <CardDescription>
-                  Resource usage trends for the selected time period
+                  This node&apos;s resource usage over the selected time range
                 </CardDescription>
               </CardHeader>
               <CardContent>
                 <div className="h-80">
-                  <Line data={chartData} options={chartOptions} />
+                  {hasHistory ? (
+                    <Line data={chartData} options={chartOptions} />
+                  ) : (
+                    <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
+                      {historyFailed
+                        ? 'Failed to load the metric history.'
+                        : isLoadingHistory
+                          ? 'Loading metric history...'
+                          : 'No samples recorded in this time range.'}
+                    </div>
+                  )}
                 </div>
               </CardContent>
             </Card>
@@ -848,21 +912,14 @@ const MonitoringDashboard: React.FC = () => {
                       <span className="text-sm">CPU</span>
                       <span className="text-sm">{formatPercentage(vmStats.avgCpu)}</span>
                     </div>
-                    <Progress value={vmStats.avgCpu} className="h-2" />
+                    {vmStats.avgCpu !== null && <Progress value={vmStats.avgCpu} className="h-2" />}
                   </div>
                   <div>
                     <div className="flex justify-between mb-1">
                       <span className="text-sm">Memory</span>
                       <span className="text-sm">{formatPercentage(vmStats.avgMemory)}</span>
                     </div>
-                    <Progress value={vmStats.avgMemory} className="h-2" />
-                  </div>
-                  <div>
-                    <div className="flex justify-between mb-1">
-                      <span className="text-sm">Disk</span>
-                      <span className="text-sm">{formatPercentage(vmStats.avgDisk)}</span>
-                    </div>
-                    <Progress value={vmStats.avgDisk} className="h-2" />
+                    {vmStats.avgMemory !== null && <Progress value={vmStats.avgMemory} className="h-2" />}
                   </div>
                 </div>
               </CardContent>
@@ -873,17 +930,17 @@ const MonitoringDashboard: React.FC = () => {
                 <CardDescription>VM management operations</CardDescription>
               </CardHeader>
               <CardContent className="space-y-2">
-                <Button variant="outline" size="sm" className="w-full justify-start">
-                  <Server className="mr-2 h-4 w-4" />
-                  Provision New VM
+                <Button asChild variant="outline" size="sm" className="w-full justify-start">
+                  <Link href="/vms">
+                    <Server className="mr-2 h-4 w-4" />
+                    Provision New VM
+                  </Link>
                 </Button>
-                <Button variant="outline" size="sm" className="w-full justify-start">
-                  <Activity className="mr-2 h-4 w-4" />
-                  System Diagnostics
-                </Button>
-                <Button variant="outline" size="sm" className="w-full justify-start">
-                  <Database className="mr-2 h-4 w-4" />
-                  Storage Management
+                <Button asChild variant="outline" size="sm" className="w-full justify-start">
+                  <Link href="/storage">
+                    <Database className="mr-2 h-4 w-4" />
+                    Storage Management
+                  </Link>
                 </Button>
               </CardContent>
             </Card>
@@ -903,7 +960,9 @@ const MonitoringDashboard: React.FC = () => {
                 <VMMetricsTable vms={vms} />
               ) : (
                 <div className="text-center py-8">
-                  <p className="text-muted-foreground">No virtual machines found.</p>
+                  <p className="text-muted-foreground">
+                    {vms ? 'No virtual machines found.' : 'Failed to load virtual machines.'}
+                  </p>
                 </div>
               )}
             </CardContent>
@@ -962,36 +1021,14 @@ const MonitoringDashboard: React.FC = () => {
             <Card className="col-span-3">
               <CardHeader>
                 <CardTitle>Alert Timeline</CardTitle>
-                <CardDescription>Alert activity over time</CardDescription>
+                <CardDescription>
+                  Alerts raised in the selected time range, among those the server still holds
+                </CardDescription>
               </CardHeader>
               <CardContent>
                 <div className="h-56">
                   <Bar 
-                    data={{
-                      labels: ['6h ago', '5h ago', '4h ago', '3h ago', '2h ago', '1h ago', 'Now'],
-                      datasets: [
-                        {
-                          label: 'Critical',
-                          data: [2, 1, 3, 0, 2, 1, alertStats.critical],
-                          backgroundColor: 'rgba(220, 38, 38, 0.8)',
-                        },
-                        {
-                          label: 'Error',
-                          data: [3, 2, 4, 1, 3, 2, alertStats.error],
-                          backgroundColor: 'rgba(234, 88, 12, 0.8)',
-                        },
-                        {
-                          label: 'Warning',
-                          data: [5, 4, 6, 3, 5, 4, alertStats.warning],
-                          backgroundColor: 'rgba(245, 158, 11, 0.8)',
-                        },
-                        {
-                          label: 'Info',
-                          data: [7, 6, 8, 5, 7, 6, alertStats.info],
-                          backgroundColor: 'rgba(59, 130, 246, 0.8)',
-                        },
-                      ],
-                    }}
+                    data={timeline}
                     options={{
                       responsive: true,
                       maintainAspectRatio: false,
@@ -1038,161 +1075,6 @@ const MonitoringDashboard: React.FC = () => {
               )}
             </CardContent>
           </Card>
-        </TabsContent>
-
-        {/* Analytics Tab */}
-        <TabsContent value="analytics" className="space-y-6">
-          <div className="grid gap-4 grid-cols-1">
-            <Card>
-              <CardHeader>
-                <CardTitle>Resource Usage Analysis</CardTitle>
-                <CardDescription>Pattern analysis and trend detection</CardDescription>
-              </CardHeader>
-              <CardContent>
-                <div className="grid grid-cols-2 gap-8">
-                  <div>
-                    <h4 className="font-medium mb-2">CPU Trend Analysis</h4>
-                    <div className="h-60">
-                      <Line
-                        data={{
-                          labels: timeLabels,
-                          datasets: [
-                            {
-                              label: 'CPU Usage (%)',
-                              data: cpuData,
-                              borderColor: 'rgba(75, 192, 192, 1)',
-                              backgroundColor: 'rgba(75, 192, 192, 0.2)',
-                              tension: 0.4,
-                              fill: true,
-                            },
-                          ],
-                        }}
-                        options={{
-                          responsive: true,
-                          maintainAspectRatio: false,
-                          scales: {
-                            y: {
-                              beginAtZero: true,
-                              max: 100,
-                            },
-                          },
-                        }}
-                      />
-                    </div>
-                    <div className="mt-2">
-                      <p className="text-sm text-muted-foreground">
-                        {systemMetrics?.cpuAnalysis || 'No analysis data available.'}
-                      </p>
-                    </div>
-                  </div>
-                  <div>
-                    <h4 className="font-medium mb-2">Memory Allocation</h4>
-                    <div className="h-60">
-                      {typeof systemMetrics?.memoryInUse === 'number' ||
-                      typeof systemMetrics?.memoryAvailable === 'number' ||
-                      typeof systemMetrics?.memoryReserved === 'number' ||
-                      typeof systemMetrics?.memoryCached === 'number' ? (
-                        <Doughnut
-                          data={{
-                            labels: ['In Use', 'Available', 'Reserved', 'Cached'],
-                            datasets: [
-                              {
-                                data: [
-                                  systemMetrics?.memoryInUse ?? 0,
-                                  systemMetrics?.memoryAvailable ?? 0,
-                                  systemMetrics?.memoryReserved ?? 0,
-                                  systemMetrics?.memoryCached ?? 0,
-                                ],
-                                backgroundColor: [
-                                  'rgba(153, 102, 255, 0.8)',
-                                  'rgba(75, 192, 192, 0.8)',
-                                  'rgba(255, 159, 64, 0.8)',
-                                  'rgba(54, 162, 235, 0.8)',
-                                ],
-                                borderWidth: 1,
-                              },
-                            ],
-                          }}
-                          options={{
-                            responsive: true,
-                            maintainAspectRatio: false,
-                          }}
-                        />
-                      ) : (
-                        <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-                          No memory breakdown data available.
-                        </div>
-                      )}
-                    </div>
-                    <div className="mt-2">
-                      <p className="text-sm text-muted-foreground">
-                        {systemMetrics?.memoryAnalysis || 'No analysis data available.'}
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
-            
-            <Card>
-              <CardHeader>
-                <CardTitle>Predictive Insights</CardTitle>
-                <CardDescription>AI-powered system predictions</CardDescription>
-              </CardHeader>
-              <CardContent>
-                <div className="grid grid-cols-2 gap-8">
-                  <div className="space-y-4">
-                    <div className="p-4 border rounded-lg">
-                      <h4 className="font-medium mb-1 flex items-center">
-                        <Server className="h-4 w-4 mr-2" />
-                        Resource Forecasting
-                      </h4>
-                      <p className="text-sm text-muted-foreground">
-                        Based on current trends, system resources will be sufficient for the next 30 days. 
-                        Consider adding additional storage capacity within 45 days as growth trends indicate 
-                        80% usage by that time.
-                      </p>
-                    </div>
-                    <div className="p-4 border rounded-lg">
-                      <h4 className="font-medium mb-1 flex items-center">
-                        <AlertTriangle className="h-4 w-4 mr-2" />
-                        Anomaly Detection
-                      </h4>
-                      <p className="text-sm text-muted-foreground">
-                        Hypervisor node 2 is showing slight performance degradation patterns compared to 
-                        historical baseline. This may indicate early hardware issues or resource contention.
-                        Scheduled diagnostic recommended.
-                      </p>
-                    </div>
-                  </div>
-                  <div className="space-y-4">
-                    <div className="p-4 border rounded-lg">
-                      <h4 className="font-medium mb-1 flex items-center">
-                        <Activity className="h-4 w-4 mr-2" />
-                        Performance Optimization
-                      </h4>
-                      <p className="text-sm text-muted-foreground">
-                        VM resource rebalancing across nodes could improve overall system performance by 
-                        an estimated 12-15%. Database-heavy VMs on node 3 would benefit from memory 
-                        reallocation from underutilized compute-optimized VMs.
-                      </p>
-                    </div>
-                    <div className="p-4 border rounded-lg">
-                      <h4 className="font-medium mb-1 flex items-center">
-                        <Layers className="h-4 w-4 mr-2" />
-                        Workload Patterns
-                      </h4>
-                      <p className="text-sm text-muted-foreground">
-                        System has identified recurring peak usage patterns every Tuesday and Thursday 
-                        between 2-4 PM UTC. Consider scheduling non-essential maintenance outside these 
-                        windows and potentially allocating additional resources during peaks.
-                      </p>
-                    </div>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
-          </div>
         </TabsContent>
       </Tabs>
     </div>

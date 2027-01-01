@@ -186,6 +186,20 @@ describe('MarketplacePage', () => {
     expect(mockReplace).toHaveBeenCalledWith('/marketplace?q=gpu', { scroll: false });
   });
 
+  it('sends a zero price ceiling, which the server applies', async () => {
+    mockSearch = new URLSearchParams('max_price=0');
+    global.fetch = offersFetch();
+
+    renderPage();
+
+    await waitFor(() =>
+      expect(global.fetch).toHaveBeenCalledWith(
+        'http://localhost:8090/api/marketplace/offers?max_price=0&sort=price&limit=50&offset=0',
+        expect.anything(),
+      ),
+    );
+  });
+
   it('shows the empty state and clears the filters', async () => {
     mockSearch = new URLSearchParams('q=nothing-matches');
     global.fetch = offersFetch();

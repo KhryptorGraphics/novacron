@@ -77,7 +77,15 @@ const offer = {
   status: 'active',
   created_at: '2026-11-01T00:00:00Z',
   updated_at: '2026-11-01T00:00:00Z',
-  node: null,
+  node: {
+    arch: 'amd64',
+    cores: 16,
+    mem_total_mb: 65536,
+    mem_available_mb: 32768,
+    storage_free_gb: 500,
+    reachable: true,
+    drain_state: 'draining',
+  },
   link: null,
   rating_avg: 0,
   rating_count: 0,
@@ -208,6 +216,8 @@ describe('MarketplaceSellPage', () => {
     expect(screen.getByText('$100.00')).toBeInTheDocument();
     expect(screen.getAllByText('$8.80').length).toBeGreaterThanOrEqual(2);
     expect(screen.getByRole('cell', { name: '$1.20' })).toBeInTheDocument();
+    // Browse leaves this offer out while its node drains: say why.
+    expect(screen.getByText('Node in maintenance: not listed')).toBeInTheDocument();
 
     const listed = screen.getByRole('switch', { name: 'List GPU box' });
     expect(listed).toBeChecked();

@@ -6,6 +6,7 @@ import { useToast } from '@/components/ui/use-toast';
 import {
   changeVolumeTier as changeVolumeTierRequest,
   createVolume as createVolumeRequest,
+  deleteVolume as deleteVolumeRequest,
   listVolumes,
   type VolumeRecord,
   type VolumeTier,
@@ -58,7 +59,7 @@ export function useVolumes() {
   }, [refresh]);
 
   const createVolume = useCallback(
-    async (input: { name: string; size: number; tier: VolumeTier; vmId?: string }) => {
+    async (input: { name: string; size: number; tier: VolumeTier }) => {
       setCreating(true);
       setError(null);
 
@@ -93,8 +94,8 @@ export function useVolumes() {
       try {
         await changeVolumeTierRequest(id, tier);
         toast({
-          title: 'Tier updated',
-          description: `Volume ${id} was moved to the ${tier} tier.`,
+          title: 'Tier label updated',
+          description: `Volume ${id} is now labelled ${tier}; its data was not moved.`,
         });
         await refresh();
       } catch (requestError) {
@@ -113,6 +114,16 @@ export function useVolumes() {
     [refresh, toast],
   );
 
+  // Throws on failure, so the confirmation dialog can show why.
+  const deleteVolume = useCallback(
+    async (volume: VolumeRecord) => {
+      await deleteVolumeRequest(volume.id);
+      toast({ title: 'Volume deleted', description: `${volume.name} and its data were removed.` });
+      await refresh();
+    },
+    [refresh, toast],
+  );
+
   return {
     volumes,
     restricted,
@@ -123,5 +134,6 @@ export function useVolumes() {
     refresh,
     createVolume,
     changeVolumeTier,
+    deleteVolume,
   };
 }

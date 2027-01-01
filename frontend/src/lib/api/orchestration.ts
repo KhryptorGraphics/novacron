@@ -57,6 +57,8 @@ export type ModelInfo = {
 
 export type AutoScalerStatus = {
   running: boolean;
+  /** Always true: there is no scaling actuator. */
+  recommendation_only: boolean;
   targets_count: number;
   decisions_count: number;
   predictions_count: number;
@@ -69,18 +71,21 @@ export type AutoScalerStatus = {
 export type ScalingAction = 'scale_up' | 'scale_down' | 'no_action';
 
 export type ScalingDecision = {
+  /** Always true: nothing was scaled. */
+  recommendation_only: boolean;
   target_id: string;
   decision_time: string;
   action: ScalingAction | string;
-  current_scale: number;
-  target_scale: number;
+  /** Replica counts, absent with target_scale when the server counts none. */
+  current_scale?: number;
+  target_scale?: number;
   reason: string;
   confidence: number;
   cooldown_until?: string;
   metadata?: Record<string, unknown>;
 };
 
-export type TrendDirection = 'increasing' | 'decreasing' | 'stable' | 'volatile';
+export type TrendDirection = 'increasing' | 'decreasing' | 'stable';
 
 export type ResourcePrediction = {
   target_id: string;
@@ -88,11 +93,8 @@ export type ResourcePrediction = {
   horizon_minutes: number;
   predicted_cpu: number;
   predicted_memory: number;
-  predicted_load: number;
   confidence: number;
   trend_direction: TrendDirection | string;
-  seasonal_factor: number;
-  anomaly_score: number;
   metadata?: Record<string, unknown>;
 };
 
@@ -196,17 +198,16 @@ export type HealthStatus = {
   last_check_time: string;
   consecutive_failures: number;
   consecutive_success: number;
-  uptime_percentage: number;
+  /** healthy_checks of total_checks; null before the first check. */
+  uptime_percentage: number | null;
+  healthy_checks: number;
+  total_checks: number;
   failure_reason?: string;
   recovery_status?: RecoveryStatus | null;
 };
 
-export type PlacementStrategy =
-  | 'balanced'
-  | 'consolidated'
-  | 'performance'
-  | 'efficiency'
-  | 'cost_optimized';
+/** balanced spreads VMs across nodes, consolidated fills nodes first. */
+export type PlacementStrategy = 'balanced' | 'consolidated';
 
 export type VMSpec = {
   cpu_cores: number;
@@ -216,6 +217,8 @@ export type VMSpec = {
 };
 
 export type PlacementRequest = {
+  /** Lookup key of the stored decision; the server assigns one when omitted. */
+  request_id?: string;
   vm_id: string;
   vm_spec: VMSpec;
   constraints?: Record<string, unknown>[];
@@ -316,6 +319,8 @@ export type PolicyEvaluationResult = {
   confidence: number;
   rule_results: RuleEvaluationResult[];
   explanation: string;
+  /** What could not be evaluated; those parts count as not matched. */
+  errors?: string[];
   evaluated_at: string;
   /** nanoseconds */
   duration: number;
@@ -456,6 +461,26 @@ function healingBody(target: HealingTarget): Record<string, unknown> {
   };
 }
 
+// The server owns created_at/updated_at and cannot decode the empty string a
+// new policy has for them, so they are never sent.
+function policyBody(policy: OrchestrationPolicy): Record<string, unknown> {
+  return {
+    id: policy.id,
+    name: policy.name,
+    description: policy.description,
+    version: policy.version,
+    namespace: policy.namespace,
+    enabled: policy.enabled,
+    priority: policy.priority,
+    selector: policy.selector,
+    rules: policy.rules,
+    created_by: policy.created_by,
+    ...(policy.dsl ? { dsl: policy.dsl } : {}),
+    ...(policy.tags ? { tags: policy.tags } : {}),
+    ...(policy.metadata ? { metadata: policy.metadata } : {}),
+  };
+}
+
 export const orchestrationApi = {
   getStatus: () => request<EngineStatus>(`${base()}/status`),
 
@@ -526,8 +551,8 @@ export const orchestrationApi = {
         method: 'POST',
         body: JSON.stringify(requestBody),
       }),
-    // The server answers 501 until placement decisions are stored; the client
-    // surfaces that message rather than pretending the lookup works.
+    // The decision a placement request stored under this request_id; the server
+    // keeps the newest 1000 in memory and answers 404 for any other id.
     get: (id: string) => request<PlacementDecision>(`${base()}/placement/${encodeId(id)}`),
   },
 
@@ -544,13 +569,13 @@ export const orchestrationApi = {
     create: (policy: OrchestrationPolicy) =>
       request<OrchestrationPolicy>(`${base()}/policies`, {
         method: 'POST',
-        body: JSON.stringify(policy),
+        body: JSON.stringify(policyBody(policy)),
       }),
     get: (id: string) => request<OrchestrationPolicy>(`${base()}/policies/${encodeId(id)}`),
     update: (id: string, policy: OrchestrationPolicy) =>
       request<OrchestrationPolicy>(`${base()}/policies/${encodeId(id)}`, {
         method: 'PUT',
-        body: JSON.stringify(policy),
+        body: JSON.stringify(policyBody(policy)),
       }),
     remove: (id: string) =>
       request<void>(`${base()}/policies/${encodeId(id)}`, { method: 'DELETE' }),
@@ -568,11 +593,12 @@ export const orchestrationApi = {
         },
       ),
     // The server validates the body and ignores the id segment, so an unsaved
-    // policy is validated under the literal `new` id.
+    // policy is validated under the literal `new` id. An invalid policy answers
+    // 200 with valid=false and its errors.
     validate: (id: string, policy: OrchestrationPolicy) =>
       request<PolicyValidationResult>(`${base()}/policies/${encodeId(id || 'new')}/validate`, {
         method: 'POST',
-        body: JSON.stringify(policy),
+        body: JSON.stringify(policyBody(policy)),
       }),
   },
 };

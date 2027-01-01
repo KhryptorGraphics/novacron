@@ -23,10 +23,16 @@ export type CreateNetworkPayload = {
   mtu?: number | undefined;
 };
 
+/**
+ * A VM interface record (GET /api/v1/vms/{vm_id}/interfaces). It is bookkeeping:
+ * it changes nothing in the guest, whose network is chosen when it is created.
+ */
 export type CanonicalVmInterface = {
   id: string;
   vm_id: string;
+  /** Catalog network the record names; null when it names none (any more). */
   network_id?: string | null;
+  bridge_name?: string | null;
   name: string;
   mac_address: string;
   ip_address?: string | null;

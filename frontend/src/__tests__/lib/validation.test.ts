@@ -82,7 +82,6 @@ describe('Validation Functions', () => {
       password: 'SecurePassword123!',
       confirmPassword: 'SecurePassword123!',
       organizationName: 'Test Company',
-      organizationSize: '10-50',
       acceptTerms: true,
     };
 
@@ -130,6 +129,19 @@ describe('Validation Functions', () => {
 
       expect(result.isValid).toBe(false);
       expect(result.errors.join(' ')).toMatch(/terms/i);
+    });
+
+    it('does not require acceptance when there are no terms', () => {
+      const data = { ...validPersonalData, acceptTerms: false };
+
+      expect(validateRegistrationStep(4, data, { requireTerms: false }).isValid).toBe(true);
+    });
+
+    // A personal account's third step is Security: it must not skip the checks.
+    it('validates the password on a personal account\'s third step', () => {
+      const result = validateRegistrationStep(3, { ...validPersonalData, confirmPassword: 'Different123!' });
+
+      expect(result.errors).toContain('Passwords do not match');
     });
 
     it('requires an organization name for organization accounts (step 3)', () => {

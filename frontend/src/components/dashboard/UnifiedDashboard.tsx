@@ -9,6 +9,7 @@ import {
   LogOut,
   HardDrive,
   Network,
+  Receipt,
   Server,
   Settings,
   Shield,
@@ -190,9 +191,10 @@ export default function UnifiedDashboard() {
     { href: '/storage', label: 'Storage', description: 'Use the volume-only GraphQL release surface', icon: HardDrive },
     { href: '/security', label: 'Security', description: 'Review live security posture and compliance', icon: Shield },
     { href: '/users', label: 'Users', description: 'Admin user management on the canonical `/api/admin/users*` surface', icon: Users },
-    { href: '/network', label: 'Network', description: 'Minimal network inventory and VM interface operations', icon: Network },
+    { href: '/network', label: 'Network', description: 'Bridge networks and VM interfaces', icon: Network },
     { href: '/fabric', label: 'Fabric', description: 'Peer fabric: nodes, compute jobs, and admitted transfers', icon: Network },
     { href: '/marketplace', label: 'Marketplace', description: 'Rent capacity from fabric operators or sell your own', icon: Store },
+    { href: '/billing', label: 'Billing', description: 'Metered usage, invoices and payments', icon: Receipt },
     { href: '/analytics', label: 'Analytics', description: 'Current-state operational analytics without fabricated trends', icon: Database },
     { href: '/settings', label: 'Settings', description: 'Account and security preferences only', icon: Settings },
   ];
@@ -323,7 +325,7 @@ export default function UnifiedDashboard() {
           <CardContent className="space-y-3 text-sm text-muted-foreground">
             <p>Historical analytics remain intentionally unavailable until a real analytics backend exists.</p>
             <p>Storage is volume-only on the routed release path.</p>
-            <p>Network management is limited to inventory plus VM interface operations.</p>
+            <p>Networks are host bridges: administrators create and delete them, and VM interfaces attach to them.</p>
             <p>Settings are narrowed to account and security preferences instead of global system configuration.</p>
           </CardContent>
         </Card>

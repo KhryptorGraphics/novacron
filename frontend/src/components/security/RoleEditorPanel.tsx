@@ -20,11 +20,10 @@ import { Label } from '@/components/ui/label';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { useToast } from '@/components/ui/use-toast';
 import { useRbacCatalog } from '@/hooks/useSecurity';
-import { securityAPI, type SecurityRoleDefinition } from '@/lib/api/security';
+import { ROLE_PERMISSIONS_NOTE, securityAPI, type SecurityRoleDefinition } from '@/lib/api/security';
 
-// Seeded roles back the users.role column and the server's role gates. The
-// canonical API allows deleting any role, but deleting one of these would
-// strand every user assigned to it, so the editor refuses.
+// Seeded roles the server's role gates name. The server refuses to delete them
+// (and any role still assigned to a user).
 const BUILTIN_ROLE_IDS: Record<string, true> = {
   viewer: true,
   readonly: true,
@@ -187,6 +186,8 @@ export function RoleEditorPanel() {
             <CardTitle>Roles</CardTitle>
             <CardDescription>
               Create, edit and delete the role catalog. Built-in roles back the server&apos;s role gates and cannot be deleted.
+              {' '}
+              {ROLE_PERMISSIONS_NOTE}
             </CardDescription>
           </div>
           <Button onClick={openCreate}>
@@ -404,7 +405,7 @@ export function RoleEditorPanel() {
             <DialogTitle>Delete role</DialogTitle>
             <DialogDescription>
               {deleteTarget
-                ? `Delete role ${deleteTarget.name} (${deleteTarget.id})? Users assigned to it would lose its permissions.`
+                ? `Delete role ${deleteTarget.name} (${deleteTarget.id})? A role still assigned to a user cannot be deleted.`
                 : ''}
             </DialogDescription>
           </DialogHeader>

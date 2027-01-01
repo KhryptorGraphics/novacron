@@ -25,9 +25,13 @@ jest.mock('recharts', () => {
 });
 
 let mockLastMessage: { data: string } | null = null;
+let mockSocketProtocols: unknown;
 jest.mock('react-use-websocket', () => ({
   __esModule: true,
-  default: () => ({ lastMessage: mockLastMessage }),
+  default: (_url: string, options: { protocols?: string[] }) => {
+    mockSocketProtocols = options.protocols;
+    return { lastMessage: mockLastMessage };
+  },
 }));
 
 jest.mock('@/components/ui/dialog', () => ({
@@ -73,6 +77,8 @@ const incidentFixture = {
   createdAt: '2026-12-04T09:00:00Z',
   source: 'security_incident',
   user: 'admin',
+  type: 'intrusion',
+  affectedSystems: ['node-a', 'api-server'],
 };
 
 const roleFixtures = [
@@ -97,15 +103,15 @@ const auditEventFixture = {
   details: 'created VM web-1',
 };
 
+// The server's finding shape (backend/api/security/types.go).
 const scanFindingFixture = {
-  id: 'CVE-2026-0001',
-  cve: 'CVE-2026-0001',
-  title: 'Outdated TLS library',
+  id: 'finding-1',
+  category: 'secrets',
   severity: 'high',
-  component: 'libssl',
-  description: 'The TLS library is older than the fixed release.',
-  remediation: 'Upgrade libssl.',
-  exploitable: true,
+  target: '/srv/app/.env',
+  title: 'Sensitive configuration file detected',
+  description: 'A file name that commonly stores secrets.',
+  recommendation: 'Move secrets into a managed secret store.',
 };
 
 // Radix Select needs the pointer-capture API that jsdom does not implement.
@@ -196,7 +202,7 @@ function defaultServer(calls: ServerCall[]) {
       return jsonResponse({ threats: [] });
     }
     if (url.endsWith('/api/security/vulnerabilities')) {
-      return jsonResponse({ summary: {} });
+      return jsonResponse({ summary: {}, scans: [] });
     }
     if (url.endsWith('/api/security/compliance')) {
       return jsonResponse({
@@ -227,6 +233,8 @@ describe('SecurityComplianceDashboard', () => {
     expect(screen.getByText('Security Posture')).toBeInTheDocument();
     expect(screen.getByText(/Derived from 0 vulnerability findings and 0 active threats\./)).toBeInTheDocument();
     expect(screen.queryByText(/\+5% from last week/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Blocked$/)).not.toBeInTheDocument();
+    expect(screen.queryByText('Some actions are unavailable')).not.toBeInTheDocument();
     await expectNoA11yViolations(container);
   });
 
@@ -290,6 +298,8 @@ describe('SecurityComplianceDashboard', () => {
 
     expect(await screen.findByText('blocked-ssh')).toBeInTheDocument();
     expect(screen.getByText('Blocked an SSH brute-force burst')).toBeInTheDocument();
+    // The server authenticates the socket from the subprotocol list.
+    expect(mockSocketProtocols).toEqual(['bearer', 'test-token']);
   });
 
   it('lists incidents and records a manual incident', async () => {
@@ -300,6 +310,8 @@ describe('SecurityComplianceDashboard', () => {
     await user.click(screen.getByRole('tab', { name: 'Incidents' }));
 
     expect(await screen.findByText('Suspicious login burst')).toBeInTheDocument();
+    expect(screen.getByText('Type: intrusion')).toBeInTheDocument();
+    expect(screen.getByText('Affected: node-a, api-server')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'New Incident' }));
     await user.type(screen.getByLabelText('Title'), 'Manual escalation');
@@ -319,17 +331,60 @@ describe('SecurityComplianceDashboard', () => {
     });
   });
 
-  it('reads the started scan result back and renders its findings', async () => {
+  it('scans the entered path with a type the server implements and stays on the tab', async () => {
     const user = userEvent.setup();
+    // Answer after a macrotask, as a network does, so React renders each
+    // request's pending state.
+    const server = defaultServer(calls);
+    global.fetch = jest.fn(
+      (input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((resolve) => {
+          const response = server(String(input), init);
+          setTimeout(() => resolve(response), 5);
+        }),
+    ) as unknown as typeof fetch;
     render(<SecurityComplianceDashboard />);
 
     await screen.findByRole('heading', { name: 'Security & Compliance' });
+    expect(screen.queryByRole('button', { name: 'Run Now' })).not.toBeInTheDocument();
     await user.click(screen.getByRole('tab', { name: 'Vulnerabilities' }));
-    await user.click(await screen.findByRole('button', { name: 'Network Scan' }));
+    const secrets = await screen.findByRole('button', { name: 'Secrets Scan' });
+    expect(secrets).toBeDisabled();
+
+    await user.type(screen.getByLabelText('Path on the API server'), '/srv/app');
+    await user.click(secrets);
 
     expect(await screen.findByText('Scan scan-1')).toBeInTheDocument();
-    expect(await screen.findByText('Outdated TLS library')).toBeInTheDocument();
-    expect(screen.getByText(/Component: libssl/)).toBeInTheDocument();
+    expect(await screen.findByText('Sensitive configuration file detected')).toBeInTheDocument();
+    expect(screen.getByText(/Component: \/srv\/app\/\.env/)).toBeInTheDocument();
+    expect(screen.getByText(/Recommendation: Move secrets/)).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Vulnerabilities' })).toHaveAttribute('aria-selected', 'true');
+    const post = calls.find((call) => call.url.endsWith('/api/security/scan') && call.init?.method === 'POST');
+    expect(JSON.parse(String(post?.init?.body))).toEqual({ targets: ['/srv/app'], scan_types: ['secrets'] });
+  });
+
+  it('shows an acknowledged event as acknowledged and does not offer to acknowledge it again', async () => {
+    const user = userEvent.setup();
+    const server = defaultServer(calls);
+    global.fetch = jest.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      return Promise.resolve(
+        url.includes('/api/security/events?')
+          ? jsonResponse({
+              events: [{ ...deniedEventFixture, acknowledged: true, acknowledged_by: 'admin-7' }],
+              total: 1,
+            })
+          : server(url, init),
+      );
+    }) as unknown as typeof fetch;
+    render(<SecurityComplianceDashboard />);
+
+    await screen.findByRole('heading', { name: 'Security & Compliance' });
+    await user.click(screen.getByRole('tab', { name: 'Security Events' }));
+    await user.click(await screen.findByRole('button', { name: 'View event permission denied' }));
+
+    expect(screen.getByRole('button', { name: 'Acknowledged' })).toBeDisabled();
+    expect(screen.getByText('admin-7')).toBeInTheDocument();
   });
 
   it('renders the live audit trail with statistics and a working search', async () => {

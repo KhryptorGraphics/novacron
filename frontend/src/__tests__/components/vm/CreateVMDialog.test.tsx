@@ -77,6 +77,41 @@ function renderDialog(onOpenChange = jest.fn()) {
 describe('CreateVMDialog', () => {
   afterEach(() => {
     jest.restoreAllMocks();
+    window.localStorage.clear();
+  });
+
+  it('lets an admin pass PCI devices through', async () => {
+    window.localStorage.setItem('authUser', JSON.stringify({ id: 'u1', email: 'a@test.local', role: 'admin' }));
+    const calls = mockFetch((call) => {
+      if (call.url === '/api/cluster/nodes') return respond(200, { nodes: [] });
+      if (call.url === '/api/v1/networks') return respond(200, []);
+      return respond(201, { id: 'vm-1', name: 'gpu-01', state: 'stopped' });
+    });
+    const onOpenChange = jest.fn();
+    const { container } = renderDialog(onOpenChange);
+
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'gpu-01' } });
+    fireEvent.change(await screen.findByLabelText('PCI devices (passthrough)'), {
+      target: { value: '0000:01:00.0, 0000:01:00.1' },
+    });
+    expect(await axe(container)).toHaveNoViolations();
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }));
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    const post = calls.find((call) => call.method === 'POST');
+    expect(JSON.parse(post?.body ?? '{}').pci_devices).toEqual(['0000:01:00.0', '0000:01:00.1']);
+  });
+
+  it('hides PCI passthrough from operators', async () => {
+    window.localStorage.setItem('authUser', JSON.stringify({ id: 'u2', email: 'o@test.local', role: 'operator' }));
+    mockFetch((call) => {
+      if (call.url === '/api/cluster/nodes') return respond(200, { nodes: [] });
+      return respond(200, []);
+    });
+    renderDialog();
+
+    await screen.findByRole('button', { name: 'Create' });
+    expect(screen.queryByLabelText('PCI devices (passthrough)')).not.toBeInTheDocument();
   });
 
   it('posts the form and closes on success, without axe violations', async () => {

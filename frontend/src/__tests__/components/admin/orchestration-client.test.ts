@@ -303,7 +303,19 @@ describe('orchestrationApi', () => {
     ]);
     expect(calls[5].body).toEqual(context);
     expect(calls[6].body).toEqual(context);
-    expect(calls[7].body).toEqual(policy);
+    // Timestamps are the server's: never sent.
+    const { created_at: _created, updated_at: _updated, ...sent } = policy;
+    expect(calls[1].body).toEqual(sent);
+    expect(calls[7].body).toEqual(sent);
+  });
+
+  it('sends a new policy without the empty timestamps the server rejects', async () => {
+    const calls = installFetch(() => jsonResponse({ valid: true }));
+
+    await orchestrationApi.policies.validate('new', { ...policy, id: '', created_at: '', updated_at: '' });
+
+    expect(calls[0].body).not.toHaveProperty('created_at');
+    expect(calls[0].body).not.toHaveProperty('updated_at');
   });
 
   it('surfaces the server error message and details', async () => {
@@ -316,10 +328,10 @@ describe('orchestrationApi', () => {
     );
   });
 
-  it('surfaces the not-implemented placement lookup message', async () => {
-    installFetch(() => jsonResponse({ error: 'Not implemented' }, 501));
+  it('surfaces an unknown placement id', async () => {
+    installFetch(() => jsonResponse({ error: 'Placement decision not found' }, 404));
 
-    await expect(orchestrationApi.placement.get('placement-1')).rejects.toThrow('Not implemented');
+    await expect(orchestrationApi.placement.get('placement-1')).rejects.toThrow('Placement decision not found');
   });
 
   it('resolves DELETE with no body', async () => {

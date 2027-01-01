@@ -128,6 +128,85 @@ describe('securityAPI auth token handling', () => {
     });
   });
 
+  it('reports why the server refused a scan', async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: false,
+      status: 400,
+      text: async () => 'scan target is not accessible: stat /nope: no such file or directory\n',
+    });
+
+    await expect(securityAPI.startVulnerabilityScan('/nope', 'secrets')).rejects.toThrow(
+      'scan target is not accessible: stat /nope: no such file or directory',
+    );
+  });
+
+  it('lists the scans the server recorded, with their own targets, types and status', async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        scans: [
+          {
+            scan_id: 'scan-2',
+            status: 'failed',
+            targets: ['/srv/app'],
+            scan_types: ['filesystem'],
+            started_at: '2026-12-04T09:00:00Z',
+            completed_at: '2026-12-04T09:00:01Z',
+            error: 'failed to access target',
+          },
+        ],
+        vulnerabilities: [],
+        summary: {},
+        last_scan: null,
+      }),
+    });
+
+    await expect(securityAPI.getVulnerabilityScans()).resolves.toEqual([
+      {
+        id: 'scan-2',
+        targets: ['/srv/app'],
+        scanTypes: ['filesystem'],
+        status: 'failed',
+        startTime: '2026-12-04T09:00:00Z',
+        endTime: '2026-12-04T09:00:01Z',
+        error: 'failed to access target',
+        vulnerabilities: { critical: 0, high: 0, medium: 0, low: 0, info: 0 },
+        findings: [],
+      },
+    ]);
+  });
+
+  it('keeps the compliance description and score the server sends', async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        last_updated: '2026-12-04T09:00:00Z',
+        frameworks: [
+          {
+            id: 'access-control',
+            name: 'Access Control',
+            status: 'partially_compliant',
+            score: 84,
+            description: '2 denied and 0 failed privileged actions were observed in the audit trail.',
+          },
+        ],
+      }),
+    });
+
+    await expect(securityAPI.getComplianceRequirements()).resolves.toEqual([
+      {
+        id: 'access-control',
+        name: 'Access Control',
+        status: 'partial',
+        score: 84,
+        description: '2 denied and 0 failed privileged actions were observed in the audit trail.',
+        lastChecked: '2026-12-04T09:00:00Z',
+      },
+    ]);
+  });
+
   it('deletes a role through the live RBAC route and accepts the empty reply', async () => {
     window.localStorage.setItem('novacron_token', 'canonical-token');
     mockFetch.mockResolvedValueOnce({ ok: true, status: 204 });

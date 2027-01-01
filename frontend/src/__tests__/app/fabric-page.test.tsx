@@ -130,7 +130,15 @@ function mockFabricFetch() {
       return jsonResponse({
         ...transferFixtures[0],
         transfer_id: transferMatch[1],
-        decision_inputs: { link_bps: 1048576, sample_ratio: 0.05, threshold: 65536 },
+        decision_inputs: {
+          link_bps: 100e6,
+          link_measured: true,
+          sample_ratio: 2.05,
+          sample_bytes: 1048576,
+          threshold_bps: 500e6,
+          threshold_ratio: 1.3,
+          reason: 'link 100.0 Mbps below 500 Mbps and sample compresses 2.05x — zstd multifd',
+        },
       });
     }
 
@@ -284,6 +292,20 @@ describe('FabricPage', () => {
         expect.objectContaining({ method: 'POST' }),
       );
     });
+  });
+
+  it('shows the decision inputs the server sends, rates in bits per second', async () => {
+    mockFabricFetch();
+    const user = userEvent.setup();
+    render(<FabricPage />);
+
+    await user.click(await screen.findByRole('button', { name: 'tr-1' }));
+
+    const value = (label: string) => screen.getByText(label).nextElementSibling;
+    expect(await screen.findByText('threshold_bps')).toBeInTheDocument();
+    expect(value('link_bps')).toHaveTextContent('100.0 Mbps');
+    expect(value('threshold_bps')).toHaveTextContent('500.0 Mbps');
+    expect(value('threshold_ratio')).toHaveTextContent('1.3');
   });
 
   it('has no detectable accessibility violations', async () => {

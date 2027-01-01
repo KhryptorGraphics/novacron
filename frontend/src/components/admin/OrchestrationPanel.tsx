@@ -374,7 +374,9 @@ function OverviewSection({ onNavigate }: { onNavigate: (section: string) => void
               <Cpu className="h-4 w-4" aria-hidden="true" />
               Autoscaler
             </CardTitle>
-            <CardDescription>Monitoring and ARIMA prediction loop.</CardDescription>
+            <CardDescription>
+              Scaling recommendations from a linear trend of host usage. Nothing is scaled.
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
             {autoscaling ? (
@@ -406,9 +408,9 @@ function OverviewSection({ onNavigate }: { onNavigate: (section: string) => void
                   </div>
                 </dl>
                 <p className="text-xs text-muted-foreground">
-                  Model {autoscaling.model_info?.model_type || 'unknown'}{' '}
-                  {autoscaling.model_info?.version} · accuracy{' '}
-                  {formatPercent(autoscaling.model_info?.accuracy, 1)}
+                  {autoscaling.model_info?.data_points
+                    ? `Model ${autoscaling.model_info.model_type} over ${autoscaling.model_info.data_points} samples · fit ${formatPercent(autoscaling.model_info.accuracy, 1)}`
+                    : 'Model not trained yet: it needs 10 samples over 5 minutes.'}
                 </p>
               </>
             ) : (
@@ -454,7 +456,8 @@ function OverviewSection({ onNavigate }: { onNavigate: (section: string) => void
                   </div>
                   <div>
                     <dt className="text-muted-foreground">Success rate</dt>
-                    <dd className="font-medium">{formatPercent(healing.success_rate, 1)}</dd>
+                    {/* success_rate is already 0 to 100 */}
+                    <dd className="font-medium">{formatPercent(healing.success_rate / 100, 1)}</dd>
                   </div>
                 </dl>
               </>
@@ -490,14 +493,17 @@ type AutoScalingFormState = {
   predictionWeight: string;
 };
 
+// Utilisation fractions (0 to 1), the unit the autoscaler compares metrics in.
+const DEFAULT_THRESHOLDS = { cpuUp: 0.8, cpuDown: 0.2, memUp: 0.85, memDown: 0.3 };
+
 const EMPTY_AUTOSCALING_FORM: AutoScalingFormState = {
   id: '',
   type: 'vm',
   enabled: true,
-  cpuUp: '80',
-  cpuDown: '20',
-  memUp: '85',
-  memDown: '30',
+  cpuUp: String(DEFAULT_THRESHOLDS.cpuUp),
+  cpuDown: String(DEFAULT_THRESHOLDS.cpuDown),
+  memUp: String(DEFAULT_THRESHOLDS.memUp),
+  memDown: String(DEFAULT_THRESHOLDS.memDown),
   minReplicas: '1',
   maxReplicas: '10',
   cooldownSeconds: '300',
@@ -510,10 +516,10 @@ function targetToForm(target: AutoScalerTarget): AutoScalingFormState {
     id: target.id,
     type: target.type,
     enabled: target.enabled,
-    cpuUp: String(thresholds?.cpu_scale_up_threshold ?? 80),
-    cpuDown: String(thresholds?.cpu_scale_down_threshold ?? 20),
-    memUp: String(thresholds?.memory_scale_up_threshold ?? 85),
-    memDown: String(thresholds?.memory_scale_down_threshold ?? 30),
+    cpuUp: String(thresholds?.cpu_scale_up_threshold ?? DEFAULT_THRESHOLDS.cpuUp),
+    cpuDown: String(thresholds?.cpu_scale_down_threshold ?? DEFAULT_THRESHOLDS.cpuDown),
+    memUp: String(thresholds?.memory_scale_up_threshold ?? DEFAULT_THRESHOLDS.memUp),
+    memDown: String(thresholds?.memory_scale_down_threshold ?? DEFAULT_THRESHOLDS.memDown),
     minReplicas: String(thresholds?.min_replicas ?? 1),
     maxReplicas: String(thresholds?.max_replicas ?? 10),
     cooldownSeconds: String(Math.round(durationToSeconds(thresholds?.cooldown_period ?? 0)) || 300),
@@ -532,10 +538,10 @@ function formToTarget(form: AutoScalingFormState): AutoScalerTarget {
     type: form.type,
     enabled: form.enabled,
     thresholds: {
-      cpu_scale_up_threshold: parseNumber(form.cpuUp, 80),
-      cpu_scale_down_threshold: parseNumber(form.cpuDown, 20),
-      memory_scale_up_threshold: parseNumber(form.memUp, 85),
-      memory_scale_down_threshold: parseNumber(form.memDown, 30),
+      cpu_scale_up_threshold: parseNumber(form.cpuUp, DEFAULT_THRESHOLDS.cpuUp),
+      cpu_scale_down_threshold: parseNumber(form.cpuDown, DEFAULT_THRESHOLDS.cpuDown),
+      memory_scale_up_threshold: parseNumber(form.memUp, DEFAULT_THRESHOLDS.memUp),
+      memory_scale_down_threshold: parseNumber(form.memDown, DEFAULT_THRESHOLDS.memDown),
       min_replicas: parseInteger(form.minReplicas, 1),
       max_replicas: parseInteger(form.maxReplicas, 10),
       cooldown_period: secondsToDuration(parseNumber(form.cooldownSeconds, 300)),
@@ -635,8 +641,9 @@ function AutoScalingTargetDialog({
         <DialogHeader>
           <DialogTitle>{targetId ? 'Edit autoscaling target' : 'New autoscaling target'}</DialogTitle>
           <DialogDescription>
-            Thresholds are fractions of capacity (0 to 1 for CPU and memory use). The cooldown is
-            entered in seconds.
+            CPU and memory thresholds are utilisation fractions from 0 to 1 (0.8 is 80%). The
+            cooldown is entered in seconds. Replica bounds apply only when a replica count is
+            measured, and this server measures none.
           </DialogDescription>
         </DialogHeader>
 
@@ -840,8 +847,11 @@ function ScalingDecisionDialog({
     <Dialog open={Boolean(targetId)} onOpenChange={(next) => (next ? undefined : onClose())}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Scaling decision for {targetId}</DialogTitle>
-          <DialogDescription>The most recent decision recorded for this target.</DialogDescription>
+          <DialogTitle>Scaling recommendation for {targetId}</DialogTitle>
+          <DialogDescription>
+            Computed now from the usage of the host the autoscaler runs on. Nothing is scaled: there
+            is no actuator.
+          </DialogDescription>
         </DialogHeader>
         {loading ? <Skeleton className="h-32 w-full" /> : null}
         {error ? <ErrorAlert message={error} /> : null}
@@ -860,7 +870,9 @@ function ScalingDecisionDialog({
                 {decision.action}
               </Badge>
               <span className="text-sm">
-                {decision.current_scale} to {decision.target_scale} replicas
+                {decision.current_scale
+                  ? `recommended replicas: ${decision.current_scale} to ${decision.target_scale}`
+                  : 'direction only: the replica count is not measured'}
               </span>
             </div>
             <p className="text-sm">{decision.reason}</p>
@@ -928,7 +940,8 @@ function PredictionDialog({ targetId, onClose }: { targetId: string | null; onCl
         <DialogHeader>
           <DialogTitle>Prediction for {targetId}</DialogTitle>
           <DialogDescription>
-            The autoscaler forecasts CPU, memory and load over the requested horizon.
+            A linear trend of the CPU and memory use of the host the autoscaler runs on, extended over
+            the horizon. It needs 10 samples over 5 minutes.
           </DialogDescription>
         </DialogHeader>
         <div className="flex items-end gap-2">
@@ -970,20 +983,8 @@ function PredictionDialog({ targetId, onClose }: { targetId: string | null; onCl
                 <dd>{formatPercent(prediction.predicted_memory, 1)}</dd>
               </div>
               <div>
-                <dt className="text-muted-foreground">Predicted load</dt>
-                <dd>{formatDecimal(prediction.predicted_load)}</dd>
-              </div>
-              <div>
                 <dt className="text-muted-foreground">Confidence</dt>
                 <dd>{formatPercent(prediction.confidence, 1)}</dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">Seasonal factor</dt>
-                <dd>{formatDecimal(prediction.seasonal_factor)}</dd>
-              </div>
-              <div>
-                <dt className="text-muted-foreground">Anomaly score</dt>
-                <dd>{formatDecimal(prediction.anomaly_score)}</dd>
               </div>
             </dl>
             {prediction.metadata ? <JsonBlock value={prediction.metadata} /> : null}
@@ -1050,7 +1051,8 @@ function AutoscalingSection() {
           <CardHeader>
             <CardTitle className="text-base">Autoscaler status</CardTitle>
             <CardDescription>
-              Decisions are made from the host metrics the autoscaler samples every 30 seconds.
+              Recommendations come from the CPU and memory use of the host the autoscaler runs on,
+              sampled every 30 seconds. There is no scaling actuator.
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -1086,12 +1088,16 @@ function AutoscalingSection() {
               <div>
                 <dt className="text-muted-foreground">Model</dt>
                 <dd className="font-medium">
-                  {status.model_info?.model_type || 'unknown'} {status.model_info?.version}
+                  {status.model_info?.data_points ? status.model_info.model_type : 'not trained yet'}
                 </dd>
               </div>
               <div>
-                <dt className="text-muted-foreground">Accuracy</dt>
-                <dd className="font-medium">{formatPercent(status.model_info?.accuracy, 1)}</dd>
+                <dt className="text-muted-foreground">Fit quality</dt>
+                <dd className="font-medium">
+                  {status.model_info?.data_points
+                    ? formatPercent(status.model_info.accuracy, 1)
+                    : '—'}
+                </dd>
               </div>
             </dl>
           </CardContent>
@@ -1103,7 +1109,8 @@ function AutoscalingSection() {
           <div>
             <CardTitle className="text-base">Targets</CardTitle>
             <CardDescription>
-              Only registered targets are evaluated; nothing is scaled without one.
+              Only registered targets are evaluated. A recommendation raises an alert; nothing is
+              scaled.
             </CardDescription>
           </div>
           <div className="flex gap-2">
@@ -1123,7 +1130,7 @@ function AutoscalingSection() {
             <EmptyState
               icon={<Cpu className="h-8 w-8" aria-hidden="true" />}
               title="No autoscaling targets"
-              description="Add a VM, node or cluster target to let the autoscaler act on it."
+              description="Add a VM, node or cluster target to get scaling recommendations for it."
               action={
                 <Button size="sm" onClick={openCreate}>
                   <Plus className="mr-1 h-4 w-4" aria-hidden="true" />
@@ -1665,7 +1672,11 @@ function HealthDialog({ targetId, onClose }: { targetId: string | null; onClose:
               </div>
               <div>
                 <dt className="text-muted-foreground">Uptime</dt>
-                <dd>{formatDecimal(health.uptime_percentage, 1)}%</dd>
+                <dd>
+                  {typeof health.uptime_percentage === 'number'
+                    ? `${formatDecimal(health.uptime_percentage, 1)}% (${health.healthy_checks} of ${health.total_checks} checks)`
+                    : 'no checks yet'}
+                </dd>
               </div>
               <div>
                 <dt className="text-muted-foreground">Consecutive failures</dt>
@@ -1976,7 +1987,7 @@ function HealingSection() {
               </div>
               <div>
                 <dt className="text-muted-foreground">Success rate</dt>
-                <dd className="font-medium">{formatPercent(status.success_rate, 1)}</dd>
+                <dd className="font-medium">{formatPercent(status.success_rate / 100, 1)}</dd>
               </div>
             </dl>
           </CardContent>
@@ -2158,7 +2169,10 @@ function HealingSection() {
 // ---------------------------------------------------------------------------
 // Placement
 
-const PLACEMENT_STRATEGIES = ['balanced', 'consolidated', 'performance', 'efficiency', 'cost_optimized'];
+const PLACEMENT_STRATEGIES = [
+  { value: 'balanced', label: 'balanced: the node with the most room' },
+  { value: 'consolidated', label: 'consolidated: fill nodes first' },
+];
 
 function parseJsonArray(value: string, label: string): Record<string, unknown>[] | undefined {
   const trimmed = value.trim();
@@ -2175,6 +2189,44 @@ function parseJsonArray(value: string, label: string): Record<string, unknown>[]
     throw new Error(`${label} must be a JSON array.`);
   }
   return parsed as Record<string, unknown>[];
+}
+
+function PlacementDecisionDetails({ decision }: { decision: PlacementDecision }) {
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-3">
+        <Badge variant="success">{decision.selected_node}</Badge>
+        <span className="text-sm text-muted-foreground">
+          score {formatDecimal(decision.score)} · confidence {formatPercent(decision.confidence, 1)}
+        </span>
+      </div>
+      <p className="text-sm">{decision.explanation}</p>
+      {decision.alternatives?.length > 0 ? (
+        <Table>
+          <TableCaption className="sr-only">Alternative nodes</TableCaption>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Node</TableHead>
+              <TableHead>Score</TableHead>
+              <TableHead>Explanation</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {decision.alternatives.map((alternative) => (
+              <TableRow key={alternative.node_id}>
+                <TableCell className="font-mono text-xs">{alternative.node_id}</TableCell>
+                <TableCell>{formatDecimal(alternative.score)}</TableCell>
+                <TableCell className="text-xs">{alternative.explanation}</TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      ) : (
+        <p className="text-sm text-muted-foreground">No alternatives were scored.</p>
+      )}
+      {decision.metadata ? <JsonBlock value={decision.metadata} /> : null}
+    </>
+  );
 }
 
 function PlacementSection() {
@@ -2222,6 +2274,9 @@ function PlacementSection() {
         ...(parsedPreferences ? { preferences: parsedPreferences } : {}),
       });
       setDecision(result);
+      setLookupId(result.request_id);
+      setLookupResult(null);
+      setLookupError(null);
     } catch (placementError) {
       setError(errorText(placementError));
     } finally {
@@ -2249,21 +2304,13 @@ function PlacementSection() {
 
   return (
     <div className="space-y-4">
-      <Alert>
-        <AlertTriangle className="h-4 w-4" />
-        <AlertTitle>Server-side placement is synthetic</AlertTitle>
-        <AlertDescription>
-          The server answers from a fixed node set in the placement engine
-          (getAvailableNodes), not from the fabric, so the selected node id is illustrative. Real
-          VM placement happens on the create path through the scheduler.
-        </AlertDescription>
-      </Alert>
-
       <Card>
         <CardHeader>
           <CardTitle className="text-base">Request a placement</CardTitle>
           <CardDescription>
-            POST /api/orchestration/placement scores the request and returns one decision.
+            POST /api/orchestration/placement scores the fabric&apos;s nodes by their measured
+            capacity, returns one decision and stores it under its request id. It is a preview:
+            nothing is created, and creating a VM runs the scheduler&apos;s own placement.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -2284,9 +2331,9 @@ function PlacementSection() {
                   <SelectValue placeholder="Select a strategy" />
                 </SelectTrigger>
                 <SelectContent>
-                  {PLACEMENT_STRATEGIES.map((value) => (
+                  {PLACEMENT_STRATEGIES.map(({ value, label }) => (
                     <SelectItem key={value} value={value}>
-                      {value}
+                      {label}
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -2367,38 +2414,7 @@ function PlacementSection() {
             <CardDescription>Requested {formatTimestamp(decision.timestamp)}</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
-            <div className="flex flex-wrap items-center gap-3">
-              <Badge variant="success">{decision.selected_node}</Badge>
-              <span className="text-sm text-muted-foreground">
-                score {formatDecimal(decision.score)} · confidence{' '}
-                {formatPercent(decision.confidence, 1)}
-              </span>
-            </div>
-            <p className="text-sm">{decision.explanation}</p>
-            {decision.alternatives?.length > 0 ? (
-              <Table>
-                <TableCaption className="sr-only">Alternative nodes</TableCaption>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Node</TableHead>
-                    <TableHead>Score</TableHead>
-                    <TableHead>Explanation</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {decision.alternatives.map((alternative) => (
-                    <TableRow key={alternative.node_id}>
-                      <TableCell className="font-mono text-xs">{alternative.node_id}</TableCell>
-                      <TableCell>{formatDecimal(alternative.score)}</TableCell>
-                      <TableCell className="text-xs">{alternative.explanation}</TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            ) : (
-              <p className="text-sm text-muted-foreground">No alternatives were scored.</p>
-            )}
-            {decision.metadata ? <JsonBlock value={decision.metadata} /> : null}
+            <PlacementDecisionDetails decision={decision} />
           </CardContent>
         </Card>
       ) : null}
@@ -2407,8 +2423,8 @@ function PlacementSection() {
         <CardHeader>
           <CardTitle className="text-base">Look up a stored decision</CardTitle>
           <CardDescription>
-            GET /api/orchestration/placement/&#123;id&#125;. The server answers 501 until decisions
-            are persisted; the error is shown as-is.
+            GET /api/orchestration/placement/&#123;id&#125; returns the decision stored under a
+            request id. The server keeps the newest 1000 in memory; a restart clears them.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -2430,7 +2446,14 @@ function PlacementSection() {
             </Button>
           </div>
           {lookupError ? <ErrorAlert message={lookupError} /> : null}
-          {lookupResult ? <JsonBlock value={lookupResult} /> : null}
+          {lookupResult ? (
+            <div className="space-y-4 rounded-md border p-3">
+              <p className="text-sm font-medium">
+                Stored decision {lookupResult.request_id} for VM {lookupResult.vm_id}
+              </p>
+              <PlacementDecisionDetails decision={lookupResult} />
+            </div>
+          ) : null}
         </CardContent>
       </Card>
     </div>
@@ -2703,6 +2726,10 @@ function PolicyEditorDialog({
                 value={form.rules}
                 onChange={(event) => update('rules', event.target.value)}
               />
+              <p className="text-xs text-muted-foreground">
+                A condition may use cel_expression, e.g. metrics.cpu &gt; 0.8 &amp;&amp; labels.env ==
+                &quot;prod&quot;. The namespace is resource_namespace.
+              </p>
             </div>
 
             {validation ? (
@@ -2847,6 +2874,9 @@ function PolicyEvaluationDialog({
                     <Badge variant={result.matched ? 'success' : 'secondary'}>
                       {result.matched ? 'matched' : 'no match'}
                     </Badge>
+                    {result.errors?.length ? (
+                      <Badge variant="destructive">evaluation error</Badge>
+                    ) : null}
                   </TableCell>
                   <TableCell>{formatDecimal(result.score)}</TableCell>
                   <TableCell className="max-w-md text-xs">{result.explanation}</TableCell>

@@ -9,35 +9,11 @@ type RawRecord = Record<string, any>;
 // else); the hooks skip the requests for other roles and show this instead.
 export const SECURITY_ADMIN_ONLY = 'Security posture and compliance data are limited to administrators.';
 
-export class UnsupportedSecurityFeatureError extends Error {
-  readonly code = 'UNSUPPORTED_SECURITY_FEATURE';
-
-  constructor(message: string) {
-    super(message);
-    this.name = 'UnsupportedSecurityFeatureError';
-  }
-}
-
-export function isUnsupportedSecurityFeatureError(
-  error: unknown,
-): error is UnsupportedSecurityFeatureError {
-  return error instanceof UnsupportedSecurityFeatureError;
-}
-
-function unsupportedSecurityFeature(message: string): never {
-  throw new UnsupportedSecurityFeatureError(message);
-}
-
-export const securityCapabilities = {
-  acknowledgeEvents: true,
-  triggerComplianceChecks: true,
-  remediateFindings: false,
-  exportSecurityReports: true,
-  manageAccessControls: true,
-  manageSecurityConfig: false,
-  performHealthChecks: false,
-  createIncidents: true,
-} as const;
+// Shown wherever role permissions are edited or listed: the server's route
+// gates check role names only.
+export const ROLE_PERMISSIONS_NOTE =
+  'Permissions are informational: the server authorizes by role name (viewer, operator, admin, super-admin). ' +
+  'Custom roles, like readonly and user, get only what every signed-in account can do.';
 
 export interface SecurityRoleDefinition {
   id: string;
@@ -66,67 +42,48 @@ export interface SecurityEvent {
   ip?: string;
   location?: string;
   metadata?: Record<string, any>;
+  // Set by the server once an admin acknowledged the event.
+  acknowledged?: boolean;
+  acknowledged_by?: string;
 }
 
 export interface ComplianceRequirement {
   id: string;
-  category: string;
   name: string;
   description: string;
   status: 'compliant' | 'non-compliant' | 'partial' | 'pending';
-  severity: 'critical' | 'high' | 'medium' | 'low';
+  score?: number;
   lastChecked: string;
-  evidence?: string[];
-  remediationSteps?: string[];
-  nextCheck?: string;
 }
 
+export interface SeverityCounts {
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  info: number;
+}
+
+// A scan the server recorded; status is started (running), completed or failed.
 export interface VulnerabilityScan {
   id: string;
-  target: string;
-  type: 'network' | 'application' | 'container' | 'infrastructure';
-  status: 'running' | 'completed' | 'failed' | 'scheduled';
+  targets: string[];
+  scanTypes: string[];
+  status: string;
   startTime: string;
   endTime?: string;
-  vulnerabilities: {
-    critical: number;
-    high: number;
-    medium: number;
-    low: number;
-    info: number;
-  };
-  findings?: VulnerabilityFinding[];
+  error?: string;
+  vulnerabilities: SeverityCounts;
+  findings: VulnerabilityFinding[];
 }
 
 export interface VulnerabilityFinding {
   id: string;
-  cve?: string;
   title: string;
   severity: 'critical' | 'high' | 'medium' | 'low' | 'info';
   component: string;
   description: string;
-  remediation: string;
-  exploitable: boolean;
-  cvssScore?: number;
-  references?: string[];
-}
-
-export interface AccessControl {
-  id: string;
-  resource: string;
-  policy: string;
-  type: 'rbac' | 'abac' | 'dac' | 'mac';
-  rules: AccessRule[];
-  enforced: boolean;
-  lastModified: string;
-}
-
-export interface AccessRule {
-  id: string;
-  subject: string;
-  action: string;
-  effect: 'allow' | 'deny';
-  conditions?: Record<string, any>;
+  recommendation?: string;
 }
 
 export interface SecurityMetrics {
@@ -134,26 +91,7 @@ export interface SecurityMetrics {
   complianceScore: number;
   threatLevel: 'low' | 'medium' | 'high' | 'critical';
   activeThreats: number;
-  blockedThreats: number;
-  vulnerabilityCount: {
-    critical: number;
-    high: number;
-    medium: number;
-    low: number;
-    info: number;
-  };
-}
-
-export interface ThreatTrend {
-  timestamp: string;
-  threats: number;
-  blocked: number;
-  severity_breakdown: {
-    critical: number;
-    high: number;
-    medium: number;
-    low: number;
-  };
+  vulnerabilityCount: SeverityCounts;
 }
 
 export interface ComplianceByCategory {
@@ -174,6 +112,8 @@ export interface SecurityIncident {
   sourceIp?: string;
   user?: string;
   target?: string;
+  type?: string;
+  affectedSystems?: string[];
 }
 
 export interface AuditStatistics {
@@ -331,43 +271,19 @@ function normalizeComplianceStatus(value: unknown): ComplianceRequirement['statu
   }
 }
 
-function normalizeComplianceSeverity(status: ComplianceRequirement['status']): ComplianceRequirement['severity'] {
-  switch (status) {
-    case 'non-compliant':
-      return 'high';
-    case 'partial':
-      return 'medium';
-    case 'pending':
-      return 'low';
-    default:
-      return 'low';
-  }
-}
-
 function normalizeComplianceRequirements(payload: RawRecord): ComplianceRequirement[] {
   const frameworks = Array.isArray(payload.frameworks) ? payload.frameworks : [];
   const checkedAt =
     typeof payload.last_updated === 'string' ? payload.last_updated : new Date().toISOString();
 
-  return frameworks.map((framework, index) => {
-    const status = normalizeComplianceStatus(framework.status);
-    const name = String(framework.name || `Framework ${index + 1}`);
-    const remediationSteps =
-      status === 'compliant'
-        ? undefined
-        : ['Review the framework findings and remediate the failing controls.'];
-
-    return {
-      id: String(framework.id || framework.name || `framework-${index}`),
-      category: name,
-      name,
-      description: `${name} compliance status reported by the backend.`,
-      status,
-      severity: normalizeComplianceSeverity(status),
-      lastChecked: checkedAt,
-      ...(remediationSteps ? { remediationSteps } : {}),
-    };
-  });
+  return frameworks.map((framework, index) => ({
+    id: String(framework.id || framework.name || `framework-${index}`),
+    name: String(framework.name || `Framework ${index + 1}`),
+    description: String(framework.description || ''),
+    status: normalizeComplianceStatus(framework.status),
+    ...(typeof framework.score === 'number' ? { score: framework.score } : {}),
+    lastChecked: checkedAt,
+  }));
 }
 
 function aggregateComplianceByCategory(
@@ -376,12 +292,12 @@ function aggregateComplianceByCategory(
   const byCategory = new Map<string, { compliant: number; total: number }>();
 
   for (const requirement of requirements) {
-    const counts = byCategory.get(requirement.category) || { compliant: 0, total: 0 };
+    const counts = byCategory.get(requirement.name) || { compliant: 0, total: 0 };
     counts.total += 1;
     if (requirement.status === 'compliant') {
       counts.compliant += 1;
     }
-    byCategory.set(requirement.category, counts);
+    byCategory.set(requirement.name, counts);
   }
 
   return Array.from(byCategory.entries()).map(([category, counts]) => ({
@@ -393,27 +309,56 @@ function aggregateComplianceByCategory(
 }
 
 function normalizeVulnerabilityFinding(finding: RawRecord, index: number): VulnerabilityFinding {
-  const cve = typeof finding.cve === 'string' ? finding.cve : undefined;
-  const cvssScore = typeof finding.cvssScore === 'number' ? finding.cvssScore : undefined;
-  const references = Array.isArray(finding.references)
-    ? finding.references.map(String)
-    : undefined;
-
   return {
-    id: String(finding.id || finding.cve || `finding-${index}`),
-    title: String(finding.title || finding.name || finding.component || 'Vulnerability finding'),
+    id: String(finding.id || `finding-${index}`),
+    title: String(finding.title || finding.category || 'Vulnerability finding'),
     severity: normalizeSeverity(finding.severity),
-    component: String(finding.component || finding.target || 'unknown'),
-    description: String(finding.description || 'No backend description provided.'),
-    remediation: String(
-      finding.remediation ||
-        'Review the backend scan output and remediate the affected component.'
-    ),
-    exploitable: Boolean(finding.exploitable),
-    ...(cve ? { cve } : {}),
-    ...(cvssScore !== undefined ? { cvssScore } : {}),
-    ...(references ? { references } : {}),
+    component: String(finding.target || 'unknown'),
+    description: String(finding.description || ''),
+    ...(finding.recommendation ? { recommendation: String(finding.recommendation) } : {}),
   };
+}
+
+function normalizeSeverityCounts(summary: RawRecord | undefined): SeverityCounts {
+  return {
+    critical: Number(summary?.critical || 0),
+    high: Number(summary?.high || 0),
+    medium: Number(summary?.medium || 0),
+    low: Number(summary?.low || 0),
+    info: Number(summary?.info || 0),
+  };
+}
+
+function normalizeScan(record: RawRecord): VulnerabilityScan {
+  const findings = record.results?.findings;
+  return {
+    id: String(record.scan_id || ''),
+    targets: Array.isArray(record.targets) ? record.targets.map(String) : [],
+    scanTypes: Array.isArray(record.scan_types) ? record.scan_types.map(String) : [],
+    status: String(record.status || 'unknown'),
+    startTime: String(record.started_at || ''),
+    ...(record.completed_at ? { endTime: String(record.completed_at) } : {}),
+    ...(record.error ? { error: String(record.error) } : {}),
+    vulnerabilities: normalizeSeverityCounts(record.results?.summary),
+    findings: Array.isArray(findings) ? findings.map(normalizeVulnerabilityFinding) : [],
+  };
+}
+
+// The server's 4xx text (or {"error"} body) explains a refused request; 501
+// names the unsupported capability. Other 5xx bodies carry only the status.
+async function describeSecurityFailure(response: Response): Promise<string> {
+  const fallback = `Security request failed with status ${response.status}`;
+  if (response.status >= 500 && response.status !== 501) return fallback;
+  if (typeof response.text !== 'function') return fallback;
+  const text = (await response.text()).trim();
+  // A proxy's HTML error page says nothing about the request.
+  if (!text || text.startsWith('<')) return fallback;
+  try {
+    const body = JSON.parse(text) as { error?: unknown; message?: unknown };
+    return String(body.message || body.error || text);
+  } catch {
+    return text;
+  }
 }
 
 function summarizeThreatLevel(
@@ -459,14 +404,11 @@ class SecurityAPIService {
       const response = await fetch(url, config);
 
       if (!response.ok) {
-        if (response.status === 501) {
-          unsupportedSecurityFeature('This security capability is not available on the canonical server.');
-        }
         if (response.status === 403) {
           throw new Error(SECURITY_ADMIN_ONLY);
         }
 
-        throw new Error(`Security request failed with status ${response.status}`);
+        throw new Error(await describeSecurityFailure(response));
       }
 
       if (response.status === 204) {
@@ -522,15 +464,6 @@ class SecurityAPIService {
     return normalizeComplianceRequirements(response);
   }
 
-  async updateComplianceRequirement(
-    id: string,
-    updates: Partial<ComplianceRequirement>
-  ): Promise<ComplianceRequirement> {
-    void id;
-    void updates;
-    unsupportedSecurityFeature('Compliance requirement updates are not available on the canonical server.');
-  }
-
   async triggerComplianceCheck(requirementId?: string): Promise<{ jobId: string }> {
     return this.request<{ jobId: string }>('/api/security/compliance/check', {
       method: 'POST',
@@ -548,35 +481,7 @@ class SecurityAPIService {
   // Vulnerability Scanning
   async getVulnerabilityScans(): Promise<VulnerabilityScan[]> {
     const response = await this.request<RawRecord>('/api/security/vulnerabilities');
-    const findings = Array.isArray(response.vulnerabilities)
-      ? response.vulnerabilities.map((finding: RawRecord, index: number) => normalizeVulnerabilityFinding(finding, index))
-      : [];
-    const summary = response.summary || {};
-    const lastScan = typeof response.last_scan === 'string' ? response.last_scan : undefined;
-    const startTime = lastScan || new Date().toISOString();
-
-    if (!lastScan && findings.length === 0) {
-      return [];
-    }
-
-    return [
-      {
-        id: lastScan || 'latest-scan',
-        target: 'cluster',
-        type: 'infrastructure',
-        status: 'completed',
-        startTime,
-        ...(lastScan ? { endTime: lastScan } : {}),
-        vulnerabilities: {
-          critical: Number(summary.critical || 0),
-          high: Number(summary.high || 0),
-          medium: Number(summary.medium || 0),
-          low: Number(summary.low || 0),
-          info: Number(summary.info || 0),
-        },
-        findings,
-      },
-    ];
+    return Array.isArray(response.scans) ? response.scans.map(normalizeScan) : [];
   }
 
   async startVulnerabilityScan(
@@ -585,7 +490,7 @@ class SecurityAPIService {
   ): Promise<{ scanId: string }> {
     const response = await this.request<{ scan_id: string }>('/api/security/scan', {
       method: 'POST',
-      body: JSON.stringify({ targets: [target], scan_types: [scanType], config: {} }),
+      body: JSON.stringify({ targets: [target], scan_types: [scanType] }),
     });
 
     return { scanId: response.scan_id };
@@ -608,41 +513,6 @@ class SecurityAPIService {
     };
   }
 
-  async getScanFindings(scanId: string): Promise<VulnerabilityFinding[]> {
-    const result = await this.getScanResult(scanId);
-    return result.findings;
-  }
-
-  async markFindingResolved(findingId: string): Promise<void> {
-    void findingId;
-    unsupportedSecurityFeature('Vulnerability remediation is not available on the canonical server.');
-  }
-
-  // Access Controls
-  async getAccessControls(): Promise<AccessControl[]> {
-    unsupportedSecurityFeature('Access control management is not available on the canonical server.');
-  }
-
-  async updateAccessControl(
-    id: string,
-    updates: Partial<AccessControl>
-  ): Promise<AccessControl> {
-    void id;
-    void updates;
-    unsupportedSecurityFeature('Access control management is not available on the canonical server.');
-  }
-
-  async testAccessControl(
-    resource: string,
-    subject: string,
-    action: string
-  ): Promise<{ allowed: boolean; reason?: string }> {
-    void resource;
-    void subject;
-    void action;
-    unsupportedSecurityFeature('Access control testing is not available on the canonical server.');
-  }
-
   // Security Metrics
   async getSecurityMetrics(): Promise<SecurityMetrics> {
     const [threats, vulnerabilities, compliance] = await Promise.all([
@@ -651,13 +521,7 @@ class SecurityAPIService {
       this.request<RawRecord>('/api/security/compliance'),
     ]);
 
-    const vulnerabilityCount = {
-      critical: Number(vulnerabilities.summary?.critical || 0),
-      high: Number(vulnerabilities.summary?.high || 0),
-      medium: Number(vulnerabilities.summary?.medium || 0),
-      low: Number(vulnerabilities.summary?.low || 0),
-      info: Number(vulnerabilities.summary?.info || 0),
-    };
+    const vulnerabilityCount = normalizeSeverityCounts(vulnerabilities.summary);
     const activeThreats = Array.isArray(threats.threats) ? threats.threats.length : 0;
     const complianceScore = Number(compliance.compliance_score || 0);
 
@@ -665,26 +529,12 @@ class SecurityAPIService {
       complianceScore,
       vulnerabilityCount,
       activeThreats,
-      blockedThreats: 0,
       threatLevel: summarizeThreatLevel(activeThreats, vulnerabilityCount),
       securityScore: deriveSecurityScore(complianceScore, activeThreats, vulnerabilityCount),
     };
   }
 
-  async getThreatTrends(
-    timeRange = '24h',
-    granularity = '1h'
-  ): Promise<ThreatTrend[]> {
-    void timeRange;
-    void granularity;
-    return [];
-  }
-
-  // Security Configuration
-  async getSecurityConfig(): Promise<Record<string, any>> {
-    unsupportedSecurityFeature('Security configuration is not available on the canonical server.');
-  }
-
+  // Roles
   async getRoles(): Promise<SecurityRoleDefinition[]> {
     const response = await this.request<{ roles: SecurityRoleDefinition[] }>('/api/security/rbac/roles');
     return Array.isArray(response.roles) ? response.roles : [];
@@ -743,11 +593,6 @@ class SecurityAPIService {
     return Array.isArray(response.roles) ? response.roles : [];
   }
 
-  async updateSecurityConfig(config: Record<string, any>): Promise<void> {
-    void config;
-    unsupportedSecurityFeature('Security configuration is not available on the canonical server.');
-  }
-
   // Audit Trail
   async getAuditTrail(
     limit = 100,
@@ -797,19 +642,6 @@ class SecurityAPIService {
     };
   }
 
-  // Security Health Check
-  async performHealthCheck(): Promise<{
-    overall: 'healthy' | 'warning' | 'critical';
-    checks: Array<{
-      name: string;
-      status: 'passed' | 'failed' | 'warning';
-      message: string;
-      details?: Record<string, any>;
-    }>;
-  }> {
-    unsupportedSecurityFeature('Security health checks are not available on the canonical server.');
-  }
-
   // Incident Management
   async createSecurityIncident(incident: {
     title: string;
@@ -854,6 +686,10 @@ class SecurityAPIService {
         ...(typeof incident.user === 'string' && incident.user ? { user: incident.user } : {}),
         ...(typeof incident.target === 'string' && incident.target
           ? { target: incident.target }
+          : {}),
+        ...(typeof incident.type === 'string' && incident.type ? { type: incident.type } : {}),
+        ...(Array.isArray(incident.affectedSystems) && incident.affectedSystems.length > 0
+          ? { affectedSystems: incident.affectedSystems.map(String) }
           : {}),
       };
     });

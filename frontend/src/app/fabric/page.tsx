@@ -68,11 +68,16 @@ function formatBytes(value: number | null | undefined): string {
   return `${unit === 0 ? scaled : scaled.toFixed(1)} ${BYTE_UNITS[unit]}`;
 }
 
+// Link rates are bits per second (transfer byte counters are bytes).
+function formatBitRate(bps: number): string {
+  return `${(bps / 1e6).toFixed(1)} Mbps`;
+}
+
 function formatLinkRate(direction: FabricLinkProfile['outbound']): string {
   if (!direction) {
     return 'unmeasured';
   }
-  const rate = `${(direction.throughput_bps / 1e6).toFixed(1)} Mbps`;
+  const rate = formatBitRate(direction.throughput_bps);
   return direction.stale ? `${rate} (stale)` : rate;
 }
 
@@ -911,18 +916,30 @@ export default function FabricPage() {
                     <div>
                       <div className="mb-2 text-sm font-medium">Decision inputs</div>
                       {selectedTransfer.decision_inputs ? (
-                        <div className="grid gap-4 md:grid-cols-3">
+                        <div className="grid gap-4 md:grid-cols-4">
                           <div>
                             <div className="text-xs text-muted-foreground">link_bps</div>
-                            <div>{`${formatBytes(selectedTransfer.decision_inputs.link_bps)}/s`}</div>
+                            <div>
+                              {selectedTransfer.decision_inputs.link_measured
+                                ? formatBitRate(selectedTransfer.decision_inputs.link_bps)
+                                : 'not measured'}
+                            </div>
                           </div>
                           <div>
                             <div className="text-xs text-muted-foreground">sample_ratio</div>
                             <div>{selectedTransfer.decision_inputs.sample_ratio}</div>
                           </div>
                           <div>
-                            <div className="text-xs text-muted-foreground">threshold</div>
-                            <div>{selectedTransfer.decision_inputs.threshold}</div>
+                            <div className="text-xs text-muted-foreground">threshold_bps</div>
+                            <div>
+                              {selectedTransfer.decision_inputs.threshold_bps
+                                ? formatBitRate(selectedTransfer.decision_inputs.threshold_bps)
+                                : '—'}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-xs text-muted-foreground">threshold_ratio</div>
+                            <div>{selectedTransfer.decision_inputs.threshold_ratio || '—'}</div>
                           </div>
                         </div>
                       ) : (

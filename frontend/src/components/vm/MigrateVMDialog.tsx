@@ -200,7 +200,6 @@ export function MigrateVMDialog({
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value={DEFAULT_TYPE}>Server default (live)</SelectItem>
-                <SelectItem value="offline">Offline (cold)</SelectItem>
                 <SelectItem value="block">Block migration</SelectItem>
               </SelectContent>
             </Select>

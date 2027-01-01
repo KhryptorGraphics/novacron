@@ -210,6 +210,41 @@ describe('AdminMarketplacePage', () => {
     );
   });
 
+  it('shows a payout left paying by a Stripe failure with a Retry that resumes it', async () => {
+    const calls: Call[] = [];
+    const base = adminFetch(calls);
+    let status = 'accrued';
+    let transfers = 0;
+    global.fetch = jest.fn(async (url: string, init: RequestInit = {}) => {
+      if (url.includes('/marketplace/payouts?')) {
+        return jsonResponse({ payouts: [{ ...payouts[0], status }], offset: 0, has_more: false });
+      }
+      if (url.endsWith('/payouts/payout-1/pay')) {
+        calls.push({ url, method: 'POST', body: JSON.parse(String(init.body)) });
+        transfers += 1;
+        if (transfers === 1) {
+          status = 'paying';
+          return jsonResponse({ error: 'stripe transfer failed; the payout stays paying and a retry resumes it' }, 502);
+        }
+        status = 'paid';
+        return jsonResponse({ ...payouts[0], status });
+      }
+      return base(url, init);
+    }) as unknown as typeof fetch;
+
+    renderPage();
+    await userEvent.click(await screen.findByRole('button', { name: 'Pay' }));
+    await userEvent.type(screen.getByLabelText('Payment reference'), 'unused');
+    await userEvent.click(screen.getByRole('button', { name: 'Mark paid' }));
+
+    expect(await screen.findByText(/stays paying/)).toBeInTheDocument();
+    await userEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument());
+    expect(screen.getByText('paid')).toBeInTheDocument();
+    expect(calls.filter((c) => c.url.endsWith('/pay')).map((c) => c.body)).toEqual([{ reference: 'unused' }, {}]);
+  });
+
   it('pages the operators table with Load more while node pickers read every operator', async () => {
     const second = { ...operators[0], organization_id: 'org-2', display_name: 'Beta Racks' };
     const all = [operators[0], second];

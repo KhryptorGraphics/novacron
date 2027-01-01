@@ -15,6 +15,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { useToast } from '@/components/ui/use-toast';
 import { useAuth } from '@/hooks/useAuth';
 import { adminApi, type CreateUserRequest, type UpdateUserRequest, type User } from '@/lib/api/admin';
+import { securityAPI, type SecurityRoleDefinition } from '@/lib/api/security';
 
 type UserFormState = {
   username: string;
@@ -28,9 +29,11 @@ const emptyForm: UserFormState = {
   username: '',
   email: '',
   password: '',
-  role: 'user',
+  role: 'viewer', // the users.role column default
   active: true,
 };
+
+const PAGE_SIZE = 100;
 
 function isAdminUser(user: ReturnType<typeof useAuth>['user']) {
   if (!user) {
@@ -50,11 +53,17 @@ export default function UsersPage() {
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState('all');
+  const [page, setPage] = useState(1);
+  // Users matching the search and role filter, across all pages.
+  const [total, setTotal] = useState(0);
+  const [roles, setRoles] = useState<SecurityRoleDefinition[]>([]);
+  const [rolesError, setRolesError] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<User | null>(null);
   const [form, setForm] = useState<UserFormState>(emptyForm);
 
   const canManageUsers = isAdminUser(user);
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
@@ -62,19 +71,28 @@ export default function UsersPage() {
 
     try {
       const response = await adminApi.users.list({
-        page: 1,
-        page_size: 100,
+        page,
+        page_size: PAGE_SIZE,
         search: search || undefined,
         role: roleFilter === 'all' ? undefined : roleFilter,
       });
       setUsers(response.users);
+      setTotal(response.total ?? response.users.length);
     } catch (loadError) {
       setError(loadError instanceof Error ? loadError.message : 'Failed to load canonical users.');
       setUsers([]);
+      setTotal(0);
     } finally {
       setLoading(false);
     }
-  }, [search, roleFilter]);
+  }, [page, search, roleFilter]);
+
+  useEffect(() => {
+    if (!canManageUsers) return;
+    securityAPI.getRoles().then(setRoles, (catalogError: unknown) => {
+      setRolesError(catalogError instanceof Error ? catalogError.message : 'Failed to load the role catalog.');
+    });
+  }, [canManageUsers]);
 
   useEffect(() => {
     if (!canManageUsers) {
@@ -85,12 +103,17 @@ export default function UsersPage() {
     void loadUsers();
   }, [canManageUsers, loadUsers]);
 
-  const filteredStats = useMemo(() => ({
-    total: users.length,
+  const pageStats = useMemo(() => ({
     active: users.filter((entry) => entry.status === 'active').length,
-    admins: users.filter((entry) => entry.role === 'admin').length,
+    admins: users.filter((entry) => entry.role === 'admin' || entry.role === 'super-admin').length,
     operators: users.filter((entry) => entry.role === 'operator').length,
   }), [users]);
+  const pageScope = totalPages > 1 ? ' (this page)' : '';
+
+  // The form's role stays selectable even if the catalog has not loaded.
+  const roleOptions = roles.some((role) => role.id === form.role)
+    ? roles
+    : [...roles, { id: form.role, name: form.role }];
 
   const openCreateDialog = () => {
     setEditingUser(null);
@@ -129,10 +152,9 @@ export default function UsersPage() {
         };
         const updatedUser = await adminApi.users.update(editingUser.id, updatePayload);
         setUsers((current) => current.map((entry) => (entry.id === updatedUser.id ? updatedUser : entry)));
-        await adminApi.users.assignRoles(updatedUser.id, [form.role]);
         toast({
           title: 'User updated',
-          description: `${updatedUser.username} now has the canonical ${form.role} role.`,
+          description: `${updatedUser.username} now has the ${updatedUser.role} role.`,
         });
       } else {
         const createPayload: CreateUserRequest = {
@@ -142,8 +164,8 @@ export default function UsersPage() {
           role: form.role,
         };
         const createdUser = await adminApi.users.create(createPayload);
-        await adminApi.users.assignRoles(createdUser.id, [form.role]);
         setUsers((current) => [createdUser, ...current]);
+        setTotal((current) => current + 1);
         toast({
           title: 'User created',
           description: `${createdUser.username} was added through the canonical admin API.`,
@@ -170,6 +192,7 @@ export default function UsersPage() {
     try {
       await adminApi.users.delete(selectedUser.id);
       setUsers((current) => current.filter((entry) => entry.id !== selectedUser.id));
+      setTotal((current) => Math.max(0, current - 1));
       toast({
         title: 'User deleted',
         description: `${selectedUser.username} was removed from the canonical admin surface.`,
@@ -217,13 +240,13 @@ export default function UsersPage() {
                   <Users className="h-4 w-4 text-muted-foreground" />
                 </CardHeader>
                 <CardContent>
-                  <div className="text-2xl font-bold">{filteredStats.total}</div>
+                  <div className="text-2xl font-bold">{total}</div>
                 </CardContent>
               </Card>
               <Card>
                 <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                  <CardTitle className="text-sm font-medium">Active</CardTitle>
-                  <Badge variant="secondary">{filteredStats.active}</Badge>
+                  <CardTitle className="text-sm font-medium">Active{pageScope}</CardTitle>
+                  <Badge variant="secondary">{pageStats.active}</Badge>
                 </CardHeader>
                 <CardContent>
                   <div className="text-sm text-muted-foreground">Accounts whose status is `active`.</div>
@@ -231,17 +254,17 @@ export default function UsersPage() {
               </Card>
               <Card>
                 <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                  <CardTitle className="text-sm font-medium">Administrators</CardTitle>
+                  <CardTitle className="text-sm font-medium">Administrators{pageScope}</CardTitle>
                   <Shield className="h-4 w-4 text-muted-foreground" />
                 </CardHeader>
                 <CardContent>
-                  <div className="text-2xl font-bold">{filteredStats.admins}</div>
+                  <div className="text-2xl font-bold">{pageStats.admins}</div>
                 </CardContent>
               </Card>
               <Card>
                 <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                  <CardTitle className="text-sm font-medium">Operators</CardTitle>
-                  <Badge variant="outline">{filteredStats.operators}</Badge>
+                  <CardTitle className="text-sm font-medium">Operators{pageScope}</CardTitle>
+                  <Badge variant="outline">{pageStats.operators}</Badge>
                 </CardHeader>
                 <CardContent>
                   <div className="text-sm text-muted-foreground">Assignment-only role updates stay on the canonical surface.</div>
@@ -257,20 +280,28 @@ export default function UsersPage() {
               <CardContent className="flex flex-col gap-4 md:flex-row">
                 <Input
                   value={search}
-                  onChange={(event) => setSearch(event.target.value)}
+                  onChange={(event) => {
+                    setSearch(event.target.value);
+                    setPage(1);
+                  }}
                   placeholder="Search users"
                   className="md:max-w-sm"
                 />
-                <Select value={roleFilter} onValueChange={setRoleFilter}>
-                  <SelectTrigger className="md:max-w-[180px]">
+                <Select
+                  value={roleFilter}
+                  onValueChange={(value) => {
+                    setRoleFilter(value);
+                    setPage(1);
+                  }}
+                >
+                  <SelectTrigger className="md:max-w-[180px]" aria-label="Filter by role">
                     <SelectValue placeholder="All roles" />
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="all">All roles</SelectItem>
-                    <SelectItem value="admin">Admin</SelectItem>
-                    <SelectItem value="operator">Operator</SelectItem>
-                    <SelectItem value="viewer">Viewer</SelectItem>
-                    <SelectItem value="user">User</SelectItem>
+                    {roles.map((role) => (
+                      <SelectItem key={role.id} value={role.id}>{role.name}</SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
               </CardContent>
@@ -339,6 +370,19 @@ export default function UsersPage() {
                     </TableBody>
                   </Table>
                 )}
+                {totalPages > 1 && (
+                  <div className="mt-4 flex items-center justify-between gap-3 text-sm text-muted-foreground">
+                    <span>Page {page} of {totalPages}</span>
+                    <div className="flex gap-2">
+                      <Button size="sm" variant="outline" disabled={page <= 1} onClick={() => setPage(page - 1)}>
+                        Previous
+                      </Button>
+                      <Button size="sm" variant="outline" disabled={page >= totalPages} onClick={() => setPage(page + 1)}>
+                        Next
+                      </Button>
+                    </div>
+                  </div>
+                )}
               </CardContent>
             </Card>
           </>
@@ -390,12 +434,12 @@ export default function UsersPage() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="admin">Admin</SelectItem>
-                    <SelectItem value="operator">Operator</SelectItem>
-                    <SelectItem value="viewer">Viewer</SelectItem>
-                    <SelectItem value="user">User</SelectItem>
+                    {roleOptions.map((role) => (
+                      <SelectItem key={role.id} value={role.id}>{role.name}</SelectItem>
+                    ))}
                   </SelectContent>
                 </Select>
+                {rolesError && <p className="text-sm text-destructive">{rolesError}</p>}
               </div>
               {editingUser ? (
                 <div className="space-y-2">

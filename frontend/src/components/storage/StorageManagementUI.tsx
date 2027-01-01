@@ -1,18 +1,26 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import { Database, HardDrive, Layers, Loader2, Sparkles } from 'lucide-react';
+import { HardDrive, Layers, Loader2, Sparkles, Trash2 } from 'lucide-react';
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useVolumes } from '@/hooks/useVolumes';
-import type { VolumeTier } from '@/lib/graphql/volumes';
+import type { VolumeRecord, VolumeTier } from '@/lib/graphql/volumes';
 
 const TIER_OPTIONS = ['HOT', 'WARM', 'COLD'] as const;
 
@@ -21,17 +29,19 @@ function formatGiB(size: number) {
 }
 
 export default function StorageManagementUI() {
-  const { volumes, restricted, loading, error, creating, changingTier, createVolume, changeVolumeTier } = useVolumes();
+  const { volumes, restricted, loading, error, creating, changingTier, createVolume, changeVolumeTier, deleteVolume } =
+    useVolumes();
   const [formState, setFormState] = useState({
     name: '',
     size: '100',
     tier: 'HOT',
-    vmId: '',
   });
+  const [pendingDelete, setPendingDelete] = useState<VolumeRecord | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const summary = useMemo(() => {
     const totalProvisioned = volumes.reduce((sum, volume) => sum + volume.size, 0);
-    const attachedCount = volumes.filter((volume) => volume.vmId).length;
     const tierBreakdown = TIER_OPTIONS.map((tier) => ({
       tier,
       count: volumes.filter((volume) => volume.tier === tier).length,
@@ -40,7 +50,6 @@ export default function StorageManagementUI() {
     return {
       totalVolumes: volumes.length,
       totalProvisioned,
-      attachedCount,
       tierBreakdown,
     };
   }, [volumes]);
@@ -51,14 +60,30 @@ export default function StorageManagementUI() {
       name: formState.name.trim(),
       size: parsedSize,
       tier: formState.tier as VolumeTier,
-      ...(formState.vmId.trim() ? { vmId: formState.vmId.trim() } : {}),
     });
     setFormState({
       name: '',
       size: '100',
       tier: 'HOT',
-      vmId: '',
     });
+  };
+
+  const askDelete = (volume: VolumeRecord) => {
+    setDeleteError(null);
+    setPendingDelete(volume);
+  };
+
+  const confirmDelete = async (volume: VolumeRecord) => {
+    setDeleteError(null);
+    setDeleting(true);
+    try {
+      await deleteVolume(volume);
+      setPendingDelete(null);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeleting(false);
+    }
   };
 
   return (
@@ -84,12 +109,13 @@ export default function StorageManagementUI() {
         <Sparkles className="h-4 w-4" />
         <AlertTitle>Release-candidate scope</AlertTitle>
         <AlertDescription>
-          Routed storage supports only volume listing, creation, and tier changes. Pools, snapshots, backups,
-          deletion, and performance charts are intentionally out of scope.
+          Routed storage supports volume listing, creation, deletion, and tier labels. Volumes are standalone
+          files: they are not attached to VMs, and a tier label does not move data. Pools, snapshots, volume
+          backups, and performance charts are intentionally out of scope.
         </AlertDescription>
       </Alert>
 
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+      <div className="grid gap-4 md:grid-cols-3">
         <Card>
           <CardHeader className="pb-2">
             <CardTitle className="flex items-center gap-2 text-sm font-medium">
@@ -114,18 +140,7 @@ export default function StorageManagementUI() {
         </Card>
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="flex items-center gap-2 text-sm font-medium">
-              <Database className="h-4 w-4 text-muted-foreground" />
-              Attached
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="text-2xl font-semibold">{summary.attachedCount}</div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-medium">Tier Breakdown</CardTitle>
+            <CardTitle className="text-sm font-medium">Tier Labels</CardTitle>
           </CardHeader>
           <CardContent className="space-y-2">
             {summary.tierBreakdown.map((entry) => (
@@ -166,7 +181,7 @@ export default function StorageManagementUI() {
             />
           </div>
           <div className="space-y-2">
-            <Label htmlFor="volume-tier">Tier</Label>
+            <Label htmlFor="volume-tier">Tier label</Label>
             <Select
               value={formState.tier}
               onValueChange={(value) => setFormState((current) => ({ ...current, tier: value }))}
@@ -183,15 +198,6 @@ export default function StorageManagementUI() {
               </SelectContent>
             </Select>
           </div>
-          <div className="space-y-2">
-            <Label htmlFor="volume-vm">VM ID (optional)</Label>
-            <Input
-              id="volume-vm"
-              value={formState.vmId}
-              onChange={(event) => setFormState((current) => ({ ...current, vmId: event.target.value }))}
-              placeholder="vm-42"
-            />
-          </div>
           <div className="md:col-span-2 xl:col-span-4">
             <Button
               onClick={handleCreateVolume}
@@ -207,7 +213,9 @@ export default function StorageManagementUI() {
       <Card>
         <CardHeader>
           <CardTitle>Volumes</CardTitle>
-          <CardDescription>Lists the canonical `volumes` query result and supports tier changes only.</CardDescription>
+          <CardDescription>
+            Lists the canonical `volumes` query result. Relabel a volume&apos;s tier or delete it.
+          </CardDescription>
         </CardHeader>
         <CardContent>
           {loading ? (
@@ -221,8 +229,7 @@ export default function StorageManagementUI() {
                 <TableRow>
                   <TableHead>Name</TableHead>
                   <TableHead>Size</TableHead>
-                  <TableHead>Tier</TableHead>
-                  <TableHead>VM</TableHead>
+                  <TableHead>Tier label</TableHead>
                   <TableHead>Created</TableHead>
                   <TableHead className="text-right">Actions</TableHead>
                 </TableRow>
@@ -230,7 +237,7 @@ export default function StorageManagementUI() {
               <TableBody>
                 {volumes.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={6} className="text-center text-muted-foreground">
+                    <TableCell colSpan={5} className="text-center text-muted-foreground">
                       No volumes found on the canonical backend.
                     </TableCell>
                   </TableRow>
@@ -242,7 +249,6 @@ export default function StorageManagementUI() {
                       <TableCell>
                         <Badge variant="secondary">{volume.tier}</Badge>
                       </TableCell>
-                      <TableCell>{volume.vmId || 'Unattached'}</TableCell>
                       <TableCell>{new Date(volume.createdAt).toLocaleString()}</TableCell>
                       <TableCell className="text-right">
                         <div className="flex justify-end gap-2">
@@ -255,7 +261,7 @@ export default function StorageManagementUI() {
                             }}
                             disabled={changingTier === volume.id}
                           >
-                            <SelectTrigger className="w-28">
+                            <SelectTrigger className="w-28" aria-label={`Tier label for ${volume.name}`}>
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
@@ -266,6 +272,13 @@ export default function StorageManagementUI() {
                               ))}
                             </SelectContent>
                           </Select>
+                          <Button
+                            variant="outline"
+                            onClick={() => askDelete(volume)}
+                            aria-label={`Delete volume ${volume.name}`}
+                          >
+                            <Trash2 className="h-4 w-4" aria-hidden="true" />
+                          </Button>
                         </div>
                       </TableCell>
                     </TableRow>
@@ -276,6 +289,33 @@ export default function StorageManagementUI() {
           )}
         </CardContent>
       </Card>
+
+      <Dialog open={pendingDelete !== null} onOpenChange={(open) => !open && !deleting && setPendingDelete(null)}>
+        {pendingDelete ? (
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Delete {pendingDelete.name}?</DialogTitle>
+              <DialogDescription>
+                The volume and its data file are removed. This cannot be undone.
+              </DialogDescription>
+            </DialogHeader>
+            {deleteError ? (
+              <Alert variant="destructive">
+                <AlertDescription>{deleteError}</AlertDescription>
+              </Alert>
+            ) : null}
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setPendingDelete(null)} disabled={deleting}>
+                Cancel
+              </Button>
+              <Button variant="destructive" onClick={() => void confirmDelete(pendingDelete)} disabled={deleting}>
+                {deleting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" /> : null}
+                Delete
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        ) : null}
+      </Dialog>
     </div>
   );
 }

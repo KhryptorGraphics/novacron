@@ -27,6 +27,8 @@ export const VM_PAGE_MAX = 1000;
 // directory (GET /api/images); empty means a blank disk. `node_id` empty/"auto"
 // best-fits across the fabric, a peer id dispatches there, and `network_id`
 // forces local placement because a catalog bridge exists on one node only.
+// `pci_devices` (host BDFs, admins only, each in the creating node's
+// NOVACRON_PCI_ALLOWLIST) also keeps automatic placement on that node.
 export type CreateVMBody = {
   name: string;
   vcpus?: number | undefined;        // 1..256
@@ -37,6 +39,7 @@ export type CreateVMBody = {
   tags?: Record<string, string> | undefined;
   node_id?: string | undefined;
   network_id?: string | undefined;
+  pci_devices?: string[] | undefined;
 };
 
 export type CreatedVM = VM & {
@@ -105,6 +108,21 @@ export type VMMetrics = {
 
 export const getVMMetrics = (id: string) =>
   bareRequest<VMMetrics | null>(`/vms/${encodeURIComponent(id)}/metrics`);
+
+// GET /vms/{id}/metrics/history averages the samples of the range into bins of
+// step_seconds, oldest first; a bin without samples is absent and null means
+// nothing was measured in it.
+export type VMMetricsRange = '1h' | '6h' | '24h' | '7d';
+
+export type VMMetricsHistory = {
+  id: string;
+  range: VMMetricsRange;
+  step_seconds: number;
+  points: { timestamp: string; cpu_usage: number | null; memory_usage: number | null }[];
+};
+
+export const getVMMetricsHistory = (id: string, range: VMMetricsRange) =>
+  bareRequest<VMMetricsHistory>(`/vms/${encodeURIComponent(id)}/metrics/history?range=${range}`);
 
 // GET /networks returns a bare array of catalog networks (host bridges of this
 // node). Attaching one forces local placement.

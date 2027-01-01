@@ -59,7 +59,10 @@ export default function LoginPage() {
           title: 'Success',
           description: 'You have been logged in successfully.',
         });
-        router.push(destination);
+        // Registering with "Enable Two-Factor Authentication" checked arrives
+        // here with setup2fa=1: sign-in then goes to the setup page.
+        const setup2FA = new URLSearchParams(window.location.search).get('setup2fa') === '1';
+        router.push(setup2FA && destination === '/dashboard' ? '/auth/setup-2fa' : destination);
       }
     } catch (error) {
       console.error('Login error:', error);

@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Loader2, Power, RefreshCw } from 'lucide-react';
+import { AlertTriangle, Loader2, Power, RefreshCw, RotateCcw } from 'lucide-react';
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
@@ -58,8 +58,9 @@ export default function NodeMaintenancePanel() {
 
   const [selectedNode, setSelectedNode] = useState<string | null>(null);
   const [drainTarget, setDrainTarget] = useState<string | null>(null);
+  const [activateTarget, setActivateTarget] = useState<string | null>(null);
   const [drainResult, setDrainResult] = useState<DrainResult | null>(null);
-  const [drainError, setDrainError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{ title: string; message: string } | null>(null);
 
   const clusterQuery = useQuery({
     queryKey: ['admin', 'cluster'],
@@ -90,7 +91,7 @@ export default function NodeMaintenancePanel() {
   const drain = useMutation({
     mutationFn: (nodeId: string) => opsApi.drainNode(nodeId),
     onSuccess: (result) => {
-      setDrainError(null);
+      setActionError(null);
       setDrainResult(result);
       setSelectedNode(result.node_id);
       void queryClient.invalidateQueries({ queryKey: ['admin', 'node', result.node_id] });
@@ -102,7 +103,25 @@ export default function NodeMaintenancePanel() {
     },
     onError: (error: Error) => {
       // 409 when the node is already draining; 404 for an unknown node.
-      setDrainError(error.message);
+      setActionError({ title: 'Drain was refused', message: error.message });
+    },
+  });
+
+  const activate = useMutation({
+    mutationFn: (nodeId: string) => opsApi.activateNode(nodeId),
+    onSuccess: (result) => {
+      setActionError(null);
+      setDrainResult((current) => (current?.node_id === result.node_id ? null : current));
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'node', result.node_id] });
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'cluster-nodes'] });
+      toast({
+        title: 'Node returned to service',
+        description: `${result.node_id} takes new VMs again; ${result.migrations_cancelled} queued migrations cancelled.`,
+      });
+    },
+    onError: (error: Error) => {
+      // 409 when it is already in service or the peer cannot be asked.
+      setActionError({ title: 'Return to service was refused', message: error.message });
     },
   });
 
@@ -118,6 +137,14 @@ export default function NodeMaintenancePanel() {
     }
     drain.mutate(drainTarget);
     setDrainTarget(null);
+  };
+
+  const handleActivateConfirm = () => {
+    if (!activateTarget) {
+      return;
+    }
+    activate.mutate(activateTarget);
+    setActivateTarget(null);
   };
 
   return (
@@ -179,7 +206,8 @@ export default function NodeMaintenancePanel() {
             <CardTitle>Nodes</CardTitle>
             <CardDescription>
               Per-node capacity, reachability and drain state. Draining moves every drainable VM off the
-              node through the transfer machinery.
+              node through the transfer machinery; a draining or drained node takes no new VMs until it
+              is returned to service.
             </CardDescription>
           </div>
           <Button
@@ -198,11 +226,11 @@ export default function NodeMaintenancePanel() {
           </Button>
         </CardHeader>
         <CardContent className="space-y-4">
-          {drainError ? (
+          {actionError ? (
             <Alert variant="destructive">
               <AlertTriangle className="h-4 w-4" />
-              <AlertTitle>Drain was refused</AlertTitle>
-              <AlertDescription>{drainError}</AlertDescription>
+              <AlertTitle>{actionError.title}</AlertTitle>
+              <AlertDescription>{actionError.message}</AlertDescription>
             </Alert>
           ) : null}
 
@@ -221,7 +249,7 @@ export default function NodeMaintenancePanel() {
                   <TableHead>Storage free</TableHead>
                   <TableHead>VMs</TableHead>
                   <TableHead>Reachable</TableHead>
-                  <TableHead>Drain</TableHead>
+                  <TableHead>State</TableHead>
                   <TableHead className="text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
@@ -231,6 +259,15 @@ export default function NodeMaintenancePanel() {
                     node.mem_total_mb > 0
                       ? Math.min(100, Math.round((node.mem_allocated_mb / node.mem_total_mb) * 100))
                       : 0;
+                  // The selected node's detail is polled while it drains, so it
+                  // is fresher than the inventory row.
+                  // A peer that does not answer has an unknown state, not an active one.
+                  const state =
+                    selectedNode === node.node_id && detail
+                      ? detail.drain_state
+                      : (node.drain_state ?? (node.reachable ? 'active' : 'unknown'));
+                  // It takes no new VMs or inbound migrations until returned.
+                  const inMaintenance = state === 'draining' || state === 'drained';
                   return (
                     <TableRow key={node.node_id}>
                       <TableCell className="font-mono text-xs">{node.node_id}</TableCell>
@@ -252,30 +289,38 @@ export default function NodeMaintenancePanel() {
                         </StatusIndicator>
                       </TableCell>
                       <TableCell>
-                        {selectedNode === node.node_id && detail ? (
-                          <Badge variant={DRAIN_BADGE[detail.drain_state] ?? 'outline'}>
-                            {detail.drain_state}
-                          </Badge>
-                        ) : (
-                          <span className="text-xs text-muted-foreground">—</span>
-                        )}
+                        <Badge variant={DRAIN_BADGE[state] ?? 'outline'}>{state}</Badge>
                       </TableCell>
                       <TableCell className="text-right">
                         <div className="flex justify-end gap-2">
                           <Button variant="outline" size="sm" onClick={() => setSelectedNode(node.node_id)}>
                             Inspect
                           </Button>
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            onClick={() => {
-                              setDrainTarget(node.node_id);
-                              setDrainError(null);
-                            }}
-                          >
-                            <Power className="mr-1 h-3 w-3" />
-                            Drain
-                          </Button>
+                          {inMaintenance ? (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                setActivateTarget(node.node_id);
+                                setActionError(null);
+                              }}
+                            >
+                              <RotateCcw className="mr-1 h-3 w-3" />
+                              Return to service
+                            </Button>
+                          ) : (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                setDrainTarget(node.node_id);
+                                setActionError(null);
+                              }}
+                            >
+                              <Power className="mr-1 h-3 w-3" />
+                              Drain
+                            </Button>
+                          )}
                         </div>
                       </TableCell>
                     </TableRow>
@@ -291,10 +336,12 @@ export default function NodeMaintenancePanel() {
                 <div>
                   <p className="font-medium">Node {selectedNode}</p>
                   <p className="text-sm text-muted-foreground">
-                    {detail
-                      ? `${detail.vm_count} VMs · drain state ${detail.drain_state}`
-                      : detailQuery.error instanceof Error
-                        ? detailQuery.error.message
+                    {detailQuery.error instanceof Error
+                      ? detailQuery.error.message
+                      : detail
+                        ? `${detail.vm_count} VMs · drain state ${detail.drain_state}${
+                            detail.jobs_running ? ` · running jobs: ${detail.jobs_running}` : ''
+                          }`
                         : 'Loading node detail…'}
                   </p>
                 </div>
@@ -388,8 +435,8 @@ export default function NodeMaintenancePanel() {
             <DialogTitle>Drain node {drainTarget}</DialogTitle>
             <DialogDescription>
               Every drainable VM is moved to a same-architecture peer, starting with the one with the
-              median measured bandwidth. The node then stops accepting new VMs. This cannot be undone
-              from this dialog.
+              median measured bandwidth. Running fabric jobs and work units finish where they are. The
+              node takes no new VMs or inbound migrations until you return it to service.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -399,6 +446,27 @@ export default function NodeMaintenancePanel() {
             <Button variant="destructive" onClick={handleDrainConfirm} disabled={drain.isPending}>
               {drain.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
               Start drain
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={activateTarget !== null} onOpenChange={(open) => (!open ? setActivateTarget(null) : undefined)}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Return node {activateTarget} to service</DialogTitle>
+            <DialogDescription>
+              The node takes new VMs and inbound migrations again. Migrations its drain has not started
+              yet are cancelled; VMs that already moved stay where they are.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setActivateTarget(null)}>
+              Cancel
+            </Button>
+            <Button onClick={handleActivateConfirm} disabled={activate.isPending}>
+              {activate.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+              Confirm
             </Button>
           </DialogFooter>
         </DialogContent>

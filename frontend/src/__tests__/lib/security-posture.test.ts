@@ -10,7 +10,6 @@ const metrics: SecurityMetrics = {
   complianceScore: 80,
   threatLevel: 'low',
   activeThreats: 0,
-  blockedThreats: 0,
   vulnerabilityCount: { critical: 0, high: 0, medium: 0, low: 0, info: 0 },
 };
 

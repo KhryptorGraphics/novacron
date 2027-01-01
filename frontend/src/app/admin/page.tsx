@@ -13,7 +13,9 @@ import {
   ScrollText,
   Server,
   Shield,
+  Store,
   UserCheck,
+  Workflow,
 } from 'lucide-react';
 
 import { ErrorBoundary } from '@/components/error-boundary';
@@ -21,6 +23,7 @@ import { SkipToMain } from '@/components/accessibility/a11y-components';
 import BackupsInventoryPanel from '@/components/admin/BackupsInventoryPanel';
 import LogsViewerPanel from '@/components/admin/LogsViewerPanel';
 import NodeMaintenancePanel from '@/components/admin/NodeMaintenancePanel';
+import OrchestrationPanel from '@/components/admin/OrchestrationPanel';
 import RolePermissionManager from '@/components/admin/RolePermissionManager';
 import WorkUnitsPanel from '@/components/admin/WorkUnitsPanel';
 import SecurityComplianceDashboard from '@/components/security/SecurityComplianceDashboard';
@@ -211,6 +214,12 @@ export default function AdminDashboard() {
       icon: <ScrollText className="h-4 w-4" />,
       content: <LogsViewerPanel />,
     },
+    {
+      id: 'orchestration',
+      label: 'Orchestration',
+      icon: <Workflow className="h-4 w-4" />,
+      content: <OrchestrationPanel />,
+    },
   ];
 
   return (
@@ -262,6 +271,13 @@ export default function AdminDashboard() {
                         {unacknowledgedAlerts > 99 ? '99+' : unacknowledgedAlerts}
                       </span>
                     ) : null}
+                  </Link>
+                  <Link
+                    href="/admin/marketplace"
+                    className={buttonVariants({ variant: 'outline', size: 'sm' })}
+                  >
+                    <Store className="mr-2 h-4 w-4" />
+                    Marketplace
                   </Link>
                   <ThemeToggle />
                 </div>

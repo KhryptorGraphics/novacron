@@ -112,7 +112,9 @@ function formatNumber(value: number | null | undefined, digits = 0): string {
   return value.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
-function formatUsd(value: number | null | undefined): string {
+// Rates and unit prices carry up to 8 decimals (invoice_lines.unit_price_usd is
+// NUMERIC(18,8)); rounding them harder would show a priced meter as free.
+function formatUsd(value: number | null | undefined, maximumFractionDigits = 8): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     return '—';
   }
@@ -121,8 +123,35 @@ function formatUsd(value: number | null | undefined): string {
     style: 'currency',
     currency: 'USD',
     minimumFractionDigits: 2,
-    maximumFractionDigits: 4,
+    maximumFractionDigits,
   });
+}
+
+// paymentReturnNotice words the alert shown after a Stripe redirect: only a
+// `paid` invoice is reported as paid.
+function paymentReturnNotice(invoice: Invoice | null, error: string | null): { title: string; description: string } {
+  if (error) {
+    return {
+      title: 'Payment processing',
+      description: `The invoice status could not be read: ${error}. Reload this page to check again.`,
+    };
+  }
+  if (!invoice) {
+    return { title: 'Payment processing', description: 'Checking the invoice status…' };
+  }
+  if (invoice.status === 'paid') {
+    return { title: 'Payment confirmed', description: `Invoice ${invoice.number} is marked paid.` };
+  }
+  if (invoice.status === 'void') {
+    return {
+      title: 'Invoice voided',
+      description: `Invoice ${invoice.number} was voided and is not marked paid. If you were charged, contact your administrator.`,
+    };
+  }
+  return {
+    title: 'Payment processing',
+    description: `The payment for ${invoice.number} is not confirmed yet. Reload this page to check again.`,
+  };
 }
 
 function usageTotal(summary: BillingUsageSummary | null): number {
@@ -250,7 +279,11 @@ export default function BillingPage() {
   const [payError, setPayError] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [detail, setDetail] = useState<Invoice | null>(null);
-  const paidNotice = searchParams.get('paid') === '1';
+  // Stripe redirects back to ?invoice=<id>&paid=1. The query is only a claim,
+  // so the notice reports what the invoice itself says.
+  const returnedInvoiceId = searchParams.get('paid') === '1' ? searchParams.get('invoice') : null;
+  const [returnedInvoice, setReturnedInvoice] = useState<Invoice | null>(null);
+  const [returnedInvoiceError, setReturnedInvoiceError] = useState<string | null>(null);
 
   // Raw usage events are read lazily the first time the section is opened;
   // the list is paged like invoices.
@@ -345,6 +378,28 @@ export default function BillingPage() {
   useEffect(() => {
     void loadInvoices();
   }, [loadInvoices]);
+
+  useEffect(() => {
+    if (!returnedInvoiceId) {
+      return undefined;
+    }
+    let cancelled = false;
+    void billingApi.getInvoice(returnedInvoiceId).then(
+      (invoice) => {
+        if (!cancelled) {
+          setReturnedInvoice(invoice);
+        }
+      },
+      (lookupError) => {
+        if (!cancelled) {
+          setReturnedInvoiceError(lookupError instanceof Error ? lookupError.message : 'unknown error');
+        }
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [returnedInvoiceId]);
 
   const refreshSummary = async () => {
     setRefreshing(true);
@@ -528,6 +583,7 @@ export default function BillingPage() {
   const totals = summary?.totals ?? null;
   const hasActivity = usageTotal(summary) > 0;
   const unpriced = isUnpriced(summary?.rate_card);
+  const returnNotice = returnedInvoiceId ? paymentReturnNotice(returnedInvoice, returnedInvoiceError) : null;
 
   return (
     <AuthGuard>
@@ -600,12 +656,12 @@ export default function BillingPage() {
               <MetricCard
                 title="vCPU hours"
                 value={formatNumber(totals?.vcpu_hours, 2)}
-                description={`${formatNumber(totals?.vcpu_seconds, 0)} vCPU seconds from VM row timestamps.`}
+                description={`${formatNumber(totals?.vcpu_seconds, 0)} vCPU seconds metered as \`vcpu_seconds\` usage events for running KVM guests.`}
                 icon={<Gauge className="h-4 w-4 text-muted-foreground" />}
               />
               <MetricCard
                 title="Estimated cost (USD)"
-                value={formatUsd(totals?.estimated_cost_usd)}
+                value={formatUsd(totals?.estimated_cost_usd, 4)}
                 description={
                   unpriced
                     ? 'Computed with the configured rate card; every rate is 0, so this total is unpriced.'
@@ -682,13 +738,11 @@ export default function BillingPage() {
           </>
         ) : null}
 
-        {paidNotice ? (
+        {returnNotice ? (
           <Alert>
             <Receipt className="h-4 w-4" />
-            <AlertTitle>Payment confirmed</AlertTitle>
-            <AlertDescription>
-              Stripe reported this invoice paid. The list below has been refreshed.
-            </AlertDescription>
+            <AlertTitle>{returnNotice.title}</AlertTitle>
+            <AlertDescription>{returnNotice.description}</AlertDescription>
           </Alert>
         ) : null}
 
@@ -1013,7 +1067,7 @@ export default function BillingPage() {
                         {line.quantity.toLocaleString('en-US', { maximumFractionDigits: 6 })} {line.unit}
                       </TableCell>
                       <TableCell className="text-right font-mono text-sm">
-                        {formatCents(Math.round(line.unit_price_usd * 100))}
+                        {formatUsd(line.unit_price_usd)}
                       </TableCell>
                       <TableCell className="text-right font-mono text-sm">
                         {formatCents(line.amount_cents)}

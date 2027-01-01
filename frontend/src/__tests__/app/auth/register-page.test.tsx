@@ -37,7 +37,6 @@ jest.mock('@/components/auth/RegistrationWizard', () => ({
           password: 'SecurePassword123!',
           confirmPassword: 'SecurePassword123!',
           organizationName: 'NovaCorp',
-          organizationSize: '51-200',
           phone: '+1-555-0100',
           acceptTerms: true,
           enableTwoFactor: true,
@@ -74,6 +73,8 @@ describe('RegisterPage', () => {
         lastName: 'Doe',
         email: 'jane@example.com',
         password: 'SecurePassword123!',
+        phone: '+1-555-0100',
+        organizationName: 'NovaCorp',
       });
     });
   });
