@@ -24,7 +24,7 @@ which overstate completion and should not be trusted.
   (one file per worker; `Main.txt` holds the joins and final runs) and, for
   the dependency updates, `docs/evidence/dependabot-2026-12-06/`.
 
-## Build-tag cleanup and analytics history — 2027-01-02
+## Build-tag cleanup and analytics history — 2027-01-01
 
 - **Abandoned build-tag cohorts deleted [cleanup].** The 14 files behind
   `novacron_vm_advanced_migration` and `novacron_vm_distribution` in
@@ -33,7 +33,12 @@ which overstate completion and should not be trusted.
   They are removed from HEAD (git history retains them). `scripts/build-tag-baseline.txt`
   and `scripts/normalize-build-errors.awk` are deleted and `scripts/check-build-tags.sh`
   is now a supported-tags-only compiler gate (default build plus the eight
-  `novacron_*` tags).
+  `novacron_*` tags). `backend/core/vm/ebpf_programs/` (only built the removed
+  eBPF cohort) is deleted and `.sonarcloud.properties` no longer excludes it;
+  `docs/WAN_MIGRATION.md` moved to `docs/archive/reports/docs/WAN_MIGRATION.md`
+  because it documented the deleted `vm` WAN APIs. `backend/core/go.mod`/`go.sum`
+  were tidied (drop the now-unused `github.com/cilium/ebpf` and
+  `github.com/sirupsen/logrus`).
 - **Analytics charts recorded history [implemented].** `/analytics` now charts
   the host history from `GET /api/v1/monitoring/metrics?timeRange=<seconds>`
   (CPU, memory, disk, network) and per-VM history from
@@ -42,6 +47,15 @@ which overstate completion and should not be trusted.
   intentionally unavailable" copy is removed from the page and the dashboard.
   `frontend/src/lib/metrics-chart.ts` holds the shared `clampPercent` and
   `vmHistoryChartPoints` helpers used by both `/analytics` and `VMMetricsCard`.
+  The canonical browser smoke spec mocks both history routes and asserts the
+  `/analytics` Host and VM metric history charts.
+- **Verification [ran].** `backend/core`: `go build ./...` and `go vet ./vm/`
+  clean; `backend/examples`: `go build ./...` clean;
+  `scripts/check-build-tags.sh` → `RESULT: pass=9 fail=0` (exit 0);
+  frontend `tsc --noEmit`, eslint on touched files, `next build` exit 0;
+  Jest suites `analytics-page`, `analytics-page.roles`, `VMMetricsCard`,
+  `dashboard-page`, `UnifiedDashboard.roles` — 19 tests passed. CI on
+  `a14b97c6`: `CI - Canonical Verification` and `E2E Tests` success.
 
 ## Leftover sweep: dead code, placement constraints, honest mappings — 2027-01-01
 

@@ -1,5 +1,10 @@
 # WAN Migration in NovaCron
 
+> **Archived, not shipped.** This document describes the `novacron_vm_advanced_migration`
+> / `novacron_vm_distribution` drafts in `backend/core/vm` that never compiled and were
+> deleted on 2027-01-01; the `vm.NewWANMigrationOptimizer` / `vm.NewDeltaSyncManager`
+> APIs and `backend/examples/wan_migration` example no longer exist. Kept for history only.
+
 This document explains how to use the WAN-optimized migration capabilities in NovaCron for efficient VM migrations over wide-area networks.
 
 ## Overview
