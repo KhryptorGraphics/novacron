@@ -37,18 +37,6 @@ pydantic>=2.0.0,<3.0.0
 pydantic-settings>=2.0.0,<3.0.0
 httpx>=0.24.0,<1.0.0
 
-# --- Database & cache ---
-sqlalchemy>=2.0.0,<3.0.0
-alembic>=1.11.0,<2.0.0
-redis>=4.5.0,<5.0.0
-# aioredis>=2.0.0,<3.0.0 was dropped (novacron-sdu): every aioredis release does
-# `from distutils.version import StrictVersion`, and distutils was removed from
-# the stdlib in CPython 3.12, so 2.0.1 — the final release of the now-archived
-# project — dies with ModuleNotFoundError on this interpreter. redis>=4.2 ships
-# the supported replacement (redis.asyncio), and nothing in ai_engine imports
-# aioredis.
-psycopg2-binary>=2.9.10,<3.0.0   # FIX: was >=2.9.0 — 2.9.10 is the lowest release with cp313/aarch64 wheels
-
 # --- Monitoring & logging ---
 prometheus-client>=0.17.0,<1.0.0
 structlog>=23.0.0,<24.0.0
