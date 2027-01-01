@@ -351,6 +351,41 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
         currentMemoryUsage: 61.2,
         currentDiskUsage: 55.1,
         currentNetworkUsage: 128.4,
+        history: {
+          rangeSeconds: Number(url.searchParams.get('timeRange') ?? '3600'),
+          bucketSeconds: 60,
+          points: [
+            {
+              timestamp: '2026-04-17T23:59:00Z',
+              cpuUsage: 40,
+              memoryUsage: 60,
+              diskUsage: 55,
+              networkUsage: 1.2,
+            },
+            {
+              timestamp: '2026-04-18T00:00:00Z',
+              cpuUsage: 42.5,
+              memoryUsage: 61.2,
+              diskUsage: 55.1,
+              networkUsage: 1.5,
+            },
+          ],
+        },
+      });
+      return;
+    }
+
+    const vmHistoryMatch = path.match(/^\/api\/v1\/vms\/([^/]+)\/metrics\/history$/);
+    if (vmHistoryMatch && method === 'GET') {
+      const [, vmId] = vmHistoryMatch;
+      await fulfillJson({
+        id: vmId,
+        range: url.searchParams.get('range') ?? '1h',
+        step_seconds: 30,
+        points: [
+          { timestamp: '2026-04-17T23:59:00Z', cpu_usage: 12.5, memory_usage: 40 },
+          { timestamp: '2026-04-18T00:00:00Z', cpu_usage: 20, memory_usage: 42 },
+        ],
       });
       return;
     }
@@ -666,7 +701,12 @@ test('canonical release routes load and support live rehabbed flows', async ({ p
 
   await page.goto('/analytics');
   await expect(page.getByRole('heading', { name: 'Analytics' })).toBeVisible();
-  await expect(page.getByText('Historical trends are intentionally unavailable')).toBeVisible();
+  await expect(page.getByText('Host metric history')).toBeVisible();
+  await expect(page.getByText('VM metric history')).toBeVisible();
+  await expect(
+    page.getByRole('img', { name: 'Host CPU, memory and disk usage over the last 1h' }),
+  ).toBeVisible();
+  await expect(page.getByRole('img', { name: 'CPU and memory usage over the last 1h' })).toBeVisible();
 
   await page.goto('/settings');
   await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
