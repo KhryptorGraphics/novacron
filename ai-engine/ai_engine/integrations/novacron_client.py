@@ -5,9 +5,13 @@ on 401) and bounded retries. Metric row mappers turn the canonical NovaCron
 monitoring payloads into the feature shapes the models were trained on:
 
 - Failure prediction / anomaly detection: rows with ``node_id``, ``timestamp``
-  and measured ``cpu_usage`` / ``memory_usage`` / ``disk_usage`` /
-  ``network_usage`` keys. Keys are omitted when the backend has no sample
-  rather than filled with fabricated values.
+  and the names the models are trained on: ``cpu_utilization`` /
+  ``memory_utilization`` / ``disk_utilization`` as 0-1 fractions, and
+  ``cpu_load_1min`` / ``cpu_load_5min`` / ``cpu_load_15min``. Keys are
+  omitted when the backend has no sample rather than filled with fabricated
+  values: VM rows never carry disk or load. The host's network figure is rx+tx
+  MiB/s combined, which none of the models' rx/tx byte features can take, so
+  it is not mapped.
 - Resource optimization: one host-level row with 0-1 utilization fractions,
   which is the only resource the backend instruments across all three of
   cpu/memory/storage.
@@ -36,6 +40,9 @@ class NovaCronAPIError(RuntimeError):
 
 # Largest ?limit= the api-server accepts on GET /api/v1/monitoring/vms.
 _VM_PAGE_LIMIT = 1000
+
+# The api-server reports utilization in percent; the models take fractions.
+_PERCENT = 100.0
 
 _FRACTION_TRIM = re.compile(r"(\.\d{6})\d+")
 
@@ -199,12 +206,13 @@ def fetch_metric_rows(host: Dict[str, Any], vms: List[Dict[str, Any]],
     rows: List[Dict[str, Any]] = []
 
     host_row: Dict[str, Any] = {"node_id": "host", "timestamp": timestamp}
-    measured = _measured(host_row, "cpu_usage", host.get("currentCpuUsage"))
-    measured |= _measured(host_row, "memory_usage", host.get("currentMemoryUsage"))
-    measured |= _measured(host_row, "disk_usage", host.get("currentDiskUsage"))
-    measured |= _measured(host_row, "network_usage", host.get("currentNetworkUsage"))
-    for key in ("loadAverage1m", "loadAverage5m", "loadAverage15m"):
-        measured |= _measured(host_row, key, host.get(key))
+    measured = _measured(host_row, "cpu_utilization", host.get("currentCpuUsage"), per=_PERCENT)
+    measured |= _measured(host_row, "memory_utilization", host.get("currentMemoryUsage"), per=_PERCENT)
+    measured |= _measured(host_row, "disk_utilization", host.get("currentDiskUsage"), per=_PERCENT)
+    for key, field in (("cpu_load_1min", "loadAverage1m"),
+                       ("cpu_load_5min", "loadAverage5m"),
+                       ("cpu_load_15min", "loadAverage15m")):
+        measured |= _measured(host_row, key, host.get(field))
     if measured:
         rows.append(host_row)
 
@@ -217,8 +225,8 @@ def fetch_metric_rows(host: Dict[str, Any], vms: List[Dict[str, Any]],
             row["name"] = vm["name"]
         if vm.get("status"):
             row["status"] = vm["status"]
-        measured = _measured(row, "cpu_usage", vm.get("cpuUsage"))
-        measured |= _measured(row, "memory_usage", vm.get("memoryUsage"))
+        measured = _measured(row, "cpu_utilization", vm.get("cpuUsage"), per=_PERCENT)
+        measured |= _measured(row, "memory_utilization", vm.get("memoryUsage"), per=_PERCENT)
         if measured:
             rows.append(row)
 
@@ -246,14 +254,14 @@ def fetch_resource_frame(host: Dict[str, Any]) -> Optional["pd.DataFrame"]:
     host_id = host.get("hostname") if isinstance(host.get("hostname"), str) else "host"
     return pd.DataFrame([{
         "resource_id": host_id,
-        "cpu_utilization": measured[0] / 100.0,
-        "memory_utilization": measured[1] / 100.0,
-        "storage_utilization": measured[2] / 100.0,
+        "cpu_utilization": measured[0] / _PERCENT,
+        "memory_utilization": measured[1] / _PERCENT,
+        "storage_utilization": measured[2] / _PERCENT,
     }])
 
 
-def _measured(row: Dict[str, Any], key: str, value: Any) -> bool:
+def _measured(row: Dict[str, Any], key: str, value: Any, per: float = 1.0) -> bool:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        row[key] = float(value)
+        row[key] = float(value) / per
         return True
     return False

@@ -1,8 +1,9 @@
 """
 Anomaly detection system for NovaCron.
 
-Detects security and performance anomalies with 98.5% accuracy using
-ensemble methods, statistical analysis, and deep learning approaches.
+Detects security and performance anomalies with an ensemble of isolation
+forest, LOF and one-class SVM (plus autoencoder and LSTM detectors when their
+libraries are installed) and per-feature statistical fences.
 """
 
 import logging
@@ -85,9 +86,6 @@ class AnomalyDetectionModel(BaseMLModel):
         
         # Anomaly type classifiers
         self._anomaly_classifiers: Dict[str, Any] = {}
-        
-        # Performance target
-        self._target_accuracy = 0.985
     
     def train(self, X: pd.DataFrame, y: Optional[pd.Series] = None,
               validation_data: Optional[Tuple[pd.DataFrame, Optional[pd.Series]]] = None) -> Dict[str, float]:
@@ -249,15 +247,19 @@ class AnomalyDetectionModel(BaseMLModel):
         Returns:
             Anomaly scores (higher = more anomalous)
         """
+        _, X_scaled = self._prepare(X)
+        return self._score_scaled(X_scaled)
+
+    def _prepare(self, X: pd.DataFrame) -> Tuple[pd.DataFrame, np.ndarray]:
+        """Extracted features of X aligned to the training columns, and scaled."""
         if not self.is_trained:
             raise ValueError("Model must be trained before making predictions")
         
-        # Extract features and preprocess. Requests may carry fewer or more
-        # metrics than training did: align to the training columns.
-        X_features = self._feature_extractor.extract_features(X)
-        X_features = X_features.reindex(columns=self._feature_names, fill_value=0.0)
-        X_scaled = self._scaler.transform(X_features)
-        return self._score_scaled(X_scaled)
+        # Requests may carry fewer or more metrics than training did: align to
+        # the training columns.
+        features = self._feature_extractor.extract_features(X)
+        features = features.reindex(columns=self._feature_names, fill_value=0.0)
+        return features, self._scaler.transform(features)
 
     def _score_scaled(self, X_scaled: np.ndarray) -> np.ndarray:
         """Ensemble anomaly scores for already extracted and scaled rows."""
@@ -330,14 +332,14 @@ class AnomalyDetectionModel(BaseMLModel):
         Returns:
             List of anomaly classification results
         """
-        anomaly_scores = self.decision_function(X)
-        predictions = self.predict(X)
+        features, X_scaled = self._prepare(X)
+        anomaly_scores = self._score_scaled(X_scaled)
         
         results = []
-        for i, (score, is_anomaly) in enumerate(zip(anomaly_scores, predictions)):
-            if is_anomaly:
+        for i, score in enumerate(anomaly_scores):
+            if score > self._decision_threshold:
                 # Classify anomaly type
-                anomaly_types = self._classify_anomaly_type(X.iloc[i:i+1])
+                anomaly_types = self._classify_anomaly_type(features.iloc[i], X_scaled[i])
                 
                 result = {
                     'index': i,
@@ -608,27 +610,33 @@ class AnomalyDetectionModel(BaseMLModel):
         # For now, implement placeholder
         logger.info("Anomaly type classifiers not implemented yet")
     
-    def _classify_anomaly_type(self, X: pd.DataFrame) -> List[str]:
-        """Classify the type of detected anomaly."""
-        # Placeholder implementation - would use trained classifiers
+    def _classify_anomaly_type(self, features: pd.Series, scaled: np.ndarray) -> List[str]:
+        """Classify the type of detected anomaly by rule.
+
+        Utilization is a 0-1 fraction, so near full is near full whatever the
+        training data held. Load and traffic have no natural limit: they count
+        when above the upper fence of the training distribution.
+        """
+        above_training = {
+            name for name, value in zip(self._feature_names, scaled)
+            if name in self._statistical_thresholds
+            and value > self._statistical_thresholds[name]['upper_bound']
+        }
         detected_types = []
         
-        # Simple rule-based classification
-        row = X.iloc[0]
-        
         # Check for performance anomalies
-        cpu_features = [col for col in X.columns if 'cpu' in col.lower()]
-        if cpu_features and any(row[col] > 0.9 for col in cpu_features if col in row.index):
+        if features.get('cpu_utilization', 0.0) > 0.9 or any(
+                name.startswith('cpu_') and name != 'cpu_utilization' for name in above_training):
             detected_types.append(AnomalyType.PERFORMANCE)
         
         # Check for resource anomalies
-        memory_features = [col for col in X.columns if 'memory' in col.lower()]
-        if memory_features and any(row[col] > 0.95 for col in memory_features if col in row.index):
+        if features.get('memory_utilization', 0.0) > 0.95:
             detected_types.append(AnomalyType.RESOURCE)
         
-        # Check for network anomalies
-        network_features = [col for col in X.columns if 'network' in col.lower()]
-        if network_features and any(row[col] > 1000 for col in network_features if col in row.index):
+        # Check for network anomalies (the rx/tx ratios only say which way
+        # traffic leans)
+        if any(name.startswith('network_') and not name.endswith('_ratio')
+               for name in above_training):
             detected_types.append(AnomalyType.NETWORK)
         
         return detected_types if detected_types else [AnomalyType.BEHAVIORAL]
@@ -732,9 +740,10 @@ class AnomalyDetectionService:
         # Metrics calculator
         self.metrics_calculator = MetricsCalculator()
         
-        # Anomaly buffer for trend analysis
+        # Anomaly buffer for trend analysis, and since when it is complete
         self._anomaly_history: List[Dict[str, Any]] = []
         self._max_history_size = 10000
+        self._history_since = utc_now()
     
     def _get_novacron_client(self) -> NovaCronClient:
         """Lazy NovaCron API client shared across monitoring cycles."""
@@ -796,13 +805,13 @@ class AnomalyDetectionService:
                 'anomaly_score': anomaly_results['anomaly_score'],
                 'anomaly_types': anomaly_results['anomaly_types'],
                 'severity': anomaly_results['severity'],
-                'threshold': self.settings.ml.anomaly_detection_threshold
+                'threshold': self.active_model._decision_threshold
             }
         )
         
         # Store anomaly for trend analysis
         if response.prediction == 1:
-            await self._store_anomaly(request, response, anomaly_results)
+            self._record_anomaly(request.request_id, request.features, anomaly_results)
             
             # Log high-severity anomalies
             if anomaly_results['severity'] in ['critical', 'high']:
@@ -842,6 +851,8 @@ class AnomalyDetectionService:
                 'timestamp': result['timestamp']
             }
             results.append(result_dict)
+            if result_dict['is_anomaly']:
+                self._record_anomaly(f"batch_{i}", data.iloc[i].dropna().to_dict(), result)
         
         return results
     
@@ -911,14 +922,18 @@ class AnomalyDetectionService:
             for anomaly_type in anomaly['anomaly_types']:
                 type_dist[anomaly_type] = type_dist.get(anomaly_type, 0) + 1
         
-        # Simple trend analysis
-        if len(recent_anomalies) >= 10:
-            recent_half = recent_anomalies[-len(recent_anomalies)//2:]
-            earlier_half = recent_anomalies[:len(recent_anomalies)//2]
+        # Trend: more detections in the later or the earlier half of the part
+        # of the window the history covers (the engine may have started in it).
+        if total_anomalies >= 10:
+            observed_from = max(cutoff_time, self._history_since)
+            midpoint = observed_from + (utc_now() - observed_from) / 2
+            later = sum(datetime.fromisoformat(anomaly['timestamp']) > midpoint
+                        for anomaly in recent_anomalies)
+            earlier = total_anomalies - later
             
-            if len(recent_half) > len(earlier_half):
+            if later > earlier:
                 trend = 'increasing'
-            elif len(recent_half) < len(earlier_half):
+            elif later < earlier:
                 trend = 'decreasing'
             else:
                 trend = 'stable'
@@ -954,8 +969,7 @@ class AnomalyDetectionService:
                 # Process results
                 for i, result in enumerate(anomaly_results):
                     if result['is_anomaly']:
-                        # Send alert for anomalies
-                        await self._send_anomaly_alert(metrics_data[i], result)
+                        self._log_anomaly(metrics_data[i], result)
                 
                 # Wait before next monitoring cycle
                 await asyncio.sleep(self.settings.monitoring.health_check_interval)
@@ -982,48 +996,38 @@ class AnomalyDetectionService:
             return None
         return fetch_metric_rows(host, vms)
     
-    async def _store_anomaly(self, request: PredictionRequest, response: PredictionResponse,
-                           anomaly_details: Dict[str, Any]) -> None:
-        """Store anomaly in history buffer."""
-        anomaly_record = {
-            'request_id': request.request_id,
+    def _record_anomaly(self, request_id: str, features: Dict[str, Any],
+                        result: Dict[str, Any]) -> None:
+        """Append a detected anomaly to the in-memory history behind
+        /api/v1/anomaly/trends (not kept across restarts)."""
+        self._anomaly_history.append({
+            'request_id': request_id,
             'timestamp': utc_now().isoformat(),
-            'anomaly_score': anomaly_details['anomaly_score'],
-            'anomaly_types': anomaly_details['anomaly_types'],
-            'severity': anomaly_details['severity'],
-            'confidence': response.confidence,
-            'features': request.features
-        }
-        
-        # Add to history buffer
-        self._anomaly_history.append(anomaly_record)
+            'anomaly_score': result['anomaly_score'],
+            'anomaly_types': result['anomaly_types'],
+            'severity': result['severity'],
+            'confidence': result['confidence'],
+            'features': features
+        })
         
         # Maintain buffer size
         if len(self._anomaly_history) > self._max_history_size:
-            self._anomaly_history = self._anomaly_history[-self._max_history_size:]
-        
-        # Store in database
-        # Implementation would store in PostgreSQL via SQLAlchemy
+            del self._anomaly_history[:-self._max_history_size]
+            self._history_since = datetime.fromisoformat(self._anomaly_history[0]['timestamp'])
     
-    async def _send_anomaly_alert(self, metrics_data: Dict[str, Any], 
-                                anomaly_result: Dict[str, Any]) -> None:
-        """Send anomaly alert to NovaCron alerting system."""
+    def _log_anomaly(self, metrics_data: Dict[str, Any],
+                     anomaly_result: Dict[str, Any]) -> None:
+        """Log an anomaly found by the monitoring loop (the engine raises no
+        alert in NovaCron)."""
         severity = anomaly_result['severity']
-        if severity in ['critical', 'high']:
-            logger.critical(
-                f"ANOMALY ALERT [{severity.upper()}]: "
-                f"Types: {anomaly_result['anomaly_types']} "
-                f"Score: {anomaly_result['anomaly_score']:.3f} "
-                f"Node: {metrics_data.get('node_id', 'unknown')}"
-            )
-        else:
-            logger.warning(
-                f"Anomaly detected [{severity}]: "
-                f"Types: {anomaly_result['anomaly_types']} "
-                f"Score: {anomaly_result['anomaly_score']:.3f}"
-            )
-        
-        # Integration with alerting system would go here
+        level = logging.CRITICAL if severity in ['critical', 'high'] else logging.WARNING
+        logger.log(
+            level,
+            f"Anomaly detected [{severity}]: "
+            f"Types: {anomaly_result['anomaly_types']} "
+            f"Score: {anomaly_result['anomaly_score']:.3f} "
+            f"Node: {metrics_data.get('node_id', 'unknown')}"
+        )
     
     async def _load_models(self) -> None:
         """Load existing models from storage."""

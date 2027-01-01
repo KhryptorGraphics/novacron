@@ -1,8 +1,8 @@
 """
 Intelligent workload placement optimization for NovaCron.
 
-Analyzes 100+ factors including resource availability, network topology,
-thermal conditions, and historical performance to determine optimal VM placement.
+Ranks candidate nodes for a workload with regression models over resource,
+performance, infrastructure, network and operational features.
 """
 
 import logging
@@ -62,9 +62,6 @@ class WorkloadPlacementModel(BaseMLModel):
         
         # Encoders for categorical features
         self._label_encoders: Dict[str, LabelEncoder] = {}
-        
-        # Placement factors configuration (100+ factors)
-        self._placement_factors = self._initialize_placement_factors()
         
         # Optimization weights
         self._objective_weights = {
@@ -238,122 +235,6 @@ class WorkloadPlacementModel(BaseMLModel):
         
         return detailed_predictions
     
-    def _initialize_placement_factors(self) -> Dict[str, Dict[str, Any]]:
-        """Initialize the 100+ placement factors configuration."""
-        factors = {
-            # Resource factors (20 factors)
-            'cpu_cores_available': {'weight': 0.15, 'type': 'continuous'},
-            'cpu_frequency': {'weight': 0.08, 'type': 'continuous'},
-            'cpu_architecture': {'weight': 0.05, 'type': 'categorical'},
-            'memory_available': {'weight': 0.15, 'type': 'continuous'},
-            'memory_bandwidth': {'weight': 0.08, 'type': 'continuous'},
-            'memory_type': {'weight': 0.03, 'type': 'categorical'},
-            'storage_available': {'weight': 0.12, 'type': 'continuous'},
-            'storage_type': {'weight': 0.08, 'type': 'categorical'},
-            'storage_iops': {'weight': 0.10, 'type': 'continuous'},
-            'storage_bandwidth': {'weight': 0.08, 'type': 'continuous'},
-            'network_bandwidth': {'weight': 0.12, 'type': 'continuous'},
-            'network_latency': {'weight': 0.10, 'type': 'continuous'},
-            'network_topology': {'weight': 0.05, 'type': 'categorical'},
-            'gpu_available': {'weight': 0.08, 'type': 'continuous'},
-            'gpu_memory': {'weight': 0.05, 'type': 'continuous'},
-            'gpu_compute_capability': {'weight': 0.05, 'type': 'continuous'},
-            'specialized_hardware': {'weight': 0.03, 'type': 'categorical'},
-            'hardware_generation': {'weight': 0.03, 'type': 'ordinal'},
-            'resource_overcommit_ratio': {'weight': 0.05, 'type': 'continuous'},
-            'resource_fragmentation': {'weight': 0.04, 'type': 'continuous'},
-            
-            # Performance factors (25 factors)
-            'historical_cpu_performance': {'weight': 0.08, 'type': 'continuous'},
-            'historical_memory_performance': {'weight': 0.06, 'type': 'continuous'},
-            'historical_disk_performance': {'weight': 0.07, 'type': 'continuous'},
-            'historical_network_performance': {'weight': 0.07, 'type': 'continuous'},
-            'benchmark_scores': {'weight': 0.10, 'type': 'continuous'},
-            'application_affinity': {'weight': 0.08, 'type': 'continuous'},
-            'workload_similarity': {'weight': 0.08, 'type': 'continuous'},
-            'cache_locality': {'weight': 0.05, 'type': 'continuous'},
-            'numa_topology': {'weight': 0.04, 'type': 'categorical'},
-            'cpu_cache_size': {'weight': 0.03, 'type': 'continuous'},
-            'memory_locality': {'weight': 0.04, 'type': 'continuous'},
-            'io_scheduler': {'weight': 0.02, 'type': 'categorical'},
-            'kernel_version': {'weight': 0.02, 'type': 'categorical'},
-            'hypervisor_type': {'weight': 0.03, 'type': 'categorical'},
-            'virtualization_overhead': {'weight': 0.04, 'type': 'continuous'},
-            'container_runtime': {'weight': 0.02, 'type': 'categorical'},
-            'security_features': {'weight': 0.03, 'type': 'categorical'},
-            'performance_isolation': {'weight': 0.04, 'type': 'continuous'},
-            'qos_guarantees': {'weight': 0.05, 'type': 'continuous'},
-            'sla_requirements': {'weight': 0.06, 'type': 'continuous'},
-            'latency_sensitivity': {'weight': 0.07, 'type': 'continuous'},
-            'throughput_requirements': {'weight': 0.06, 'type': 'continuous'},
-            'burstability': {'weight': 0.04, 'type': 'continuous'},
-            'scalability_requirements': {'weight': 0.05, 'type': 'continuous'},
-            'fault_tolerance_level': {'weight': 0.04, 'type': 'ordinal'},
-            
-            # Infrastructure factors (20 factors)
-            'datacenter_location': {'weight': 0.08, 'type': 'categorical'},
-            'rack_position': {'weight': 0.03, 'type': 'categorical'},
-            'power_efficiency': {'weight': 0.07, 'type': 'continuous'},
-            'cooling_efficiency': {'weight': 0.06, 'type': 'continuous'},
-            'temperature': {'weight': 0.08, 'type': 'continuous'},
-            'humidity': {'weight': 0.03, 'type': 'continuous'},
-            'power_usage_effectiveness': {'weight': 0.05, 'type': 'continuous'},
-            'redundancy_level': {'weight': 0.06, 'type': 'ordinal'},
-            'backup_power': {'weight': 0.04, 'type': 'categorical'},
-            'network_redundancy': {'weight': 0.05, 'type': 'ordinal'},
-            'hardware_age': {'weight': 0.06, 'type': 'continuous'},
-            'maintenance_schedule': {'weight': 0.04, 'type': 'temporal'},
-            'failure_history': {'weight': 0.08, 'type': 'continuous'},
-            'mtbf_rating': {'weight': 0.05, 'type': 'continuous'},
-            'vendor_reputation': {'weight': 0.03, 'type': 'ordinal'},
-            'warranty_status': {'weight': 0.02, 'type': 'categorical'},
-            'compliance_certifications': {'weight': 0.03, 'type': 'categorical'},
-            'environmental_impact': {'weight': 0.04, 'type': 'continuous'},
-            'disaster_recovery_tier': {'weight': 0.05, 'type': 'ordinal'},
-            'physical_security_level': {'weight': 0.03, 'type': 'ordinal'},
-            
-            # Network factors (15 factors)
-            'network_distance': {'weight': 0.10, 'type': 'continuous'},
-            'hop_count': {'weight': 0.06, 'type': 'continuous'},
-            'bandwidth_cost': {'weight': 0.05, 'type': 'continuous'},
-            'network_congestion': {'weight': 0.08, 'type': 'continuous'},
-            'routing_efficiency': {'weight': 0.06, 'type': 'continuous'},
-            'cdn_proximity': {'weight': 0.07, 'type': 'continuous'},
-            'peering_agreements': {'weight': 0.04, 'type': 'categorical'},
-            'network_provider': {'weight': 0.05, 'type': 'categorical'},
-            'bgp_path_length': {'weight': 0.04, 'type': 'continuous'},
-            'packet_loss_rate': {'weight': 0.08, 'type': 'continuous'},
-            'jitter_variance': {'weight': 0.06, 'type': 'continuous'},
-            'network_security': {'weight': 0.05, 'type': 'ordinal'},
-            'firewall_rules': {'weight': 0.03, 'type': 'continuous'},
-            'load_balancer_affinity': {'weight': 0.04, 'type': 'continuous'},
-            'dns_resolution_time': {'weight': 0.02, 'type': 'continuous'},
-            
-            # Operational factors (20 factors)
-            'current_load': {'weight': 0.12, 'type': 'continuous'},
-            'load_trend': {'weight': 0.08, 'type': 'continuous'},
-            'capacity_utilization': {'weight': 0.10, 'type': 'continuous'},
-            'migration_cost': {'weight': 0.08, 'type': 'continuous'},
-            'deployment_time': {'weight': 0.06, 'type': 'continuous'},
-            'startup_time': {'weight': 0.04, 'type': 'continuous'},
-            'operational_cost': {'weight': 0.09, 'type': 'continuous'},
-            'licensing_cost': {'weight': 0.05, 'type': 'continuous'},
-            'staff_expertise': {'weight': 0.04, 'type': 'ordinal'},
-            'automation_level': {'weight': 0.05, 'type': 'ordinal'},
-            'monitoring_coverage': {'weight': 0.04, 'type': 'continuous'},
-            'alerting_efficiency': {'weight': 0.03, 'type': 'continuous'},
-            'incident_response_time': {'weight': 0.05, 'type': 'continuous'},
-            'change_management_maturity': {'weight': 0.03, 'type': 'ordinal'},
-            'documentation_quality': {'weight': 0.02, 'type': 'ordinal'},
-            'backup_strategy': {'weight': 0.04, 'type': 'ordinal'},
-            'disaster_recovery_rto': {'weight': 0.05, 'type': 'continuous'},
-            'disaster_recovery_rpo': {'weight': 0.05, 'type': 'continuous'},
-            'service_dependencies': {'weight': 0.06, 'type': 'continuous'},
-            'integration_complexity': {'weight': 0.04, 'type': 'continuous'},
-        }
-        
-        return factors
-    
     def _encode_features(self, X: pd.DataFrame, fit: bool = True) -> pd.DataFrame:
         """Encode categorical features."""
         X_encoded = X.copy()
@@ -507,7 +388,6 @@ class WorkloadPlacementModel(BaseMLModel):
             'scaler': self._scaler,
             'label_encoders': self._label_encoders,
             'feature_names': self._feature_names,
-            'placement_factors': self._placement_factors,
             'objective_weights': self._objective_weights,
             'metadata': self.metadata.model_dump()
         }
@@ -527,7 +407,6 @@ class WorkloadPlacementModel(BaseMLModel):
         self._scaler = model_data['scaler']
         self._label_encoders = model_data['label_encoders']
         self._feature_names = model_data['feature_names']
-        self._placement_factors = model_data['placement_factors']
         self._objective_weights = model_data['objective_weights']
         
         self.mark_trained(self._performance_model)
@@ -744,13 +623,6 @@ class WorkloadPlacementService:
         
         self.active_model = self.models[model_id]
         logger.info(f"Active placement model set to {model_id}")
-    
-    def get_placement_factors(self) -> Dict[str, Dict[str, Any]]:
-        """Get the complete list of placement factors."""
-        if not self.active_model:
-            return {}
-        
-        return self.active_model._placement_factors
     
     def update_objective_weights(self, weights: Dict[str, float]) -> None:
         """Update the objective function weights."""

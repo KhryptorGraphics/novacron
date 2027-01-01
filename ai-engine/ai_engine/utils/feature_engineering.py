@@ -55,6 +55,12 @@ class TimeSeriesFeatureExtractor:
             if column_sort not in df.columns:
                 df[column_sort] = pd.date_range(start='2024-01-01', periods=len(df), freq='1T')
             
+            # tsfresh computes features of every other column and fails on
+            # text (a monitoring row's name/status) or an all-null metric,
+            # which would replace the whole row with unrelated fallback names.
+            values = df.drop(columns=[column_id, column_sort]).select_dtypes(include=[np.number])
+            df = df[[column_id, column_sort, *values.dropna(axis=1, how='all').columns]]
+            
             # Extract tsfresh features
             extracted_features = extract_features(
                 df, column_id=column_id, column_sort=column_sort,
@@ -418,6 +424,11 @@ class AnomalyFeatureExtractor:
         
         for _, row in df.iterrows():
             features = {}
+            
+            # A frame of unlike rows (host and VM samples, mixed batch
+            # requests) holds NaN where a row lacks a metric; drop those so
+            # the row takes the feature default instead of feeding NaN.
+            row = row.dropna()
             
             # System resource features
             features.update(self._extract_system_features(row))

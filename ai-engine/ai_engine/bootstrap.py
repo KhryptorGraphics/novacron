@@ -111,7 +111,11 @@ def placement_dataset(samples: int, rng: np.random.Generator) -> tuple[pd.DataFr
 
 
 def anomaly_dataset(samples: int, rng: np.random.Generator) -> tuple[pd.DataFrame, pd.Series]:
-    """Host metrics with roughly 5% labelled anomalies (load or intrusion)."""
+    """Host metrics with roughly 5% labelled anomalies (load or intrusion).
+
+    Rows also carry what the monitoring loop reports, timestamps and load
+    averages, so that a real host is not anomalous just for having them.
+    """
     rows = pd.DataFrame({
         "cpu_utilization": np.clip(rng.normal(0.45, 0.12, samples), 0.0, 1.0),
         "memory_utilization": np.clip(rng.normal(0.55, 0.1, samples), 0.0, 1.0),
@@ -133,6 +137,18 @@ def anomaly_dataset(samples: int, rng: np.random.Generator) -> tuple[pd.DataFram
     rows.loc[intrusion, "suspicious_network_connections"] = rng.integers(3, 12, len(intrusion)).astype(float)
     rows.loc[intrusion, "network_tx_bytes"] = rng.uniform(5.0e6, 2.0e7, len(intrusion))
     label[anomalous] = 1
+
+    # A child stream, so the draws above and the other datasets stay the same.
+    monitored = rng.spawn(1)[0]
+    rows["timestamp"] = pd.Timestamp("2026-01-05", tz="UTC") + pd.to_timedelta(
+        monitored.integers(0, 7 * 24 * 3600, samples), unit="s")
+    # Load follows CPU use times the core count; overloaded hosts queue more.
+    load_1min = (rows["cpu_utilization"] * monitored.choice([4.0, 8.0, 16.0, 32.0], samples)
+                 * monitored.uniform(0.7, 1.3, samples))
+    load_1min.loc[load] *= monitored.uniform(1.5, 3.0, len(load))
+    rows["cpu_load_1min"] = load_1min
+    rows["cpu_load_5min"] = load_1min * monitored.uniform(0.9, 1.1, samples)
+    rows["cpu_load_15min"] = load_1min * monitored.uniform(0.9, 1.1, samples)
     return rows, pd.Series(label, name="is_anomaly")
 
 

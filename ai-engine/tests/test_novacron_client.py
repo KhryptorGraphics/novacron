@@ -6,6 +6,7 @@ metrics rather than fabricate them.
 """
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import httpx
 import pytest
@@ -172,10 +173,12 @@ class TestMetricRowMapping:
         assert node_ids == {"host", "vm-sampled"}
 
         host_row = next(r for r in rows if r["node_id"] == "host")
-        assert host_row["disk_usage"] == 70.0
+        assert host_row["disk_utilization"] == 0.7
+        # Combined MiB/s is not a byte count of either direction.
+        assert not any(key.startswith("network") for key in host_row)
         vm_row = next(r for r in rows if r["node_id"] == "vm-sampled")
-        assert vm_row["cpu_usage"] == 33.0
-        assert "memory_usage" not in vm_row  # unmeasured, not fabricated
+        assert vm_row["cpu_utilization"] == 0.33
+        assert "memory_utilization" not in vm_row  # unmeasured, not fabricated
 
     def test_empty_payload_returns_none(self):
         assert fetch_metric_rows({}, []) is None
@@ -236,6 +239,22 @@ class TestServiceFetchWiring:
         frame = await service._fetch_current_resource_states()
         assert frame is not None
         assert frame.iloc[0]["cpu_utilization"] == 0.8
+
+
+class TestEnvFile:
+    def test_shipped_example_applies_as_dot_env(self, tmp_path, monkeypatch):
+        """Copying .env.example to .env configures every settings group."""
+        example = (Path(__file__).parents[1] / ".env.example").read_text()
+        (tmp_path / ".env").write_text(
+            example + "\nML_PREDICTION_HORIZON=45\nSECURITY_API_KEY=from-dot-env\n")
+        monkeypatch.chdir(tmp_path)
+        for name in ("ML_PREDICTION_HORIZON", "SECURITY_API_KEY"):
+            monkeypatch.delenv(name, raising=False)
+
+        settings = Settings()
+
+        assert settings.ml.prediction_horizon == 45
+        assert settings.security.api_key == "from-dot-env"
 
 
 class TestProductionSecretGuards:

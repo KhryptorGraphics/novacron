@@ -1,8 +1,9 @@
 """
 AI-driven resource optimization for NovaCron.
 
-Provides intelligent resource allocation and scaling recommendations
-using reinforcement learning and predictive analytics.
+Recommends resource changes for a workload: regression models predict cost,
+performance, efficiency, sustainability and utilization, and rules turn them
+into an action.
 """
 
 import logging

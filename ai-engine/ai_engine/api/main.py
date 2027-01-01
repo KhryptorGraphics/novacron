@@ -470,19 +470,6 @@ async def batch_optimize_placement(
         raise _internal_error("Batch placement optimization")
 
 
-@app.get("/api/v1/placement/factors")
-async def get_placement_factors(
-    service: WorkloadPlacementService = Depends(get_placement_service)
-):
-    """Get the complete list of placement factors."""
-    try:
-        factors = service.get_placement_factors()
-        return {"placement_factors": factors, "total_factors": len(factors)}
-        
-    except Exception:
-        raise _internal_error("Listing placement factors")
-
-
 # Anomaly Detection API
 @app.post("/api/v1/anomaly/detect", response_model=PredictionResponse)
 async def detect_anomaly(

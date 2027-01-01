@@ -8,6 +8,7 @@ service for a real prediction.
 import asyncio
 import json
 
+import pandas as pd
 import pytest
 
 from ai_engine import bootstrap
@@ -16,6 +17,7 @@ from ai_engine.core.anomaly_detector import AnomalyDetectionService
 from ai_engine.core.failure_predictor import FailurePredictionService
 from ai_engine.core.resource_optimizer import ResourceOptimizationService
 from ai_engine.core.workload_optimizer import WorkloadPlacementService
+from ai_engine.integrations.novacron_client import fetch_metric_rows
 from ai_engine.models.base import PredictionRequest
 
 
@@ -100,6 +102,78 @@ def test_anomaly_model_separates_intrusion_from_normal_load(model_dir):
     assert normal.prediction == 0
     assert attack.prediction == 1
     assert attack.metadata["anomaly_score"] > normal.metadata["anomaly_score"]
+    # The reported threshold is the one that decided.
+    for response in (normal, attack):
+        assert (response.metadata["anomaly_score"] > response.metadata["threshold"]) \
+            == bool(response.prediction)
+
+
+def test_batch_anomalies_are_typed_by_what_is_high_and_counted(model_dir):
+    quiet = {"cpu_utilization": 0.45, "memory_utilization": 0.55, "disk_utilization": 0.35,
+             "network_rx_bytes": 1.0e6, "network_tx_bytes": 8.0e5}
+
+    async def run():
+        service = await _loaded(AnomalyDetectionService, model_dir)
+        results = await service.batch_detect(pd.DataFrame([
+            {**quiet, "cpu_utilization": 0.99, "memory_utilization": 0.99, "error_rate": 0.2},
+            {**quiet, "network_tx_bytes": 1.5e7, "failed_login_attempts": 45.0,
+             "suspicious_network_connections": 9.0},
+        ]))
+        return results, await service.get_anomaly_trends()
+
+    (overload, exfiltration), trends = asyncio.run(run())
+    # Ordinary byte rates are not a network anomaly.
+    assert {"performance", "resource"} <= set(overload["anomaly_types"])
+    assert "network" not in overload["anomaly_types"]
+    assert "network" in exfiltration["anomaly_types"]
+    assert "performance" not in exfiltration["anomaly_types"]
+    assert trends["total_anomalies"] == 2
+
+
+def test_monitoring_samples_reach_the_model_features(model_dir, monkeypatch):
+    """The api-server's percent samples arrive at the monitoring models as the
+    features they were trained on; what a VM row lacks is not fed as 0 or NaN."""
+    rows = fetch_metric_rows(
+        {"timestamp": "2026-09-26T03:00:00Z", "currentCpuUsage": 97.0,
+         "currentMemoryUsage": 40.0, "currentDiskUsage": 35.0, "currentNetworkUsage": 2.5,
+         "loadAverage1m": 6.0, "loadAverage5m": 5.0, "loadAverage15m": 4.0},
+        [{"vmId": "vm-1", "name": "web", "status": "running",
+          "cpuUsage": 83.0, "memoryUsage": 40.0}])
+
+    def record(model, calls):
+        real = model._scaler.transform
+
+        def transform(frame):
+            calls.append(frame)
+            return real(frame)
+
+        monkeypatch.setattr(model._scaler, "transform", transform)
+
+    async def run():
+        failure = await _loaded(FailurePredictionService, model_dir)
+        anomaly = await _loaded(AnomalyDetectionService, model_dir)
+        model = failure.active_model
+        failure_inputs, anomaly_inputs, scored = [], [], []
+        record(model, failure_inputs)
+        record(anomaly.active_model, anomaly_inputs)
+        ensemble = model._ensemble_proba
+        monkeypatch.setattr(model, "_ensemble_proba",
+                            lambda selected: scored.append(selected) or ensemble(selected))
+        for row in rows:
+            await failure.predict_failures(PredictionRequest(request_id="m", features=row))
+        await anomaly.batch_detect(pd.DataFrame(rows))
+        vm_input = failure_inputs[1]
+        lacking = [i for i, name in enumerate(model._feature_names) if vm_input[name].isna().all()]
+        return failure_inputs, anomaly_inputs[0], scored[1][0, lacking]
+
+    failure_inputs, anomaly_input, vm_lacking_scores = asyncio.run(run())
+    assert [float(frame["cpu_utilization__maximum"].iloc[0]) for frame in failure_inputs] \
+        == [0.97, 0.83]
+    assert list(anomaly_input["cpu_utilization"]) == [0.97, 0.83]
+    assert anomaly_input["cpu_load_1min"].iloc[0] == 6.0
+    assert not anomaly_input.isna().any().any()
+    # Features a VM row cannot supply score at the training median (scaled 0).
+    assert len(vm_lacking_scores) and not vm_lacking_scores.any()
 
 
 def test_placement_ranks_every_feasible_node(model_dir):

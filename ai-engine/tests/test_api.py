@@ -48,7 +48,6 @@ def mock_services():
         # Configure placement service mock
         placement_mock.optimize_placement = AsyncMock(return_value=[])
         placement_mock.batch_optimize = AsyncMock(return_value={})
-        placement_mock.get_placement_factors = Mock(return_value={})
         placement_metadata = _make_metadata("placement_v1", ModelType.WORKLOAD_PLACEMENT)
         placement_mock.active_model = MagicMock(metadata=placement_metadata)
         
@@ -263,19 +262,6 @@ class TestWorkloadPlacementAPI:
         
         data = response.json()
         assert "results" in data
-    
-    def test_get_placement_factors(self, client, mock_services):
-        """Test getting placement factors."""
-        mock_services['placement'].get_placement_factors.return_value = {
-            "cpu_cores": {"weight": 0.15, "type": "continuous"}
-        }
-        
-        response = client.get("/api/v1/placement/factors")
-        assert response.status_code == 200
-        
-        data = response.json()
-        assert "placement_factors" in data
-        assert "total_factors" in data
 
 
 class TestAnomalyDetectionAPI:

@@ -1,8 +1,9 @@
 """
 Predictive failure detection system for NovaCron.
 
-Implements ML models to predict hardware failures 15-30 minutes in advance
-using time-series analysis, anomaly detection, and ensemble methods.
+Estimates the risk that a node fails from time-series features of its metrics,
+with an XGBoost, random forest and isolation forest ensemble. How far ahead
+the risk applies is whatever the training labels meant.
 """
 
 import logging
@@ -49,7 +50,6 @@ class FailurePredictionModel(BaseMLModel):
         
         # Model configuration
         self._ensemble_weights = {'xgb': 0.5, 'rf': 0.3, 'isolation': 0.2}
-        self._prediction_horizon = 30  # minutes
         self._lookback_window = 24  # hours
         # IsolationForest decision_function range on the training matrix.
         # Request min/max collapses to NaN when a predict call has one row.
@@ -158,13 +158,15 @@ class FailurePredictionModel(BaseMLModel):
             raise ValueError("Model must be trained before making predictions")
         
         # Extract features and preprocess. A request may carry more or fewer
-        # metrics than training did; align to the training columns (missing
-        # features score as 0, unknown ones are ignored).
+        # metrics than training did; align to the training columns, ignoring
+        # unknown ones. A metric the row lacks (a VM row has no disk or
+        # temperature) is NaN here, passes the scaler unchanged and becomes
+        # scaled 0, the training median, not a measured 0.
         X_features = self._extract_ts_features(X)
         columns = getattr(self._scaler, "feature_names_in_", None)
         if columns is not None:
-            X_features = X_features.reindex(columns=list(columns), fill_value=0.0)
-        X_scaled = self._scaler.transform(X_features)
+            X_features = X_features.reindex(columns=list(columns))
+        X_scaled = np.nan_to_num(self._scaler.transform(X_features))
         X_selected = X_scaled[:, [X_features.columns.get_loc(col) for col in self._feature_names]]
         return self._ensemble_proba(X_selected)
 
@@ -185,8 +187,8 @@ class FailurePredictionModel(BaseMLModel):
     
     def _extract_ts_features(self, X: pd.DataFrame) -> pd.DataFrame:
         """Extract time-series features from raw metrics data."""
-        # Assume X contains columns: timestamp, node_id, cpu_usage, memory_usage, 
-        # disk_usage, network_usage, temperature, etc.
+        # Assume X contains columns: timestamp, node_id, and metrics such as
+        # cpu_utilization, memory_utilization, temperature, etc.
         
         if 'timestamp' not in X.columns:
             # Add synthetic timestamps if not present
@@ -542,12 +544,8 @@ class FailurePredictionService:
                     try:
                         response = await self.predict_failures(request)
                         
-                        # Store prediction result
-                        await self._store_prediction(request, response)
-                        
-                        # Send alerts if failure is predicted
                         if response.prediction == 1:
-                            await self._send_failure_alert(node_data, response)
+                            self._log_predicted_failure(node_data, response)
                             
                     except Exception as e:
                         logger.error(f"Prediction failed for node {node_data['node_id']}: {str(e)}")
@@ -578,19 +576,14 @@ class FailurePredictionService:
             return None
         return fetch_metric_rows(host, vms)
     
-    async def _store_prediction(self, request: PredictionRequest, response: PredictionResponse) -> None:
-        """Store prediction result in database."""
-        # Implementation would store in PostgreSQL via SQLAlchemy
-        pass
-    
-    async def _send_failure_alert(self, node_data: Dict[str, Any], response: PredictionResponse) -> None:
-        """Send failure alert to NovaCron alerting system."""
+    def _log_predicted_failure(self, node_data: Dict[str, Any], response: PredictionResponse) -> None:
+        """Log a failure predicted by the monitoring loop (the engine raises no
+        alert in NovaCron)."""
         logger.critical(
-            f"FAILURE ALERT: Node {node_data.get('node_id')} predicted to fail "
+            f"Node {node_data.get('node_id')} predicted to fail "
             f"within {self.settings.ml.prediction_horizon} minutes "
             f"(confidence: {response.confidence:.3f})"
         )
-        # Integration with alerting system would go here
     
     async def _load_models(self) -> None:
         """Load existing models from storage."""

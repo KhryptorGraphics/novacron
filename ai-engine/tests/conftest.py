@@ -18,10 +18,7 @@ from ai_engine.core.resource_optimizer import ResourceOptimizationService
 def mock_settings() -> Settings:
     """Create mock settings for testing."""
     settings = Settings()
-    settings.database.url = "sqlite:///:memory:"
-    settings.redis.url = "redis://localhost:6379/15"  # Use test DB
     settings.ml.model_storage_path = "/tmp/test-models"
-    settings.testing = True
     return settings
 
 

@@ -12,6 +12,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 import pandas as pd
+import pytest
 
 from ai_engine.core.anomaly_detector import AnomalyDetectionService
 from ai_engine.core.resource_optimizer import ResourceOptimizationService, ResourceRecommendation
@@ -78,13 +79,10 @@ async def test_anomaly_trends_exclude_stale_entries_without_raising(mock_anomaly
     a regression that makes the store and the cutoff disagree on awareness
     raises TypeError instead of filtering correctly."""
     service: AnomalyDetectionService = mock_anomaly_service
-    request = PredictionRequest(request_id="r1", features={"cpu": 0.9})
-    response = PredictionResponse(
-        request_id="r1", model_id="m1", prediction=1, response_time=0.01, confidence=0.9,
-    )
-    await service._store_anomaly(
-        request, response,
-        {"anomaly_score": 0.9, "anomaly_types": ["performance"], "severity": "high"},
+    service._record_anomaly(
+        "r1", {"cpu": 0.9},
+        {"anomaly_score": 0.9, "anomaly_types": ["performance"], "severity": "high",
+         "confidence": 0.9},
     )
     stale = dict(service._anomaly_history[-1])
     stale["timestamp"] = (utc_now() - timedelta(hours=2)).isoformat()
@@ -93,6 +91,31 @@ async def test_anomaly_trends_exclude_stale_entries_without_raising(mock_anomaly
     trends = await service.get_anomaly_trends(time_window=timedelta(hours=1))
 
     assert trends["total_anomalies"] == 1
+
+
+@pytest.mark.parametrize("engine_up, ages, trend", [
+    # Minutes since the engine started and minutes ago of each detection,
+    # against a one-hour window.
+    (120, [55] * 8 + [5] * 3, "decreasing"),
+    (120, [55] * 3 + [5] * 9, "increasing"),
+    (120, [55] * 6 + [5] * 6, "stable"),
+    (120, [5] * 9, "insufficient_data"),
+    (10, [9] * 5 + [1] * 5, "stable"),  # only the time since start counts
+])
+async def test_anomaly_trend_follows_when_anomalies_happened(
+        mock_anomaly_service, engine_up, ages, trend):
+    service: AnomalyDetectionService = mock_anomaly_service
+    service._history_since = utc_now() - timedelta(minutes=engine_up)
+    for age in ages:
+        service._record_anomaly(
+            "r", {}, {"anomaly_score": 0.9, "anomaly_types": ["performance"],
+                      "severity": "high", "confidence": 0.9})
+        service._anomaly_history[-1]["timestamp"] = (
+            utc_now() - timedelta(minutes=age)).isoformat()
+
+    trends = await service.get_anomaly_trends(time_window=timedelta(hours=1))
+
+    assert trends["trend"] == trend
 
 
 async def test_optimization_summary_excludes_stale_entries_without_raising(mock_resource_service):

@@ -1,6 +1,8 @@
 """Configuration management for the AI Operations Engine.
 
-Optimized for Python 3.12 with improved type annotations and validation.
+Settings come from environment variables, then from ``.env`` in the working
+directory. Optimized for Python 3.12 with improved type annotations and
+validation.
 """
 
 import os
@@ -9,27 +11,11 @@ from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings as PydanticBaseSettings, SettingsConfigDict
 
 
-class DatabaseSettings(PydanticBaseSettings):  # Python 3.12 compatible
-    """Database configuration."""
-    
-    url: str = "postgresql://postgres:postgres@localhost:11432/novacron"
-    pool_size: int = 20
-    max_overflow: int = 10
-    pool_timeout: int = 30
-    pool_recycle: int = 3600
-    
-    model_config = SettingsConfigDict(env_prefix="DB_")
-
-
-class RedisSettings(PydanticBaseSettings):
-    """Redis configuration for caching and queuing."""
-    
-    url: str = "redis://localhost:6379/0"
-    max_connections: int = 100
-    retry_on_timeout: bool = True
-    socket_timeout: int = 5
-    
-    model_config = SettingsConfigDict(env_prefix="REDIS_")
+def _config(**options) -> SettingsConfigDict:
+    # Every group reads the same .env file and skips the other groups' lines
+    # (pydantic-settings would otherwise reject them as unknown keys).
+    return SettingsConfigDict(env_file=".env", env_file_encoding="utf-8",
+                              extra="ignore", **options)
 
 
 class MLSettings(PydanticBaseSettings):
@@ -37,22 +23,12 @@ class MLSettings(PydanticBaseSettings):
     
     # Model paths
     model_storage_path: str = "/var/lib/novacron/ai-models"
-    model_registry_url: Optional[str] = None
     
-    # Training parameters
-    train_batch_size: int = 1000
-    inference_batch_size: int = 100
-    model_update_interval: int = 3600  # seconds
-    
-    # Feature engineering
-    feature_window_size: int = 24  # hours
+    # How far ahead a predicted failure is expected, reported with predictions
     prediction_horizon: int = 30  # minutes
-    min_samples_for_training: int = 1000
     
-    # Performance thresholds
+    # Failure probability above which a failure is predicted
     failure_prediction_threshold: float = 0.7
-    anomaly_detection_threshold: float = 0.95
-    drift_detection_threshold: float = 0.1
 
     # Largest number of rows (or workload x node pairs) one request may ask
     # the models to score. Bounds the CPU a single request can consume.
@@ -63,14 +39,13 @@ class MLSettings(PydanticBaseSettings):
     # before they are unpickled. Required in production.
     model_signing_key: Optional[str] = None
     
-    model_config = SettingsConfigDict(env_prefix="ML_", protected_namespaces=())
+    model_config = _config(env_prefix="ML_", protected_namespaces=())
 
 
 class NovaCronSettings(PydanticBaseSettings):
     """NovaCron API integration settings."""
     
     api_url: str = "http://localhost:8090"
-    ws_url: str = "ws://localhost:8090"
     api_timeout: int = 30
     max_retries: int = 3
     retry_backoff: float = 1.0
@@ -80,26 +55,21 @@ class NovaCronSettings(PydanticBaseSettings):
     username: str = "ai-engine"
     password: str = "changeme"
     
-    model_config = SettingsConfigDict(env_prefix="NOVACRON_")
+    model_config = _config(env_prefix="NOVACRON_")
 
 
 class MonitoringSettings(PydanticBaseSettings):
-    """Monitoring and observability settings."""
-    
-    # Prometheus metrics
-    metrics_port: int = 9100
-    metrics_path: str = "/metrics"
+    """Logging and monitoring-loop settings."""
     
     # Logging
     log_level: str = "INFO"
     log_format: str = "json"
     log_file: Optional[str] = None
     
-    # Health checks
+    # Seconds between two passes of the failure and anomaly monitoring loops
     health_check_interval: int = 60
-    health_check_timeout: int = 10
     
-    model_config = SettingsConfigDict(env_prefix="MONITORING_")
+    model_config = _config(env_prefix="MONITORING_")
 
 
 class SecuritySettings(PydanticBaseSettings):
@@ -114,7 +84,7 @@ class SecuritySettings(PydanticBaseSettings):
     enable_cors: bool = True
     allowed_origins: List[str] = ["http://localhost:8092", "http://localhost:3001"]
     
-    model_config = SettingsConfigDict(env_prefix="SECURITY_")
+    model_config = _config(env_prefix="SECURITY_")
 
 
 class Settings(PydanticBaseSettings):  # Python 3.12 optimized
@@ -122,8 +92,6 @@ class Settings(PydanticBaseSettings):  # Python 3.12 optimized
     
     # Environment
     environment: str = "development"
-    debug: bool = False
-    testing: bool = False
     
     # API server for `python -m ai_engine.api.main` (the container CMD).
     # Loopback by default; set AI_ENGINE_HOST=0.0.0.0 to serve other hosts
@@ -132,20 +100,11 @@ class Settings(PydanticBaseSettings):  # Python 3.12 optimized
     port: int = Field(default=8093, validation_alias="AI_ENGINE_PORT")
     workers: int = 1
     
-    # Sub-configurations
-    database: DatabaseSettings = DatabaseSettings()
-    redis: RedisSettings = RedisSettings()
-    ml: MLSettings = MLSettings()
-    novacron: NovaCronSettings = NovaCronSettings()
-    monitoring: MonitoringSettings = MonitoringSettings()
-    security: SecuritySettings = SecuritySettings()
-    
-    @field_validator("debug")
-    def set_debug_mode(cls, v: bool, info: ValidationInfo) -> bool:
-        """Set debug mode based on environment."""
-        if info.data.get("environment") == "development":
-            return True
-        return v
+    # Sub-configurations, read when Settings is built
+    ml: MLSettings = Field(default_factory=MLSettings)
+    novacron: NovaCronSettings = Field(default_factory=NovaCronSettings)
+    monitoring: MonitoringSettings = Field(default_factory=MonitoringSettings)
+    security: SecuritySettings = Field(default_factory=SecuritySettings)
     
     @field_validator("workers")
     def set_workers_count(cls, v: int, info: ValidationInfo) -> int:
@@ -180,7 +139,7 @@ class Settings(PydanticBaseSettings):  # Python 3.12 optimized
     
     # No populate_by_name: it would also read the generic HOST/PORT env vars
     # (zsh exports HOST=<hostname>), bypassing the AI_ENGINE_* aliases.
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", case_sensitive=False)
+    model_config = _config(case_sensitive=False)
 
 
 def get_settings() -> Settings:

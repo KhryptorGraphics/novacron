@@ -1,9 +1,10 @@
 # NovaCron AI Operations Engine
 
 A FastAPI service with four model-backed services: failure prediction,
-workload placement, anomaly detection and resource optimization. The
-api-server's scheduler can call it (`backend/core/scheduler`, AI scheduling
-off by default); everything else about NovaCron works without it.
+workload placement, anomaly detection and resource optimization. Nothing
+NovaCron ships calls it: the api-server does not use
+`backend/core/scheduler`, whose optional HTTP client for the engine no shipped
+binary turns on. The engine only reads the api-server's monitoring routes.
 
 A fresh deployment has **no trained model**. The engine still starts and
 answers `/health`; prediction routes answer 503 until a model exists. Train
@@ -46,10 +47,24 @@ docker compose exec ai-engine python -m ai_engine.bootstrap && docker compose re
 
 The synthetic models are placeholders, not a forecast of a real fleet.
 Validation metrics on the synthetic hold-out set with the defaults (2000
-samples, seed 42): failure accuracy 0.91 / AUC 0.94, anomaly accuracy 0.99 /
-F1 0.91 (decision threshold fitted on the training labels), placement R² 0.61
-overall, resource R² 0.98 overall. That run took 12 minutes on a busy 20-core
-host; `--samples 300` takes about 1.5 minutes.
+samples, seed 42): failure accuracy 0.91 / AUC 0.94, anomaly accuracy 1.00 /
+F1 1.00 (decision threshold fitted on the training labels; the injected
+anomalies are easy to separate), placement R² 0.61 overall, resource R² 0.98
+overall. That run took 12 minutes on a busy 20-core host; `--samples 300`
+takes about 1.5 minutes.
+
+## Monitoring loops
+
+With a failure or anomaly model loaded, the engine logs in to the api-server
+(`NOVACRON_*`) and scores the host and VM samples of `/api/v1/monitoring/*`:
+`cpu_utilization`, `memory_utilization` and `disk_utilization` as 0-1
+fractions, plus the host's `cpu_load_1min`/`5min`/`15min`. A metric a row
+lacks (VM rows have no disk or load) is scored as a typical value. Predicted
+failures and anomalies go to the engine log only; no alert is raised in
+NovaCron. Detected anomalies (from the loop, `/anomaly/detect` and
+`/anomaly/batch`) are counted by `/anomaly/trends` until the engine restarts;
+its `trend` compares the two halves of the requested window (of the time since
+start, if that is shorter).
 
 ## Health and readiness
 
@@ -127,11 +142,13 @@ Model management: `GET /api/v1/failure/models`,
 
 ## Configuration
 
-Settings come from the environment (or `.env`); see `.env.example`.
-Prefixes: `ML_` (models), `SECURITY_` (API key, CORS), `NOVACRON_` (api-server
-URL and the service account the monitoring loops log in with; `NOVACRON_USERNAME`
-is that account's email), `MONITORING_` (logging), `DB_`, `REDIS_`; server:
-`AI_ENGINE_HOST`, `AI_ENGINE_PORT`, `WORKERS`, `ENVIRONMENT`.
+Settings come from environment variables, then from `.env` in the working
+directory; see `.env.example`. Prefixes: `ML_` (models), `SECURITY_` (API key,
+CORS), `NOVACRON_` (api-server URL and the service account the monitoring
+loops log in with; `NOVACRON_USERNAME` is that account's email),
+`MONITORING_` (logging, loop interval); server: `AI_ENGINE_HOST`,
+`AI_ENGINE_PORT`, `WORKERS`, `ENVIRONMENT`. The engine uses no database or
+Redis.
 
 ## Tests
 
