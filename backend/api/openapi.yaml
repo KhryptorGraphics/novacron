@@ -1680,7 +1680,9 @@ paths:
       operationId: POST_api_orchestration_placement
       description: 'Scores this fabric''s nodes (their measured cores, memory and storage) for the VM spec and stores
         the decision under `request_id` (optional: 1-128 of letters, digits, `._:-`, starting alphanumeric; assigned
-        when omitted). Creates nothing.
+        when omitted). Creates nothing. Constraints are enforced (`resource_limit`, `availability`, `network_latency`
+        against the measured peer RTT, `cost`, `affinity`, `anti_affinity`); an unknown type, `compliance` or a missing
+        parameter answers 400.
 
 
         Access: Role admin or super-admin.'

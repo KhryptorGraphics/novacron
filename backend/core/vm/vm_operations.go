@@ -16,7 +16,6 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/khryptorgraphics/novacron/backend/core/netutil"
-	// "github.com/khryptorgraphics/novacron/backend/core/scheduler" // Temporarily commented out for testing
 )
 
 // VM operation constants
@@ -75,76 +74,6 @@ func (m *VMManager) CreateVM(ctx context.Context, req CreateVMRequest) (*VM, err
 		return nil, fmt.Errorf("failed to get VM driver: %w", err)
 	}
 
-	// Create resource constraints using fields from VMConfig
-	// Note: Scheduler integration temporarily disabled for testing
-	// constraints := []scheduler.ResourceConstraint{
-	//	{
-	//		Type:      scheduler.ResourceCPU,
-	//		MinAmount: float64(req.Spec.CPUShares), // Use CPUShares
-	//	},
-	//	{
-	//		Type:      scheduler.ResourceMemory,
-	//		MinAmount: float64(req.Spec.MemoryMB), // Use MemoryMB
-	//	},
-	// }
-
-	// Request resources from the scheduler
-	// Note: Scheduler integration temporarily disabled for testing
-	// resourceID, err := m.scheduler.RequestResources(constraints, 1, 1*time.Hour)
-	// if err != nil {
-	//	return nil, fmt.Errorf("failed to request resources: %w", err)
-	// }
-
-	// Create a task to distribute the VM
-	// taskID, err := m.scheduler.DistributeTask(resourceID, 1)
-	// if err != nil {
-	//	m.scheduler.CancelRequest(resourceID)
-	//	return nil, fmt.Errorf("failed to distribute task: %w", err)
-	// }
-
-	// Wait for the task to be allocated
-	// for {
-	//	status, err := m.scheduler.GetTaskStatus(taskID)
-	//	if err != nil {
-	//		// TODO: Re-enable when scheduler is available
-	// m.scheduler.CancelRequest(resourceID)
-	//		return nil, fmt.Errorf("failed to get task status: %w", err)
-	//	}
-
-	//	if status == scheduler.TaskAllocated {
-	//		break
-	//	}
-
-	//	if status == scheduler.TaskFailed {
-	//		// TODO: Re-enable when scheduler is available
-	// m.scheduler.CancelRequest(resourceID)
-	//		return nil, errors.New("task allocation failed")
-	// }
-
-	//	// Check for context cancellation
-	//	select {
-	//	case <-ctx.Done():
-	//		// TODO: Re-enable when scheduler is available
-	//		// m.scheduler.CancelRequest(resourceID)
-	//		return nil, ctx.Err()
-	//	case <-time.After(100 * time.Millisecond):
-	//		// Continue waiting
-	//	}
-	// }
-
-	// Get the allocations
-	// Note: Scheduler integration temporarily disabled for testing
-	// allocations := m.scheduler.GetActiveAllocations()
-	// var allocation scheduler.ResourceAllocation
-	// found := false
-	// for _, a := range allocations {
-	//	if a.RequestID == resourceID {
-	//		allocation = a
-	//		found = true
-	//		break
-	//	}
-	// }
-
 	reservationActive := false
 	if m.scheduler != nil && len(m.scheduler.ListNodes()) > 0 {
 		selectedNodeID, err := m.scheduler.ScheduleVM(ctx, vm)
@@ -188,7 +117,6 @@ func (m *VMManager) CreateVM(ctx context.Context, req CreateVMRequest) (*VM, err
 	if err != nil {
 		vm.mutex.Lock()
 		vm.state = StateFailed // Use correct state constant
-		// vm.errorMessage = fmt.Sprintf("Failed to create VM: %v", err) // Assuming internal field
 		vm.mutex.Unlock()
 
 		if reservationActive {
@@ -210,10 +138,6 @@ func (m *VMManager) CreateVM(ctx context.Context, req CreateVMRequest) (*VM, err
 			Message:   fmt.Sprintf("Failed to create VM: %v", err),
 		})
 
-		// Cancel the resource request
-		// Note: Scheduler integration temporarily disabled for testing
-		// m.scheduler.CancelRequest(resourceID)
-
 		return vm, &VMError{Code: "CREATE_FAILED", Message: fmt.Sprintf("failed to create VM: %v", err), Cause: err}
 	}
 
@@ -225,7 +149,6 @@ func (m *VMManager) CreateVM(ctx context.Context, req CreateVMRequest) (*VM, err
 	// Update the VM state
 	vm.mutex.Lock()
 	vm.state = StateStopped // Use correct state constant
-	// vm.updatedAt = time.Now() // Assuming internal field
 	vm.mutex.Unlock()
 
 	// Track resource allocation after successful VM creation
@@ -376,12 +299,6 @@ func (m *VMManager) stopVM(ctx context.Context, vm *VM, driver VMDriver) (*VMOpe
 
 // restartVM restarts a VM
 func (m *VMManager) restartVM(ctx context.Context, vm *VM, driver VMDriver) (*VMOperationResponse, error) {
-	// Update the VM state internally (optional intermediate state like Restarting)
-	vm.mutex.Lock()
-	// vm.state = StateRestarting // If such state exists
-	// vm.updatedAt = time.Now()
-	vm.mutex.Unlock()
-
 	// Stop the VM
 	stopResp, err := m.stopVM(ctx, vm, driver)
 	if err != nil || !stopResp.Success {
@@ -404,15 +321,13 @@ func (m *VMManager) restartVM(ctx context.Context, vm *VM, driver VMDriver) (*VM
 		}, err
 	}
 
-	// Emit restarted event
-	// TODO: Define VMEventRestarted if needed, or rely on Stop/Start events
-	// m.emitEvent(VMEvent{
-	// 	Type:      VMEventRestarted,
-	// 	VM:        vm,
-	// 	Timestamp: time.Now(),
-	// 	NodeID:    vm.NodeID(),
-	// 	Message:   "VM restarted successfully",
-	// })
+	m.emitEvent(VMEvent{
+		Type:      VMEventRestarted,
+		VM:        vm,
+		Timestamp: time.Now(),
+		NodeID:    vm.NodeID(),
+		Message:   "VM restarted successfully",
+	})
 
 	log.Printf("Restarted VM %s on node %s", vm.ID(), vm.NodeID())
 

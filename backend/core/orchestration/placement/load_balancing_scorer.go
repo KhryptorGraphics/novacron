@@ -126,9 +126,13 @@ func (l *LoadBalancingScorer) satisfiesConstraint(constraint Constraint, node *N
 		return l.checkResourceLimitConstraint(constraint, node, request)
 	case ConstraintTypeAvailability:
 		return l.checkAvailabilityConstraint(constraint, node)
+	case ConstraintTypeNetworkLatency:
+		return checkLatencyConstraint(constraint, node)
+	case ConstraintTypeCost:
+		return checkCostConstraint(constraint, node)
 	default:
 		l.logger.WithField("constraint_type", constraint.Type).Warn("Unknown constraint type")
-		return true
+		return false
 	}
 }
 

@@ -208,30 +208,15 @@ func (h *HeuristicScorer) checkAvailabilityConstraint(constraint Constraint, nod
 	return true
 }
 
-// checkNetworkLatencyConstraint checks network latency constraints
+// checkNetworkLatencyConstraint checks network latency constraints against
+// the node's measured round-trip time; an unmeasured node fails the budget.
 func (h *HeuristicScorer) checkNetworkLatencyConstraint(constraint Constraint, node *Node) bool {
-	if constraint.Parameters == nil {
-		return true
-	}
-
-	// This would require network topology information
-	// For now, assume constraint is satisfied
-	return true
+	return checkLatencyConstraint(constraint, node)
 }
 
 // checkCostConstraint checks cost constraints
 func (h *HeuristicScorer) checkCostConstraint(constraint Constraint, node *Node) bool {
-	if constraint.Parameters == nil {
-		return true
-	}
-
-	if maxCost, ok := constraint.Parameters["max_cost_per_hour"].(float64); ok {
-		if node.Cost > maxCost {
-			return false
-		}
-	}
-
-	return true
+	return checkCostConstraint(constraint, node)
 }
 
 // calculateHeuristicScore calculates comprehensive heuristic score
@@ -407,10 +392,10 @@ func (h *HeuristicScorer) calculateSoftResourceLimitScore(constraint Constraint,
 	return score
 }
 
-// calculateSoftLatencyScore calculates soft latency constraint satisfaction
+// calculateSoftLatencyScore calculates soft latency constraint satisfaction:
+// full score inside the budget, falling off linearly to zero at twice it.
 func (h *HeuristicScorer) calculateSoftLatencyScore(constraint Constraint, node *Node) float64 {
-	// Placeholder - would require network topology data
-	return 1.0
+	return softLatencyScore(constraint, node)
 }
 
 // calculateSoftCostScore calculates soft cost constraint satisfaction

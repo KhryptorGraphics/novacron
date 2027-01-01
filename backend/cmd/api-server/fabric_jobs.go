@@ -523,8 +523,8 @@ func fabricJobName(spec fabricJobSpec, jobID string) string {
 
 // liveJobStatus derives a job's outcome from DRIVER truth (pid liveness +
 // recorded exit code), not from the manager's cached VM state: the manager's
-// maintenance loop is a placeholder, so vm.State() stays frozen at whatever
-// create/start set and a finished process would read "running" forever.
+// update loop only refreshes that cache every UpdateInterval (30 s), so a
+// process that exits between polls would still read "running".
 //
 // A job placed on a peer is resolved through that peer's status RPC: the local
 // manager does not know the VM at all, and falling back to the stored row

@@ -86,6 +86,20 @@ func (c *DefaultMetricsCollector) CollectMetrics() (*MetricsData, error) {
 	return metrics, nil
 }
 
+// Record stores one externally supplied sample and delivers it to subscribers,
+// exactly as a collected sample is stored. Used by DefaultAutoScaler.UpdateMetrics.
+func (c *DefaultMetricsCollector) Record(metrics *MetricsData) error {
+	if metrics == nil {
+		return fmt.Errorf("metrics cannot be nil")
+	}
+	if metrics.Timestamp.IsZero() {
+		metrics.Timestamp = time.Now()
+	}
+	c.storeMetrics(metrics)
+	c.notifySubscribers(metrics)
+	return nil
+}
+
 // GetHistoricalMetrics gets historical metrics for a time range
 func (c *DefaultMetricsCollector) GetHistoricalMetrics(start, end time.Time) ([]*MetricsData, error) {
 	c.mu.RLock()

@@ -653,53 +653,141 @@ func (e *DefaultOrchestrationEngine) handleNodeMetrics(ctx context.Context, even
 
 // Helper methods
 
-func (e *DefaultOrchestrationEngine) getRelevantConstraints(labels map[string]string) []placement.Constraint {
-	var constraints []placement.Constraint
+// placementConstraintsForRule turns a placement rule's parameters into soft
+// placement constraints. Only the keys the placement scorers understand are
+// mapped; anything else in Parameters is left to the policy evaluator. The
+// rule's Parameters may also carry a "constraints" list of full constraint
+// objects (type, enforcement, parameters, weight) for hard constraints.
+func placementConstraintsForRule(rule PolicyRule) []placement.Constraint {
+	var out []placement.Constraint
+	weight := float64(rule.Priority)
+	if weight <= 0 {
+		weight = 1
+	}
 
-	// Apply constraints from active policies based on label selectors
-	for _, policy := range e.policies {
-		if !policy.Enabled {
-			continue
-		}
-
-		if e.policyApplies(policy, labels) {
-			for _, rule := range policy.Rules {
-				if rule.Type == RuleTypePlacement && rule.Enabled {
-					// Convert rule to constraints
-					// This is simplified - real implementation would be more complex
-					constraints = append(constraints, placement.Constraint{
-						Type:        placement.ConstraintTypeResourceLimit,
-						Enforcement: placement.EnforcementSoft,
-						Parameters:  rule.Parameters,
-						Weight:      float64(rule.Priority),
-					})
-				}
+	if raw, ok := rule.Parameters["constraints"].([]interface{}); ok {
+		for _, item := range raw {
+			fields, ok := item.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			c := placement.Constraint{Enforcement: placement.EnforcementHard, Weight: weight}
+			if t, ok := fields["type"].(string); ok {
+				c.Type = placement.ConstraintType(t)
+			}
+			if e, ok := fields["enforcement"].(string); ok {
+				c.Enforcement = placement.ConstraintEnforcement(e)
+			}
+			if params, ok := fields["parameters"].(map[string]interface{}); ok {
+				c.Parameters = params
+			}
+			if w, ok := fields["weight"].(float64); ok {
+				c.Weight = w
+			}
+			if c.Type != "" {
+				out = append(out, c)
 			}
 		}
 	}
 
+	resourceParams := map[string]interface{}{}
+	for _, key := range []string{"max_cpu_utilization", "max_memory_utilization"} {
+		if v, ok := rule.Parameters[key]; ok {
+			resourceParams[key] = v
+		}
+	}
+	if len(resourceParams) > 0 {
+		out = append(out, placement.Constraint{
+			Type:        placement.ConstraintTypeResourceLimit,
+			Enforcement: placement.EnforcementSoft,
+			Parameters:  resourceParams,
+			Weight:      weight,
+		})
+	}
+	if _, ok := rule.Parameters["min_health"]; ok {
+		out = append(out, placement.Constraint{
+			Type:        placement.ConstraintTypeAvailability,
+			Enforcement: placement.EnforcementSoft,
+			Parameters:  map[string]interface{}{"min_health": rule.Parameters["min_health"]},
+			Weight:      weight,
+		})
+	}
+	if _, ok := rule.Parameters["max_latency_ms"]; ok {
+		out = append(out, placement.Constraint{
+			Type:        placement.ConstraintTypeNetworkLatency,
+			Enforcement: placement.EnforcementSoft,
+			Parameters:  map[string]interface{}{"max_latency_ms": rule.Parameters["max_latency_ms"]},
+			Weight:      weight,
+		})
+	}
+	if _, ok := rule.Parameters["max_cost_per_hour"]; ok {
+		out = append(out, placement.Constraint{
+			Type:        placement.ConstraintTypeCost,
+			Enforcement: placement.EnforcementSoft,
+			Parameters:  map[string]interface{}{"max_cost_per_hour": rule.Parameters["max_cost_per_hour"]},
+			Weight:      weight,
+		})
+	}
+	return out
+}
+
+// placementPreferencesForRule reads a placement rule's "preferences" list
+// (objects with type, weight, optional parameters); no preferences are
+// returned when the rule does not ask for any.
+func placementPreferencesForRule(rule PolicyRule) []placement.Preference {
+	raw, ok := rule.Parameters["preferences"].([]interface{})
+	if !ok {
+		return nil
+	}
+	var out []placement.Preference
+	for _, item := range raw {
+		fields, ok := item.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		t, ok := fields["type"].(string)
+		if !ok || t == "" {
+			continue
+		}
+		pref := placement.Preference{Type: placement.PreferenceType(t), Weight: 1}
+		if w, ok := fields["weight"].(float64); ok && w > 0 {
+			pref.Weight = w
+		}
+		if params, ok := fields["parameters"].(map[string]interface{}); ok {
+			pref.Parameters = params
+		}
+		out = append(out, pref)
+	}
+	return out
+}
+
+func (e *DefaultOrchestrationEngine) getRelevantConstraints(labels map[string]string) []placement.Constraint {
+	var constraints []placement.Constraint
+	for _, policy := range e.policies {
+		if !policy.Enabled || !e.policyApplies(policy, labels) {
+			continue
+		}
+		for _, rule := range policy.Rules {
+			if rule.Type == RuleTypePlacement && rule.Enabled {
+				constraints = append(constraints, placementConstraintsForRule(rule)...)
+			}
+		}
+	}
 	return constraints
 }
 
 func (e *DefaultOrchestrationEngine) getRelevantPreferences(labels map[string]string) []placement.Preference {
 	var preferences []placement.Preference
-
-	// Apply preferences from active policies
 	for _, policy := range e.policies {
-		if !policy.Enabled {
+		if !policy.Enabled || !e.policyApplies(policy, labels) {
 			continue
 		}
-
-		if e.policyApplies(policy, labels) {
-			// Convert policy rules to preferences
-			// This is simplified
-			preferences = append(preferences, placement.Preference{
-				Type:   placement.PreferenceTypeLowCost,
-				Weight: 1.0,
-			})
+		for _, rule := range policy.Rules {
+			if rule.Type == RuleTypePlacement && rule.Enabled {
+				preferences = append(preferences, placementPreferencesForRule(rule)...)
+			}
 		}
 	}
-
 	return preferences
 }
 

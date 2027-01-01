@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -786,11 +787,21 @@ func healingActionForStrategy(name string) HealingActionType {
 	}
 }
 
+// determineFailureType classifies an unhealthy assessment by the reasons the
+// failure detectors emit: a missed or late heartbeat (Phi threshold, no
+// recent heartbeat, stale samples) is an unresponsive target; a health ratio
+// below threshold (a run of failed health checks) is a high error rate.
 func (hc *DefaultHealingController) determineFailureType(assessment *HealthAssessment) FailureType {
-	// Determine failure type based on assessment reasons
+	if assessment == nil {
+		return FailureTypeUnresponsive
+	}
 	for _, reason := range assessment.Reasons {
-		if len(reason) > 0 {
-			// Simplified mapping
+		lower := strings.ToLower(reason)
+		switch {
+		case strings.Contains(lower, "health ratio"):
+			return FailureTypeHighError
+		case strings.Contains(lower, "phi value"), strings.Contains(lower, "heartbeat"),
+			strings.Contains(lower, "stale health data"):
 			return FailureTypeUnresponsive
 		}
 	}

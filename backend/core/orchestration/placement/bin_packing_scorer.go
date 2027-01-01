@@ -126,9 +126,13 @@ func (b *BinPackingScorer) satisfiesConstraint(constraint Constraint, node *Node
 		return b.checkResourceLimitConstraint(constraint, node, request)
 	case ConstraintTypeAvailability:
 		return b.checkAvailabilityConstraint(constraint, node)
+	case ConstraintTypeNetworkLatency:
+		return checkLatencyConstraint(constraint, node)
+	case ConstraintTypeCost:
+		return checkCostConstraint(constraint, node)
 	default:
 		b.logger.WithField("constraint_type", constraint.Type).Warn("Unknown constraint type")
-		return true // Unknown constraints are ignored
+		return false
 	}
 }
 

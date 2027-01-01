@@ -3472,16 +3472,6 @@ func validateCanonicalPassword(password string) error {
 	return nil
 }
 
-func notImplementedJSON(message string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusNotImplemented, map[string]interface{}{
-			"error":   "not_implemented",
-			"message": message,
-			"path":    r.URL.Path,
-		})
-	})
-}
-
 // writeJSONError answers {"error": message}. A 500 never carries the message
 // to the client: handlers pass error text that can hold SQL, driver errors or
 // file paths, so the client gets a generic message plus the request id, and

@@ -255,17 +255,26 @@ func (as *DefaultAutoScaler) predict(current *MetricsData, targetID string, hori
 	return prediction, nil
 }
 
-// UpdateMetrics updates the metrics store with new data
+// UpdateMetrics stores an externally supplied sample in the collector's
+// history and delivers it to subscribers (including this auto-scaler's
+// threshold check), so a caller-fed sample counts the same as a collected one.
 func (as *DefaultAutoScaler) UpdateMetrics(metrics *MetricsData) error {
-	// This would typically be called by external systems
-	// For now, we rely on the internal metrics collector
+	if metrics == nil {
+		return fmt.Errorf("metrics cannot be nil")
+	}
+	recorder, ok := as.metricsCollector.(interface{ Record(*MetricsData) error })
+	if !ok {
+		return fmt.Errorf("auto-scaler metrics collector does not accept external samples")
+	}
+	if err := recorder.Record(metrics); err != nil {
+		return err
+	}
 	as.logger.WithFields(logrus.Fields{
 		"target_id":    metrics.TargetID,
 		"cpu_usage":    metrics.CPUUsage,
 		"memory_usage": metrics.MemoryUsage,
 		"timestamp":    metrics.Timestamp,
-	}).Debug("External metrics update received")
-
+	}).Debug("External metrics update stored")
 	return nil
 }
 

@@ -54,6 +54,33 @@ func TestOrchestrationPlacementUsesFabricNodes(t *testing.T) {
 	}
 }
 
+func TestPlacementNodeCarriesMeasuredLinkLatency(t *testing.T) {
+	t.Setenv("NOVACRON_NODE_ID", "me")
+	base := NodeCapacity{NodeID: "me", Cores: 4, MemTotalMB: 1024, StorageTotalGB: 10, Reachable: true}
+	// Local node is 0 ms from itself.
+	local := placementNodeForProfile(nodeProfile{NodeCapacity: base})
+	if local.LatencyMs == nil || *local.LatencyMs != 0 {
+		t.Fatalf("local latency = %v, want 0", local.LatencyMs)
+	}
+	// A peer with a fresh heartbeat RTT carries it.
+	peer := NodeCapacity{NodeID: "peer-a", Cores: 4, MemTotalMB: 1024, StorageTotalGB: 10, Reachable: true}
+	rtt := 7.5
+	withRTT := placementNodeForProfile(nodeProfile{NodeCapacity: peer, Link: &linkProfile{RTTMS: rtt}})
+	if withRTT.LatencyMs == nil || *withRTT.LatencyMs != rtt {
+		t.Fatalf("peer latency = %v, want %v", withRTT.LatencyMs, rtt)
+	}
+	// A stale RTT is not used: unmeasured.
+	stale := placementNodeForProfile(nodeProfile{NodeCapacity: peer, Link: &linkProfile{RTTMS: rtt, RTTStale: true}})
+	if stale.LatencyMs != nil {
+		t.Fatalf("stale peer latency = %v, want nil", *stale.LatencyMs)
+	}
+	// A peer without link data is unmeasured and fails a network_latency budget.
+	unmeasured := placementNode(peer)
+	if unmeasured.LatencyMs != nil {
+		t.Fatalf("unmeasured peer latency = %v, want nil", *unmeasured.LatencyMs)
+	}
+}
+
 func TestPlacementNodeFromFabricCapacity(t *testing.T) {
 	// Memory reserved beyond the total leaves nothing available, not a negative.
 	busy := placementNode(NodeCapacity{NodeID: "b", Cores: 8, MemTotalMB: 1000, MemAllocatedMB: 1500,

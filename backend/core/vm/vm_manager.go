@@ -187,19 +187,6 @@ func applyVMDriverFactoryOverrides(
 	}
 }
 
-// createDriver creates a driver instance based on type and config
-// Delegates to createDriverForType to avoid duplication
-
-// createScheduler creates a scheduler instance based on config
-func createScheduler(config VMSchedulerConfig) (*VMScheduler, error) {
-	// For now, return a basic scheduler
-	// This can be expanded to support different scheduler types
-	scheduler := NewVMScheduler(SchedulerConfig{
-		Policy: SchedulerPolicyRoundRobin,
-	})
-	return scheduler, nil
-}
-
 // emitEvent emits a VM event to all registered listeners
 func (m *VMManager) emitEvent(event VMEvent) {
 	m.eventMutex.RLock()

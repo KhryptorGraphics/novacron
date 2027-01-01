@@ -5,7 +5,6 @@ import (
 	"log"
 	"os"
 	"sync"
-	// "path/filepath" // Currently unused
 )
 
 // VMDriverConfig contains configuration for VM drivers

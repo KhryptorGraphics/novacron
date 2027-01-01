@@ -2032,11 +2032,37 @@ func (d *KVMDriverEnhanced) ConfigureCPUPinning(ctx context.Context, vmID string
 	return nil
 }
 
+// parseCPUList parses a CPU list string (e.g., "0-3,8,9").
+func parseCPUList(cpuList string) []int {
+	var cpus []int
+	for _, part := range strings.Split(cpuList, ",") {
+		part = strings.TrimSpace(part)
+		if strings.Contains(part, "-") {
+			rangeParts := strings.Split(part, "-")
+			if len(rangeParts) != 2 {
+				continue
+			}
+			start, err1 := strconv.Atoi(strings.TrimSpace(rangeParts[0]))
+			end, err2 := strconv.Atoi(strings.TrimSpace(rangeParts[1]))
+			if err1 == nil && err2 == nil {
+				for i := start; i <= end; i++ {
+					cpus = append(cpus, i)
+				}
+			}
+			continue
+		}
+		if cpu, err := strconv.Atoi(part); err == nil {
+			cpus = append(cpus, cpu)
+		}
+	}
+	return cpus
+}
+
 // pinThreadToCPUSet sets the CPU affinity of one host thread (or process) named
 // by tid to the cpus in a Linux cpulist ("0-3,8,9"). tid is a kernel thread id
 // (QEMU's QMP thread-id) or a pid; Linux sched_setaffinity treats both alike.
 func pinThreadToCPUSet(tid int, cpuset string) error {
-	cpus := parseCPUList(cpuset) // reused from hardware_virtualization.go
+	cpus := parseCPUList(cpuset)
 	if len(cpus) == 0 {
 		return fmt.Errorf("empty or unparseable cpuset %q", cpuset)
 	}

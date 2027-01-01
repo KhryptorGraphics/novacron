@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	// "time" // Currently unused
 )
 
 // SchedulerPolicy represents a VM scheduling policy

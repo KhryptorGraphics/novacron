@@ -24,6 +24,50 @@ which overstate completion and should not be trusted.
   (one file per worker; `Main.txt` holds the joins and final runs) and, for
   the dependency updates, `docs/evidence/dependabot-2026-12-06/`.
 
+## Leftover sweep: dead code, placement constraints, honest mappings — 2027-01-01
+
+A follow-up sweep of the canonical paths after the audit found the remaining
+unfinished spots and finished or removed them.
+
+- **Placement constraints [implemented].** `network_latency` and `cost` were
+  accepted and always satisfied; unknown types, `compliance` and missing
+  parameters were silently treated as satisfied. All three scorers now enforce
+  `network_latency` (`max_latency_ms` against the node's measured latency; the
+  local node is 0 ms, a peer's fresh heartbeat RTT is used, an unmeasured node
+  fails a hard budget) and `cost` (`max_cost_per_hour`); the engine validates
+  every constraint type and answers 400 (`ErrInvalidConstraint`) for unknown
+  types, `compliance`, or a missing required parameter. The placement node
+  source now carries the peer RTT from `cluster_peers` (`placementNodeForProfile`),
+  and `Node.LatencyMs` is a pointer so unmeasured is distinct from 0 ms.
+- **Policy-driven placement [honest].** The engine mapped every matching
+  policy to a `resource_limit` soft constraint and invented a `low_cost`
+  preference; now only the placement keys the scorers understand are mapped
+  (`max_cpu_utilization`, `max_memory_utilization`, `min_health`,
+  `max_latency_ms`, `max_cost_per_hour`, a `constraints` list for hard
+  constraints, and a `preferences` list), with no preferences when the rule
+  names none.
+- **Policy DSL `ParseRule` [implemented].** It previously returned an empty
+  rule; it now tokenizes, delimiter-checks and parses through the same rule
+  parser `ParsePolicy` uses.
+- **Restarted event [implemented].** `restartVM` emits `VMEventRestarted`
+  (the event constant existed; the emit was commented out).
+- **Auto-scaler `UpdateMetrics` [implemented].** It logged and dropped the
+  sample; it now stores it in the collector history and notifies subscribers
+  (same as a collected sample).
+- **Healing failure type [implemented].** `determineFailureType` always
+  returned `unresponsive`; health-ratio reasons now map to `high_error_rate`.
+- **Dead code removed.** `hardware_virtualization.go` (822 lines, nothing
+  referenced its types; `parseCPUList` moved next to its only caller in the KVM
+  driver), `notImplementedJSON`, `createScheduler`, the RBAC scheduler's
+  unreachable migration stubs, the commented-out scheduler block and unused
+  imports in `vm_operations.go`, and the ai-engine placeholder
+  `_train_anomaly_classifiers` (logged "not implemented yet" and did nothing).
+- **Verification [ran].** `backend/core/orchestration` `go test ./...`,
+  `backend/core` `go test ./vm/ ./scheduler/...` (vm 156 s), api-server
+  placement + route-inventory tests, ai-engine pytest; new tests cover the
+  latency/cost constraints, invalid-constraint 400, policy mapping, `ParseRule`,
+  `VMEventRestarted`, `UpdateMetrics`, failure-type mapping, and node latency.
+
 ## Audit sweep: half-built surfaces and dependency bumps — 2027-01-01
 
 A full-contract audit (request/response field contract, controls that do

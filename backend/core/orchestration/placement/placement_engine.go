@@ -14,6 +14,10 @@ import (
 // ErrUnsupportedStrategy reports a placement strategy the engine cannot apply.
 var ErrUnsupportedStrategy = errors.New("unsupported placement strategy")
 
+// ErrInvalidConstraint reports a constraint the engine cannot apply: an
+// unknown type, a missing parameter, or a value of the wrong kind.
+var ErrInvalidConstraint = errors.New("invalid placement constraint")
+
 // PlacementEngine defines the interface for VM placement decisions
 type PlacementEngine interface {
 	// PlaceVM determines the best node for VM placement
@@ -131,6 +135,10 @@ type Node struct {
 	State        NodeState              `json:"state"`
 	Health       float64                `json:"health"`       // 0.0 to 1.0
 	Cost         float64                `json:"cost,omitempty"` // Cost per hour
+	// LatencyMs is this node's measured round-trip time from the placement
+	// caller. Nil means unmeasured; an unmeasured node fails any
+	// network_latency budget.
+	LatencyMs *float64 `json:"latency_ms,omitempty"`
 	Labels       map[string]string      `json:"labels,omitempty"`
 	Taints       []Taint                `json:"taints,omitempty"`
 	Metadata     map[string]interface{} `json:"metadata,omitempty"`
@@ -399,22 +407,46 @@ func (e *DefaultPlacementEngine) ValidateConstraints(ctx context.Context, reques
 func (e *DefaultPlacementEngine) validateConstraint(constraint Constraint) error {
 	switch constraint.Type {
 	case ConstraintTypeResourceLimit:
-		// Validate resource limit parameters
 		if constraint.Parameters == nil {
-			return fmt.Errorf("resource limit constraint missing parameters")
+			return fmt.Errorf("%w: resource_limit constraint missing parameters", ErrInvalidConstraint)
 		}
 	case ConstraintTypeAffinity:
-		// Validate affinity parameters
 		if constraint.Parameters == nil {
-			return fmt.Errorf("affinity constraint missing parameters")
+			return fmt.Errorf("%w: affinity constraint missing parameters", ErrInvalidConstraint)
 		}
 	case ConstraintTypeAntiAffinity:
-		// Validate anti-affinity parameters
 		if constraint.Parameters == nil {
-			return fmt.Errorf("anti-affinity constraint missing parameters")
+			return fmt.Errorf("%w: anti-affinity constraint missing parameters", ErrInvalidConstraint)
 		}
+	case ConstraintTypeAvailability:
+		if constraint.Parameters == nil {
+			return fmt.Errorf("%w: availability constraint missing parameters", ErrInvalidConstraint)
+		}
+	case ConstraintTypeNetworkLatency:
+		if _, ok := latencyBudgetMs(constraint); !ok {
+			return fmt.Errorf("%w: network_latency needs max_latency_ms", ErrInvalidConstraint)
+		}
+	case ConstraintTypeCost:
+		if _, ok := constraint.Parameters["max_cost_per_hour"].(float64); !ok {
+			return fmt.Errorf("%w: cost needs max_cost_per_hour", ErrInvalidConstraint)
+		}
+	case ConstraintTypeCompliance:
+		return fmt.Errorf("%w: compliance constraints are not enforced", ErrInvalidConstraint)
+	default:
+		return fmt.Errorf("%w: unknown constraint type %q", ErrInvalidConstraint, constraint.Type)
 	}
 	return nil
+}
+
+// latencyBudgetMs reads a network_latency constraint's max_latency_ms. The
+// node's measured round-trip time to this placement node (Node.LatencyMs) is
+// compared against it; a node with no measurement fails a hard budget.
+func latencyBudgetMs(constraint Constraint) (float64, bool) {
+	if constraint.Parameters == nil {
+		return 0, false
+	}
+	ms, ok := constraint.Parameters["max_latency_ms"].(float64)
+	return ms, ok
 }
 
 // getAvailableNodes lists the source's nodes that the request does not exclude.

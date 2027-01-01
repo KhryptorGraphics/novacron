@@ -640,7 +640,7 @@ func (api *OrchestrationAPI) ValidatePolicy(w http.ResponseWriter, r *http.Reque
 func errorStatus(err error) int {
 	switch {
 	case errors.Is(err, autoscaling.ErrInvalidThresholds), errors.Is(err, policy.ErrInvalidPolicy),
-		errors.Is(err, placement.ErrUnsupportedStrategy):
+		errors.Is(err, placement.ErrUnsupportedStrategy), errors.Is(err, placement.ErrInvalidConstraint):
 		return http.StatusBadRequest
 	case errors.Is(err, autoscaling.ErrTargetNotFound), errors.Is(err, policy.ErrPolicyNotFound):
 		return http.StatusNotFound

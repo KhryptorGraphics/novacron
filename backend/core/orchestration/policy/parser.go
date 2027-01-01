@@ -60,16 +60,27 @@ func (p *DefaultPolicyParser) ParsePolicy(dsl string) (*OrchestrationPolicy, err
 	return p.parseCustomDSL(dsl)
 }
 
-// ParseRule parses a single rule from DSL string
+// ParseRule parses a single rule from DSL string. The DSL uses the same rule
+// syntax ParsePolicy accepts ("rule \"name\" type x", "when ...", "then ...",
+// "priority: N"); it is tokenized and delimiter-checked first, then parsed as
+// the only rule of a synthetic policy so both entry points share one parser.
 func (p *DefaultPolicyParser) ParseRule(dsl string) (*PolicyRule, error) {
-	// Tokenize the DSL
 	tokens, err := p.tokenize(dsl)
 	if err != nil {
 		return nil, fmt.Errorf("tokenization failed: %w", err)
 	}
+	if err := p.validateTokenSequence(tokens); err != nil {
+		return nil, fmt.Errorf("syntax error: %w", err)
+	}
 
-	// Parse tokens into rule structure
-	return p.parseRuleFromTokens(tokens)
+	policy, err := p.parseCustomDSL("policy \"rule\"\n" + dsl)
+	if err != nil {
+		return nil, err
+	}
+	if len(policy.Rules) == 0 {
+		return nil, fmt.Errorf("no rule found in DSL")
+	}
+	return policy.Rules[0], nil
 }
 
 // ParseCondition parses a condition from DSL string
@@ -599,27 +610,6 @@ func (p *DefaultPolicyParser) parseActionFromMap(actionMap map[string]interface{
 	}
 
 	return action, nil
-}
-
-func (p *DefaultPolicyParser) parseRuleFromTokens(tokens []Token) (*PolicyRule, error) {
-	// Simple token-based rule parser
-	rule := &PolicyRule{
-		ID:         uuid.New().String(),
-		Enabled:    true,
-		Priority:   1,
-		Conditions: []*RuleCondition{},
-		Actions:    []*RuleAction{},
-	}
-
-	// This is a simplified implementation
-	// In a real parser, you would build an AST and traverse it
-	for _, token := range tokens {
-		if token.Type == TokenTypeKeyword && token.Value == "rule" {
-			// Found rule keyword, expect rule name next
-		}
-	}
-
-	return rule, nil
 }
 
 func (p *DefaultPolicyParser) tokenize(dsl string) ([]Token, error) {

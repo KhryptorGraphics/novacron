@@ -83,9 +83,6 @@ class AnomalyDetectionModel(BaseMLModel):
             'autoencoder': 0.20,
             'lstm': 0.15
         }
-        
-        # Anomaly type classifiers
-        self._anomaly_classifiers: Dict[str, Any] = {}
     
     def train(self, X: pd.DataFrame, y: Optional[pd.Series] = None,
               validation_data: Optional[Tuple[pd.DataFrame, Optional[pd.Series]]] = None) -> Dict[str, float]:
@@ -157,10 +154,6 @@ class AnomalyDetectionModel(BaseMLModel):
                 if X_val is not None and y_val is not None:
                     metrics = self._classification_metrics(
                         self._score_scaled(self._scaler.transform(X_val)), np.asarray(y_val))
-            
-            # Train anomaly type classifiers if supervised
-            if is_supervised:
-                self._train_anomaly_classifiers(X_train_scaled, y_train)
             
             # Update metadata
             training_duration = (utc_now() - start_time).total_seconds()
@@ -603,12 +596,6 @@ class AnomalyDetectionModel(BaseMLModel):
         if not np.isfinite(span) or span <= 0.0:
             return 1.0 / (1.0 + np.exp(-np.clip(scores, -60.0, 60.0)))
         return (scores - np.nanmin(scores)) / span
-    
-    def _train_anomaly_classifiers(self, X_train: np.ndarray, y_train: pd.Series) -> None:
-        """Train classifiers for different anomaly types."""
-        # This would require labeled data with anomaly type information
-        # For now, implement placeholder
-        logger.info("Anomaly type classifiers not implemented yet")
     
     def _classify_anomaly_type(self, features: pd.Series, scaled: np.ndarray) -> List[str]:
         """Classify the type of detected anomaly by rule.
