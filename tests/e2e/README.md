@@ -21,13 +21,15 @@ npx playwright install --with-deps chromium
 
 ### WSL hosts
 
-`playwright.config.ts` appends `--disable-gpu-compositing
---disable-software-rasterizer` when it detects a WSL kernel (`/proc/version`
-names Microsoft), because WSLg's compositor can leave Chromium without
-animation frames (Playwright clicks then time out at "element is not
-stable"). CI is not WSL and launches unmodified. Force it on or off with
-`NOVACRON_E2E_GPU_FLAGS=1` or `=0`. If the flags are not enough, running
-under `env -u DISPLAY -u WAYLAND_DISPLAY` also avoids the WSLg display.
+`playwright.config.ts` appends `--disable-gpu-compositing --disable-software-rasterizer`
+when it detects a WSL kernel (`/proc/version` names Microsoft), because
+WSLg's compositor can leave Chromium without animation frames (Playwright
+clicks then time out at "element is not stable"). CI is not WSL and launches
+unmodified. Force it on or off with `NOVACRON_E2E_GPU_FLAGS=1` or `=0`. The
+toggle was verified both ways on the WSL host: default (flags on) the smoke
+spec passes; `NOVACRON_E2E_GPU_FLAGS=0` reproduces the `/users` "Add User"
+stability timeout. If the flags are not enough, running under
+`env -u DISPLAY -u WAYLAND_DISPLAY` also avoids the WSLg display.
 
 ### Smoke (no backend)
 
