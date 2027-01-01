@@ -24,6 +24,58 @@ which overstate completion and should not be trusted.
   (one file per worker; `Main.txt` holds the joins and final runs) and, for
   the dependency updates, `docs/evidence/dependabot-2026-12-06/`.
 
+## Audit sweep: half-built surfaces and dependency bumps — 2027-01-01
+
+A full-contract audit (request/response field contract, controls that do
+nothing, client surfaces, server stubs, config/docs) found and fixed a batch
+of half-built or misleading surfaces, and landed the outstanding Dependabot
+updates.
+
+- **Server and VM lifecycle [fixed] (`32a833d6`).** Stopped VMs are reloaded
+  after a restart (they 404'd on start and delete leaked disks); node drain is
+  enforced on placement/creates/migrations/orders/jobs, can be undone
+  (`POST /api/nodes/{id}/activate`) and acts on peers over the node-to-node
+  routes; auto-placement and the orchestration engine use real fabric nodes
+  (no hardcoded node-1/node-2) and placement decisions can be looked up; PCI
+  passthrough is reachable via `pci_devices` with a node allowlist; volumes
+  can be deleted; offline migration is rejected; CEL policy is real,
+  prediction trains, per-target autoscaling thresholds, measured healing
+  uptime; `users.role` holds every catalog role (migration 000028), persisted
+  audit log with retention and scan history, sessions list with device/IP and
+  revoke, registration stores what the form sends; VM metrics history; queue
+  ETA and move cost fixed (were 8x off).
+- **Frontend [fixed] (`daff2638`).** The orchestration panel (28 routes) is
+  now an admin tab and marketplace admin is linked; invented data and
+  no-op controls removed across security, registration, landing, billing,
+  monitoring; registration sends and shows what it collects; terms only when
+  configured; 2FA opt-in leads to setup; sessions show device and can be
+  revoked; monitoring charts real history and pages every VM; dead modules
+  and the unused Node 18 Dockerfile removed.
+- **Clients and ai-engine [fixed] (`ea0dfa53`, `2c0b50ec`).** SDK/CLI match
+  the server contract (YAML keys, transfer/job fields, per-call deadlines,
+  REST `submitTransfer`, port-9000 binary-protocol client removed);
+  ai-engine monitoring rows reach the models, anomaly trends are computed,
+  dead DB/Redis settings, the static placement-factors route and unmeasured
+  accuracy claims removed.
+- **Dependencies [landed].** Go minor/patch group (tidy fixed the red
+  Canonical Backend, arm64, E2E and Fabric jobs), alpine 3.25.1 / node
+  26.15.1, ai-engine pip bumps (unused sqlalchemy/alembic/redis/psycopg2
+  dropped), npm bumps for frontend and sdk/typescript (Next 16.5.3,
+  TypeScript 6, Jest 30, jest-dom 8, date-fns 4, jest-axe 11); unused msw,
+  postcss-preset-env and cssnano dropped and the SDK lock refreshed.
+- **Verification [ran].** Go: root `-race` with Postgres + stripe-mock,
+  `backend/core` vet + census + race gate, orchestration `-race`, CLI and
+  Go SDK. Frontend: `tsc`, ESLint (0 errors), Jest 64/64 (335 tests),
+  Next 16 build; SDK Jest 42 + build; typecheck:e2e. ai-engine pytest 105,
+  Python SDK 15. Two-node fabric harness **PASS: pass=29 fail=0 skip=0**
+  under real qemu (includes 5e: a stopped VM starts and deletes after an
+  api-server restart). Browser smoke: passes locally with the WSL compositor
+  workaround (`--disable-gpu-compositing --disable-software-rasterizer`);
+  CI runners run the unmodified config.
+- **Known local limit.** On this WSL host Chromium's `requestAnimationFrame`
+  does not fire without the compositor workaround, so the browser smoke only
+  passes here with that flag pair; CI is the authoritative run.
+
 ## Phase 11 — GUI build-out to the contract surface — 2026-12-10
 
 The three 2026-12-10 audits (WS channel, 34-page, route-coverage) drove a full
