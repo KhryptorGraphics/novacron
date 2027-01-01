@@ -170,3 +170,6 @@ deploy/p2pnet/agentdb.rvf.idmap.json
 
 # claude-flow tool metrics (regenerated locally, not repo state)
 .claude-flow/metrics/
+
+# Foreign scratch Next.js app sitting at the repo root (not NovaCron source)
+/genui-chat-app/

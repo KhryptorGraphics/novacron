@@ -154,11 +154,15 @@ state record and supersedes `docs/archive/**` (fabricated figures; do not cite).
   sandbox adds no CPU or memory limit. Input artifacts are SHA-256-addressed and
   verified on arrival, and retries reuse the same checkpoint path, but the
   platform cannot validate what a workload wrote into that checkpoint.
-- **VM backups pause the guest and restore locally.** `POST
+- **VM backups pause the guest and restore locally or onto a peer.** `POST
   /api/vms/{id}/backups` copies a KVM guest's disk with `qemu-img convert`
   while the guest is paused, into `NOVACRON_BACKUP_PATH` (default
-  `<STORAGE_PATH>/backups`); a restore creates a new VM only on the node that
-  holds the file.
+  `<STORAGE_PATH>/backups`); `POST /api/v1/backups/{id}/restore` with no
+  `node_id` (or this node's) restores locally, and with a registered peer's
+  `node_id` that peer fetches the file over `/internal/backups/{id}/file`,
+  verifies its size and SHA-256 and builds the VM there (502 when the peer is
+  unreachable or the transfer/verification fails, 409 when the file is missing
+  or the holder is not registered on the target).
 - **Federation and multi-cloud are not built.** `backend/core/federation` and
   `backend/core/multicloud` compile but no import path reaches them from
   `api-server`, because their cloud provider calls cannot be verified without

@@ -315,8 +315,8 @@ tooling/provenance items.
 (the owner's free-services-only rule); the Stripe path is exercised against
 stripe-mock and a fake server, never live keys; SonarCloud hotspots that are
 safe by design can only be closed in the SonarCloud UI, which needs the
-owner's login; the two build-tag cohorts above need a rewrite before they can
-be enabled at all.
+owner's login; the two build-tag cohorts above were deleted 2027-01-01 (see
+that entry) and no longer exist.
 
 ## Dependabot review - 2026-12-06 (24 pull requests: 20 landed, 4 declined)
 
@@ -616,7 +616,8 @@ Open after this pass:
 - Federation and multi-cloud are not built into the product: `backend/core/federation`
   and `backend/core/multicloud` compile but nothing in the api-server imports them,
   and their provider calls need a paid cloud account to verify.
-- Backups restore only on the node that holds the file; there is no cross-node restore.
+- Backups restored only on the node that holds the file at the time; cross-node restore
+  (`POST /api/v1/backups/{id}/restore` with a peer `node_id`) landed 2027-01-01 in `32a833d6`.
 - The process sandbox is opt-in outside the systemd units and sets no CPU or memory limit.
 - Stripe has been exercised only against stripe-mock and a fake server; the first real
   payment needs the owner's keys.
