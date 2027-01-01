@@ -20,8 +20,8 @@ ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL} \
 COPY frontend/package.json frontend/package-lock.json ./
 
 # No lifecycle scripts: sharp, unrs-resolver and the Next.js compiler come as
-# prebuilt optional packages; puppeteer's browser download and msw's worker
-# copy are not used by the build.
+# prebuilt optional packages, and puppeteer's browser download is not used by
+# the build.
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --ignore-scripts
 
