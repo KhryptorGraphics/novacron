@@ -348,13 +348,12 @@ describe('BillingPage', () => {
   });
 
   it('Pay follows the returned checkout URL', async () => {
-    Object.defineProperty(window, 'location', {
-      writable: true,
-      value: { href: '' },
-    });
+    // jsdom's window.location cannot be redefined and it only navigates within
+    // the document, so the checkout URL is a fragment of the current one.
+    const checkoutUrl = new URL('#checkout-cs_test_9', window.location.href).href;
     global.fetch = jest.fn(async (url: string) => {
       if (url.includes('/billing/usage/summary')) return jsonResponse(summaryFixture);
-      if (url.includes('/pay')) return jsonResponse({ payment_url: 'https://checkout.stripe.com/pay/cs_test_9' });
+      if (url.includes('/pay')) return jsonResponse({ payment_url: checkoutUrl });
       if (url.includes('/billing/invoices')) return jsonResponse({ invoices: [invoiceFixture] });
       return jsonResponse({});
     }) as unknown as typeof fetch;
@@ -365,7 +364,7 @@ describe('BillingPage', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Pay' }));
 
     await waitFor(() => {
-      expect(window.location.href).toBe('https://checkout.stripe.com/pay/cs_test_9');
+      expect(window.location.href).toBe(checkoutUrl);
     });
   });
 
