@@ -382,7 +382,7 @@ Not served; realtime helpers in the frontend must fail closed for these instead 
 
 | Channel | Status | Notes |
 | --- | --- | --- |
-| `GET /api/ws/admin` | deferred | Frontend code still references this channel; the server does not expose it. |
+| `GET /api/ws/admin` | deferred | Frontend realtime helpers fail closed for this channel; nothing consumes it. |
 | `GET /ws/events/v1` | deferred | Legacy generic event stream; not part of the server. |
 | `GET /api/ws/vms*` | deferred | Frontend assumptions exist; not exposed. |
 | `GET /api/ws/network*` | deferred | Frontend assumptions exist; not exposed. |
@@ -398,7 +398,7 @@ Not served; realtime helpers in the frontend must fail closed for these instead 
 - The routed admin surface is restricted to canonical `security`, `roles & permissions`, and `audit` tabs. `/admin/users`, `/admin/analytics`, and `/admin/config` redirect back to `/admin`.
 - The routed `/users` page is admin-only and backed exclusively by `/api/admin/users*`.
 - The routed `/network` page is narrowed to live inventory and interface attachment operations only. Topology, QoS, and traffic analytics remain deferred.
-- The routed `/analytics` page is read-only and composed from live dashboard domains; it must not synthesize historical trends or mock charts.
+- The routed `/analytics` page is read-only; it shows current state plus only the recorded history from `/api/v1/monitoring/metrics?timeRange=` and `/api/v1/vms/{id}/metrics/history`, and must not synthesize trends or mock charts.
 - The routed `/settings` page is limited to account and security controls, including the canonical 2FA flow.
 - `/core/vms` is a compatibility route that intentionally renders the same canonical implementation as `/vms`.
 - The routed storage surface is volume-only: listing, creation, deletion and tier labels. Pools, snapshots, volume backups, and storage realtime channels are intentionally out of scope for the release candidate. VM disk backups are full qcow2 copies taken with the guest paused (`/api/v1/vms/{id}/backups`); a restore runs on the holding node or, with `node_id`, on a registered peer that fetches and verifies the file.

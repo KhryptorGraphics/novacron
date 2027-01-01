@@ -22,16 +22,12 @@ import {
   type VMMetricsHistory,
   type VMMetricsRange,
 } from '@/lib/api/vms';
+import { clampPercent, vmHistoryChartPoints } from '@/lib/metrics-chart';
 
 // The bars show the newest sample (GET /vms/{id}/metrics) and the chart the
 // node's recorded history (GET /vms/{id}/metrics/history); both are polled.
 const DEFAULT_POLL_MS = 30_000;
 const RANGES: VMMetricsRange[] = ['1h', '6h', '24h', '7d'];
-
-function clampPercent(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Math.min(100, Math.max(0, value));
-}
 
 // Loads now and every pollMs. data stays undefined until the current load
 // first answers.
@@ -64,24 +60,6 @@ function usePolled<T>(load: () => Promise<T>, pollMs: number) {
   return { data, error };
 }
 
-// One entry per bin, plus an empty one where bins are missing (the guest was off
-// or unsampled) so the lines break there instead of bridging the gap.
-function chartPoints({ points, step_seconds }: VMMetricsHistory) {
-  const data: { time: number; cpu: number | null; memory: number | null }[] = [];
-  for (const point of points) {
-    const time = Date.parse(point.timestamp);
-    const previous = data[data.length - 1];
-    if (previous && time - previous.time > step_seconds * 2500) {
-      data.push({ time: previous.time + step_seconds * 1000, cpu: null, memory: null });
-    }
-    data.push({
-      time,
-      cpu: point.cpu_usage === null ? null : clampPercent(point.cpu_usage),
-      memory: point.memory_usage === null ? null : clampPercent(point.memory_usage),
-    });
-  }
-  return data;
-}
 
 const loading = (
   <div className="flex items-center text-sm text-muted-foreground">
@@ -97,7 +75,7 @@ function HistoryChart({ history, range }: { history: VMMetricsHistory; range: VM
   return (
     <div role="img" aria-label={`CPU and memory usage over the last ${range}`}>
       <ResponsiveContainer width="100%" height={160}>
-        <LineChart data={chartPoints(history)} margin={{ top: 8, right: 8, bottom: 0, left: -16 }}>
+        <LineChart data={vmHistoryChartPoints(history)} margin={{ top: 8, right: 8, bottom: 0, left: -16 }}>
           <CartesianGrid strokeDasharray="3 3" className="stroke-muted" />
           <XAxis
             dataKey="time"

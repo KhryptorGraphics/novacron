@@ -24,6 +24,25 @@ which overstate completion and should not be trusted.
   (one file per worker; `Main.txt` holds the joins and final runs) and, for
   the dependency updates, `docs/evidence/dependabot-2026-12-06/`.
 
+## Build-tag cleanup and analytics history — 2027-01-02
+
+- **Abandoned build-tag cohorts deleted [cleanup].** The 14 files behind
+  `novacron_vm_advanced_migration` and `novacron_vm_distribution` in
+  `backend/core/vm` (plus the tag-gated `backend/examples/wan_migration`
+  example) never compiled, had no tests and no product build enabled them.
+  They are removed from HEAD (git history retains them). `scripts/build-tag-baseline.txt`
+  and `scripts/normalize-build-errors.awk` are deleted and `scripts/check-build-tags.sh`
+  is now a supported-tags-only compiler gate (default build plus the eight
+  `novacron_*` tags).
+- **Analytics charts recorded history [implemented].** `/analytics` now charts
+  the host history from `GET /api/v1/monitoring/metrics?timeRange=<seconds>`
+  (CPU, memory, disk, network) and per-VM history from
+  `GET /api/v1/vms/{id}/metrics/history?range=1h|6h|24h|7d`, with range
+  controls, empty states and error states. The stale "Historical trends are
+  intentionally unavailable" copy is removed from the page and the dashboard.
+  `frontend/src/lib/metrics-chart.ts` holds the shared `clampPercent` and
+  `vmHistoryChartPoints` helpers used by both `/analytics` and `VMMetricsCard`.
+
 ## Leftover sweep: dead code, placement constraints, honest mappings — 2027-01-01
 
 A follow-up sweep of the canonical paths after the audit found the remaining

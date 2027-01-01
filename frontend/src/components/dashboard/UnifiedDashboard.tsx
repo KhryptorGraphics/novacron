@@ -323,7 +323,7 @@ export default function UnifiedDashboard() {
             <CardDescription>The release dashboard is a launchpad, not a fake multi-tab control center.</CardDescription>
           </CardHeader>
           <CardContent className="space-y-3 text-sm text-muted-foreground">
-            <p>Historical analytics remain intentionally unavailable until a real analytics backend exists.</p>
+            <p>Analytics charts the host and per-VM metrics history the server records (node_metrics and vm_metrics, up to 7 days).</p>
             <p>Storage is volume-only on the routed release path.</p>
             <p>Networks are host bridges: administrators create and delete them, and VM interfaces attach to them.</p>
             <p>Settings are narrowed to account and security preferences instead of global system configuration.</p>
