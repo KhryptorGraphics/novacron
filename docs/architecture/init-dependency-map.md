@@ -1,5 +1,7 @@
 # NovaCron Initialization Dependency Map
 
+> **Historical — not shipped.** This map belongs to the 2025 initialization design, not the running system. See the [current startup sequence](system-overview.md#process-lifecycle-and-ownership).
+
 **Document Type**: Technical Reference
 **Version**: 1.0
 **Date**: 2025-11-14

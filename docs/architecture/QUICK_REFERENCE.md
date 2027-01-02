@@ -1,5 +1,7 @@
 # NovaCron Initialization Architecture - Quick Reference
 
+> **Historical — not shipped.** These startup phases and commands belong to the 2025 initialization design. See the [current startup sequence](system-overview.md#process-lifecycle-and-ownership).
+
 **Last Updated:** 2025-11-10
 **Version:** 1.0.0
 

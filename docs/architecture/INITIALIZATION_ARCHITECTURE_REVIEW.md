@@ -1,5 +1,7 @@
 # NovaCron Initialization System Architecture Review
 
+> **Historical — not shipped.** This reviews the 2025 initialization design, not the running system. See the [current startup sequence](system-overview.md#process-lifecycle-and-ownership).
+
 **Date:** 2025-11-10
 **Version:** 1.0.0
 **Status:** Architecture Analysis Complete

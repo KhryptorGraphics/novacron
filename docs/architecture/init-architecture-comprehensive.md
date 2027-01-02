@@ -1,5 +1,7 @@
 # NovaCron Initialization Architecture - Comprehensive Design
 
+> **Historical — not shipped.** This describes a proposed Node.js/Go initialization system, not the running system. See the [current startup sequence](system-overview.md#process-lifecycle-and-ownership).
+
 **Architecture Decision Record (ADR)**
 
 **Date:** 2025-11-14

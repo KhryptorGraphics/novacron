@@ -1,5 +1,7 @@
 # NovaCron Initialization Architecture - Deliverables Summary
 
+> **Historical — not shipped.** This indexes the 2025 initialization design deliverables, not the running system. See the [current startup sequence](system-overview.md#process-lifecycle-and-ownership).
+
 **Date:** 2025-11-10
 **Version:** 1.0.0
 **System Designer:** Architecture Agent

@@ -1,4 +1,7 @@
 # NovaCron Initialization Architecture Design
+
+> **Historical — not shipped.** This records the 2025 initialization design, not the running system. See the [current startup sequence](system-overview.md#process-lifecycle-and-ownership).
+
 **Architecture Decision Record (ADR)**
 
 **Date:** 2025-11-14

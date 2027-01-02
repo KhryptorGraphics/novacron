@@ -1,4 +1,7 @@
 # NovaCron Architecture Analysis Summary
+
+> **Historical — not shipped.** This summarizes the 2025 initialization analysis, not the running system. See the [current startup sequence](system-overview.md#process-lifecycle-and-ownership).
+
 **System Architecture Designer - Final Report**
 
 **Date:** 2025-11-10
