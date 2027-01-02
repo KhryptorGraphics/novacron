@@ -66,9 +66,10 @@ which overstate completion and should not be trusted.
   `@istanbuljs/load-nyc-config@1.2.0` is not published (npm returned 404);
   the lockfile's nested `js-yaml@3.15.3` is outside the current advisory's
   `>=4.0.0 <4.3.3` range.
-- The GitHub API still reported 17 alerts after the first push, before these
-  scoped overrides. Recheck the alert inventory after this follow-up push;
-  the first API view did not yet reflect the initial safe updates.
+- The alert API reported 17 open alerts after the first push. After commit
+  `af12309665`, the `state=open` query returned 0. The same push's server
+  output reported 10 vulnerabilities (8 moderate, 2 low); that banner conflicts
+  with the zero-open-alert API result, so the discrepancy remains recorded.
 - Final targeted verification ran in isolated temporary copies to protect the
   running frontend install: frontend `npm ci --ignore-scripts`, 64 Jest suites
   / 341 tests, lint (0 errors; 83 warnings), production build, and `npm audit`
