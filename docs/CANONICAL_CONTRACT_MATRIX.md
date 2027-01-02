@@ -296,7 +296,7 @@ Served on `API_PORT`. Authentication: `Authorization: Bearer <token>`, or for br
 
 ### Node-to-node RPC
 
-Off the JWT router; never exposed to users. `node` access = the peer's own `NOVACRON_NODE_SECRETS` credential (or the fabric-wide `NOVACRON_MIGRATION_SECRET` while set) in `X-Migration-Secret`; this node only ever sends a credential to an address registered as a peer. `signed` = an Ed25519/HMAC-signed join or leave message.
+Off the JWT router and not proxied by the production nginx configuration. `node` access uses the receiving node's `NOVACRON_NODE_SECRETS` credential (or the fabric-wide `NOVACRON_MIGRATION_SECRET` while set) in `X-Migration-Secret`. `signed` on the join route uses HMAC-SHA256 keyed by the joining node's credential; the seed calls the joiner back before admitting it. Leave uses `node` access.
 
 | Method | Path | Access | Status | Notes |
 | --- | --- | --- | --- | --- |
@@ -405,7 +405,7 @@ Not served; realtime helpers in the frontend must fail closed for these instead 
 - Guest disks start from a boot image FILE NAME in the creating node's images directory (`<storage>/images`, listed by `GET /api/images`); no route accepts a host path, and only server code (backup restores) sets a trusted disk source.
 - New backend work should extend canonical paths first and add compat aliases only when required by the gradual cutover plan.
 - If a route or channel is not marked `live` or `compat` here, treat it as unsupported until it is explicitly implemented and promoted.
-- The API server refuses to boot unless golang-migrate's `schema_migrations` reports a clean (non-dirty) version at or above the migration it requires (currently `000018_networks`). Apply `database/migrations` first (the `novacron/migrate` image / `database/migrate.go`).
+- The API server refuses to boot unless golang-migrate's `schema_migrations` reports a clean (non-dirty) version at or above [`requiredSchemaVersion`](../backend/cmd/api-server/main.go#L583). Apply `database/migrations` first (the `novacron-migrate` image / `database/migrate.go`).
 - Catalog networks are re-provisioned at api-server boot (`reconcileNetworks`), since host bridges do not survive a reboot. Provisioning needs `CAP_NET_ADMIN`; the qemu-bridge-helper allow list is kept under `NOVACRON_QEMU_BRIDGE_ACL_DIR` (default `/etc/qemu`, `none` to manage `bridge.conf` by hand).
 - `backend/cmd/api-server` is the only control-plane server binary. `backend/cmd/core-server` and its `backend/api/vm` handlers were retired; `backend/core/cmd/novacron` is the hypervisor node agent (`-listen`, health at `/healthz`).
 

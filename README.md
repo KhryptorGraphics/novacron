@@ -51,6 +51,10 @@ turns SKIP into failure — that is how CI runs it (`.github/workflows/ci.yml`).
 
 ## Architecture
 
+Start with the [current system architecture](docs/architecture/system-overview.md)
+for request and data flows from the browser, CLI and SDKs through the API to
+hosts, peers, PostgreSQL and external services.
+
 - **Fabric control plane** — `backend/cmd/api-server/`: `cluster_join.go`
   (signed join, peer-map poisoning rejected, link profiles persisted in
   `cluster_peers`), `fabric_jobs.go` (placement order: pin > locality >
@@ -66,9 +70,9 @@ turns SKIP into failure — that is how CI runs it (`.github/workflows/ci.yml`).
   migration destinations.
 - **Auth and access control** — `backend/core/auth/` (JWT, bcrypt, TOTP 2FA)
   and `backend/api/security/` (Postgres-backed RBAC).
-- **Schema** — `database/migrations/` (through `000027`), applied with
-  `database/scripts/migrate.sh`. The server refuses to start on an older
-  schema.
+- **Schema** — `database/migrations/`, applied with
+  `database/scripts/migrate.sh`. The server refuses to start on a dirty schema
+  or one older than its [`requiredSchemaVersion`](backend/cmd/api-server/main.go#L583).
 - **User surfaces** — `frontend/` (Next.js; dashboard, VMs, fabric, billing,
   marketplace, admin), `cli/` (`novacron vm|fabric|marketplace|backup ...`),
   and SDKs in `sdk/go`, `sdk/python` and `sdk/typescript`.
@@ -77,7 +81,7 @@ turns SKIP into failure — that is how CI runs it (`.github/workflows/ci.yml`).
 
 - **Single host, containers:** `docker-compose.yml` runs Postgres, a one-shot
   migration, the api-server, the frontend, nginx (TLS on 443) and loopback-only
-  Prometheus/Grafana; `--profile ai` adds the AI engine and Redis. Copy
+  Prometheus/Grafana; `--profile ai` adds the optional FastAPI engine. Copy
   `.env.production.example` to `.env.production`, fill every secret
   (`openssl rand -hex 32`), then `make prod-config` and `make prod-up`.
 - **Fabric nodes on hosts:** `deploy/README.md` covers `install-node.sh`
