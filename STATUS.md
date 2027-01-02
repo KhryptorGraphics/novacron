@@ -26,6 +26,17 @@ which overstate completion and should not be trusted.
   (one file per worker; `Main.txt` holds the joins and final runs) and, for
   the dependency updates, `docs/evidence/dependabot-2026-12-06/`.
 
+## Dependency alert cleanup — 2027-01-01
+
+- Dismissed 15 critical Dependabot alerts as `inaccurate`: their manifests
+  (`tests/integration/go.mod`, `tests/verification/go.mod`, and
+  `tools/indexer/go.mod`) were absent from the default branch at `07621826`.
+- `0d37f987` updates the TypeScript SDK's transitive development dependency
+  `cross-spawn` from `7.0.6` to `7.1.2` in the lockfile only. `npm ci --ignore-scripts`,
+  all 42 SDK tests, and `npm run build` passed locally; the SDK CI step passed.
+  GitHub marked [alert #30](https://github.com/KhryptorGraphics/novacron/security/dependabot/30)
+  fixed and reported zero open critical alerts after the patch.
+
 ## Ops: branch protection, repo security toggles, local E2E guard — 2027-01-01
 
 - **Branch protection on `main` [enabled].** Force-pushes and deletions are
