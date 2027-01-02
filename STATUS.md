@@ -42,6 +42,30 @@ which overstate completion and should not be trusted.
   passed on `d9fb2b85`; Fabric Two-Node Acceptance passed with the updated
   harness, and the p2pnet toolkit ShellCheck job passed for the lab script.
 
+## Dependabot follow-up — 2027-01-02
+
+- The GitHub API initially reported **54 open alerts**. Verified all 37 alerts
+  tied to manifests absent from `origin/main` at `683fb6b66d` and dismissed them
+  as `inaccurate`: `tools/indexer/go.mod`, `tests/verification/go.mod`,
+  `tests/integration/go.mod`, `tests/automation/go.mod`, `k8s-operator/go.mod`,
+  `backend/examples/backup/go.mod`, `backend/core/backup/providers/go.mod`,
+  `backend/core/backup/go.mod`, and `backend/api/backup/go.mod`.
+- Safely updated dependencies in the three live manifests: frontend and SDK
+  `js-yaml` 4.3.2 → 4.4.1; frontend `es-toolkit` 1.49.0 → 1.54.0; and
+  `backend/core` `github.com/go-jose/go-jose/v4` 4.1.4 → 4.1.6. The Go module
+  is used by DWCP security through `github.com/hashicorp/vault/api`.
+- At the last API query, **17 alerts remained open**: 14 npm alerts (11 for
+  `glob`/`minimatch`, plus the three packages updated above) and three Go
+  alerts for `go-jose`. The GitHub view had not yet incorporated the local
+  updates. The remaining npm advisories require moving Jest from 29 to 30
+  (`npm audit fix --force` proposes Jest 30.2.0); no forced major migration
+  was applied without a compatibility review.
+- Targeted checks used isolated temporary copies to protect the running
+  frontend install: frontend `npm ci --ignore-scripts`, 64 Jest suites /
+  341 tests, lint (0 errors; 83 warnings), and production build passed; SDK
+  `npm ci --ignore-scripts`, 3 Jest suites / 42 tests, and build passed;
+  `cd backend/core && go test ./network/dwcp/security` passed.
+
 ## Release rehearsal — 2027-01-01
 
 - [Release dry run](https://github.com/KhryptorGraphics/novacron/actions/runs/53241392794)
