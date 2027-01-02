@@ -536,13 +536,13 @@ else
   CIRROS_URL="${FABRIC_CIRROS_URL:-}"
   if [ -z "$CIRROS_URL" ]; then
     case "$(uname -m)" in
-      aarch64|arm64) CIRROS_URL="https://download.cirros-cloud.net/0.6.2/cirros-0.6.2-aarch64-disk.img";;
-      *)             CIRROS_URL="https://download.cirros-cloud.net/0.6.2/cirros-0.6.2-x86_64-disk.img";;
+      aarch64|arm64) CIRROS_URL="https://github.com/cirros-dev/cirros/releases/download/0.6.2/cirros-0.6.2-aarch64-disk.img";;
+      *)             CIRROS_URL="https://github.com/cirros-dev/cirros/releases/download/0.6.2/cirros-0.6.2-x86_64-disk.img";;
     esac
   fi
-  # The cirros host is a small community mirror: bound the retries for a
-  # connection flake (curl 28) instead of failing the assertion on one bad
-  # attempt; --retry-max-time keeps the worst case near the per-attempt cap.
+  # Use the upstream release asset by default; keep bounded retries for
+  # transient connection failures. FABRIC_CIRROS_URL remains an override;
+  # --retry-max-time limits the retry window.
   if curl -sSL --proto-redir '=https' --max-time 300 \
      --retry 3 --retry-delay 5 --retry-all-errors --retry-max-time 600 \
      -o "$IMG" "$CIRROS_URL" && [ -s "$IMG" ] \

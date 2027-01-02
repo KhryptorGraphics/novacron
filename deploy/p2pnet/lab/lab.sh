@@ -56,13 +56,13 @@ up() {
         firmware=/usr/share/AAVMF/AAVMF_CODE.fd
         block_device=virtio-blk-device; net_device=virtio-net-device
         [[ -r $firmware && -r /usr/share/AAVMF/AAVMF_VARS.fd ]] || { echo 'lab: install AAVMF firmware files' >&2; return 1; }
-        cirros_base=https://download.cirros-cloud.net/0.6.2/cirros-0.6.2-aarch64
+        cirros_base=https://github.com/cirros-dev/cirros/releases/download/0.6.2/cirros-0.6.2-aarch64
     elif [[ $ARCH == x86_64 ]]; then
         cloud=noble-server-cloudimg-amd64.img; arch=x86_64; qemu='qemu-system-x86_64'; machine='q35,accel=kvm'; cpu=host
         firmware=/usr/share/OVMF/OVMF_CODE.fd
         block_device=virtio-blk-pci; net_device=virtio-net-pci
         [[ -r $firmware && -r /usr/share/OVMF/OVMF_VARS.fd ]] || { echo 'lab: install OVMF firmware files' >&2; return 1; }
-        cirros_base=https://download.cirros-cloud.net/0.6.2/cirros-0.6.2-x86_64
+        cirros_base=https://github.com/cirros-dev/cirros/releases/download/0.6.2/cirros-0.6.2-x86_64
     else echo "lab: unsupported host architecture $ARCH" >&2; return 1; fi
     command -v "$qemu" >/dev/null || { echo "lab: missing host command: $qemu" >&2; return 1; }
     fetch_verified "https://cloud-images.ubuntu.com/noble/current/$cloud" "$IMAGE_DIR/$cloud" https://cloud-images.ubuntu.com/noble/current/SHA256SUMS

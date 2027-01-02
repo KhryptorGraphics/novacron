@@ -26,15 +26,17 @@ which overstate completion and should not be trusted.
   (one file per worker; `Main.txt` holds the joins and final runs) and, for
   the dependency updates, `docs/evidence/dependabot-2026-12-06/`.
 
-## CI fetch resilience — 2027-01-02
-- **cirros x86 smoke uses the upstream release asset [updated].**
-  `.github/workflows/ci.yml` now fetches `cirros-0.6.2-x86_64-disk.img`
-  from the `cirros-dev/cirros` GitHub release instead of
-  `download.cirros-cloud.net`, after the mirror timed out in
+## CirrOS fetch resilience — 2027-01-02
+- **Active CirrOS fetchers use the upstream 0.6.2 release [updated].**
+  The x86 CI smoke (`.github/workflows/ci.yml`), default fabric disk URLs
+  (`scripts/fabric/two-node-fabric-test.sh`, preserving `FABRIC_CIRROS_URL`),
+  and p2pnet lab kernel/initramfs/UEC assets (`deploy/p2pnet/lab/lab.sh`)
+  now use GitHub release assets instead of `download.cirros-cloud.net`.
+  The mirror is cited here only as the cause of
   [run 53242080645](https://github.com/KhryptorGraphics/novacron/actions/runs/53242080645).
   Rerunning its failed jobs passed; the [canonical CI run
   53244630465](https://github.com/KhryptorGraphics/novacron/actions/runs/53244630465)
-  also passed on `ebb96c5a`, including the fetch and x86 guest boot smoke.
+  passed on `ebb96c5a`, including the fetch and x86 guest boot smoke.
 
 ## Release rehearsal — 2027-01-01
 
