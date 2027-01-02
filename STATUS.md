@@ -37,6 +37,10 @@ which overstate completion and should not be trusted.
   Rerunning its failed jobs passed; the [canonical CI run
   53244630465](https://github.com/KhryptorGraphics/novacron/actions/runs/53244630465)
   passed on `ebb96c5a`, including the fetch and x86 guest boot smoke.
+- The [follow-up canonical CI run
+  53247244935](https://github.com/KhryptorGraphics/novacron/actions/runs/53247244935)
+  passed on `d9fb2b85`; Fabric Two-Node Acceptance passed with the updated
+  harness, and the p2pnet toolkit ShellCheck job passed for the lab script.
 
 ## Release rehearsal — 2027-01-01
 
