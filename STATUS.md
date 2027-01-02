@@ -26,6 +26,17 @@ which overstate completion and should not be trusted.
   (one file per worker; `Main.txt` holds the joins and final runs) and, for
   the dependency updates, `docs/evidence/dependabot-2026-12-06/`.
 
+## Release rehearsal — 2027-01-01
+
+- [Release dry run](https://github.com/KhryptorGraphics/novacron/actions/runs/53241392794)
+  passed on `main` at `ca29a1e7` (`v0.0.0-dev.ca29a1e7b01d`). The API,
+  frontend, and migrator images each built for `linux/amd64` and `linux/arm64`.
+  All seven binary archives opened and all eight SHA-256 checksums matched
+  (seven archives plus the SPDX SBOM).
+- `publish=false`: GHCR login and digest upload, image manifest publishing,
+  and GitHub Release creation were skipped. No tag was created; the publishing
+  path was not exercised.
+
 ## Dependency alert cleanup — 2027-01-01
 
 - Dismissed 15 critical Dependabot alerts as `inaccurate`: their manifests
