@@ -24,6 +24,29 @@ which overstate completion and should not be trusted.
   (one file per worker; `Main.txt` holds the joins and final runs) and, for
   the dependency updates, `docs/evidence/dependabot-2026-12-06/`.
 
+## Ops: branch protection, repo security toggles, local E2E guard — 2027-01-01
+
+- **Branch protection on `main` [enabled].** Force-pushes and deletions are
+  blocked; `enforce_admins: false` so the owner's direct pushes keep working;
+  no required status checks (required checks are evaluated after the push and
+  would reject direct pushes to `main`).
+- **Repo security toggles [enabled].** `dependabot_security_updates` turned on.
+  `secret_scanning_validity_checks` could not be turned on through the API
+  with the current token (`admin:org` scope required) and stays disabled;
+  secret scanning and push protection are on.
+- **Local E2E guard [implemented] (`e790796a`).** `playwright.config.ts`
+  launches Chromium with `--disable-gpu-compositing --disable-software-rasterizer`
+  when `/proc/version` names Microsoft (WSLg leaves Chromium without
+  `requestAnimationFrame`, so Playwright click-stability waits time out).
+  `NOVACRON_E2E_GPU_FLAGS=0` disables, `=1` forces; CI is not WSL and launches
+  unmodified. Verified both ways on this host: flags on → smoke spec passes
+  (21.2 s); `NOVACRON_E2E_GPU_FLAGS=0` → the `/users` "Add User" click times
+  out "waiting for element to be visible, enabled and stable".
+- **Docs corrected (`da9ff383`).** README and STATUS now describe the shipped
+  cross-node backup restore (it was documented as absent); the Completion
+  sweep no longer says the deleted build-tag cohorts need a rewrite;
+  `/genui-chat-app/` is gitignored.
+
 ## Build-tag cleanup and analytics history — 2027-01-01
 
 - **Abandoned build-tag cohorts deleted [cleanup].** The 14 files behind
@@ -151,7 +174,9 @@ updates.
   CI runners run the unmodified config.
 - **Known local limit.** On this WSL host Chromium's `requestAnimationFrame`
   does not fire without the compositor workaround, so the browser smoke only
-  passes here with that flag pair; CI is the authoritative run.
+  passes here with that flag pair; CI is the authoritative run. The flag pair
+  is now applied automatically on WSL by `playwright.config.ts` (2027-01-01
+  entry above).
 
 ## Phase 11 — GUI build-out to the contract surface — 2026-12-10
 
@@ -669,7 +694,9 @@ read as "the project has no remaining quality debt".
 
 - **SonarCloud quality gate — closed 2026-12-06.** OK on `f62b8589`: 0 bugs,
   0 vulnerabilities, 0 hotspots; see the 2026-12-05/06 entry at the top. `main`
-  still has **no branch protection**, so no check blocks a merge.
+  has **no branch protection requiring checks** (protected against force-push
+  and deletion since 2027-01-01; required checks are off so direct pushes keep
+  working).
 - **Criterion 2 wording — closed 2026-10-29.** The `X-NovaCron-Trusted-Operator`
   header check the criterion names is now implemented (`requireTrustedOperator`)
   and plumbed through every caller; see the criterion-2 entry above. It remains

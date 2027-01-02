@@ -62,7 +62,7 @@ shipped route truth is `docs/CANONICAL_CONTRACT_MATRIX.md`.
 
 ### New gates
 
-- Build-tag gate: `scripts/check-build-tags.sh` compiles every claimed tag and pins the two known-broken `novacron_vm_*` cohorts against `scripts/build-tag-baseline.txt`; drift in either direction fails the gate.
+- Build-tag gate: `scripts/check-build-tags.sh` compiles the default build and the eight supported `novacron_*` variant tags; the two broken `novacron_vm_*` cohorts and their `scripts/build-tag-baseline.txt` pin were deleted on 2027-01-01, so any failing supported tag is a regression.
 - Real-Postgres gate: every new api-server SQL statement gets a real-Postgres test (`openTestDB`) besides its sqlmock test.
 
 <!-- gitnexus:start -->
