@@ -10,6 +10,8 @@ which overstate completion and should not be trusted.
 
 - Canonical top-level docs: `STATUS.md`, `CLAUDE.md`, `README.md`,
   `docs/agents/*`, `docs/CANONICAL_CONTRACT_MATRIX.md`.
+- [Current system architecture](docs/architecture/system-overview.md):
+  request flows, state owners, failure boundaries and deployment topology.
 - Historical/unreviewed material lives under `docs/archive/`:
   `docs/archive/masterdocs/` (the remainder of the deleted root `masterdocs/`
   duplicate tree), `docs/archive/fabricated-claims/` (documents flagged by

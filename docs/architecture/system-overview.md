@@ -8,14 +8,22 @@ scheduler service. Each node has its own PostgreSQL database and local runtime
 files. The fabric coordinates those independent nodes; it does not turn them
 into one hypervisor.
 
-This guide follows the source at `9f985f3f` and describes the repository's
-runnable paths, not a claim that every integration is deployed. Use the
+This guide describes the canonical runtime as reviewed at `1e74de53`, not
+which integrations are enabled on a particular installation. Use the
 [canonical contract matrix](../CANONICAL_CONTRACT_MATRIX.md) and
 [OpenAPI description](../../backend/api/openapi.yaml) for the current route
 surface, [STATUS](../../STATUS.md) for dated verification and limitations, and
 the [deployment runbook](../../deploy/README.md) for operator procedures. Older
 architecture reports in this directory and in `docs/archive/` do not establish
 what the canonical process runs.
+
+- [Client and request authority](#from-a-client-to-an-authenticated-request)
+- [Startup and state ownership](#process-lifecycle-and-ownership)
+- [Guest lifecycle and storage](#from-a-vm-request-to-the-host)
+- [Membership, jobs and migration](#fabric-membership-compute-and-migration)
+- [Telemetry and operational control](#observability-and-operational-control)
+- [Metering, invoices and marketplace](#from-capacity-and-usage-to-billing)
+- [Deployment and verification](#deployment-adjacent-code-and-verification)
 
 ## Topology
 
@@ -97,6 +105,28 @@ missing one. Admins can act across organizations. The RBAC catalog is stored
 in Postgres; assigning custom permission records does not change the named
 role gates on canonical routes.
 
+### Session restore is not a retry for every API call
+
+On page load, authenticated routes wait for `AuthProvider` to restore state.
+[`restoreSession`](../../frontend/src/lib/auth.ts#L481) asks `/api/auth/me`
+for current user, cluster membership and session data. If that fails and
+stored credentials exist, it attempts `/api/auth/refresh`, then retries
+`/api/auth/me`; an unsuccessful restore clears the session. Logout clears
+the browser even if the network call
+fails; a successful server logout revokes the session, using the refresh
+credential where available. Self-service registration is off by default and
+creates its own organization when enabled. An account can belong to a local
+organization without the same user record existing on a peer.
+
+Feature requests are a separate path. `apiGet` sends the stored bearer and
+returns an error envelope on HTTP or transport failures; it does not replay
+the request after a refresh. The VM inventory hook normalizes pagination
+before it hands data to the view. The [organization gate](../../backend/cmd/api-server/main.go#L1184)
+filters VM reads, updates and deletes using the organization's ID. A legacy
+caller with no organization sees only unscoped rows, not every tenant's.
+Request IDs correlate an edge error with server logs; a frontend role hint
+cannot grant access.
+
 ## Process lifecycle and ownership
 
 [`run`](../../backend/cmd/api-server/main.go#L82) validates environment config,
@@ -109,18 +139,30 @@ starts fabric heartbeat, billing metering, host alerts and audit retention.
 It opens the API listener **before** boot join so the seed can call the node
 back. With no reachable seed it can serve as a single node.
 
-[Configuration](../../backend/pkg/config/config.go#L203) and the
+[Configuration](../../backend/pkg/config/config.go#L204) and the
 [migrator](../../database/migrate.go) are separate from the HTTP server. The
 server will not create its own tables: it requires a clean schema at least at
 [`requiredSchemaVersion`](../../backend/cmd/api-server/main.go#L583) (`000028`
 at this revision). The [migration directory](../../database/migrations) is
 where durable types evolve.
 
-| Where state lives | What that layer owns |
-| --- | --- |
-| Node PostgreSQL | Users, roles, sessions, organizations, VM inventory and ownership, network catalog, known peers and measured links, job/attempt metadata, asynchronous migration jobs, backup metadata, sampled metrics, audit/scan records, usage, invoices and marketplace accounting. No general replication between node databases. |
-| Owning host | VM config, QEMU PID and sockets, disk images, guest console logs; process work directories and logs; work-unit artifacts and checkpoints; GraphQL volume files and metadata; full backup images and their sidecars. A DB dump does not contain these files. |
-| Running `api-server` | VM handles, current peer-capacity cache, bounded transfer queue and records, orchestration event bus and subscriptions, alert inbox and WebSocket connections. Persisting VM or job metadata does not make these runtime objects durable. |
+### Where to look for each record
+
+| Record or signal | Authority and lookup key | What is not in that record |
+| --- | --- | --- |
+| Login and session | Authenticating node's SQL: `users.id`, `users.organization_id`, `sessions.id`; the JWT's `sid` refers to that session. | Peer enrollment does not replicate accounts or their sessions. |
+| VM | Owner's `vms.id` is the VM UUID, `vms.node_id` the fabric node ID (not the `nodes` table's UUID); `organization_id` controls visibility. `owner_id` refers to a user on this node; `requested_owner_id` can preserve a foreign user ID. | The disk and runtime live at `STORAGE_PATH/vms/<id>/`. The manager's live state can differ from the SQL `state`. |
+| Host and peers | `cluster_peers.node_id` identifies a peer and its persisted address/link observations; `cluster_nodes` stores maintenance state. The `nodes` rows used by monitoring have their own UUIDs. | Current reachability and placement capacity come from probes and runtime caches, not a replicated fleet inventory. |
+| Native job or work unit | Submitting node's `fabric_jobs.id` points to `node_id` and `vm_id` on the executor. Work units add digests, attempt counters and checkpoint metadata. | The executor's Process VM, logs and checkpoint bytes live on the host. |
+| Migration | Source SQL stores an [async `migration_jobs` row](../../database/migrations/000003_add_migration_jobs.up.sql) when that route was used. The destination's `vms.id` is the same VM UUID. | Fabric queue entries and pending registration outcomes are in memory; neither a job row nor a transfer record contains a recoverable guest image. |
+| Network, volume or backup | `networks.id` identifies a local catalog bridge. GraphQL volumes have local filesystem metadata. `vm_backups.id` tracks a copy on its holder; only a completed copy is restorable. | A catalog row is not a bridge device. A DB dump does not contain volume files, backup images or their sidecars. |
+| Metrics, logs and alerts | `node_metrics` and `vm_metrics` store samples against local IDs. Security audits and scans have SQL records. | Alert acknowledgments, WebSocket queues and event subscriptions are process-local. Log streams have no durable replay; configured file or journal logging is separate. |
+| Commerce | The invoicing node owns collected `usage_events`, `invoices` and `invoice_lines`; marketplace orders link `offer_id` to `vm_id`, and eligible paid lines link to `payout_id`. | The order ledger does not own a remote guest's files or report payment merely because the guest was created. |
+
+For host paths and service privileges, see the
+[systemd deployment layout](../../deploy/README.md#2-paths-ports-configuration).
+Back up the database and the applicable storage roots separately. There is no
+general-purpose replication of either.
 
 `/livez` answers while the process serves. `/readyz` also requires startup to
 be complete, no HTTP drain, and a working DB; legacy `/health` checks DB and
@@ -135,15 +177,28 @@ migration destination that never registered its VM row. The
 [restart supervisor](../../backend/core/vm/restart_supervisor.go) applies VM
 restart policy; neither mechanism is cluster-wide failover.
 
+An API process crash and a deliberate systemd restart are not identical.
+Reconciliation can re-adopt a QEMU process that survived a crash; the shipped
+[systemd unit](../../deploy/systemd/novacron-api-server.service) uses
+`KillMode=control-group`, so stopping the unit also stops its QEMU children.
+The supervised grace period is for HTTP drain, not guest evacuation.
+
 ## From a VM request to the host
 
 1. `POST /api/v1/vms` enters
    [`clusteredCreateHandler`](../../backend/cmd/api-server/cluster.go#L650).
    The operator role and organization constrain the request. The scheduler
-   best-fits an automatic request to reachable, in-service capacity. Requests
-   can also name a known peer. `network_id` binds placement to this node's
-   bridge; PCI device selection is admin-only, pins automatic placement here
-   and is checked against the creating node's allowlist.
+   uses [`placeVM`](../../backend/cmd/api-server/cluster.go#L303) for automatic
+   requests: exclude unreachable and out-of-service nodes and those without
+   memory or disk for the request, then minimize projected allocated memory
+   as a fraction of RAM. This is a capacity snapshot, not a reservation shared
+   by concurrent creators. If a remote node rejects an automatic create
+   because it just entered maintenance, ingress can try another candidate.
+   An explicit known peer bypasses automatic selection; an unrecognized
+   `node_id` still creates locally for compatibility if no pinned resource
+   rejects it. `network_id` requires a bridge on the ingress node and pins
+   the VM there. PCI device selection is admin-only, pins **automatic**
+   placement locally and is checked against the creating node's allowlist.
 2. The owner node resolves an image **name** under its own images directory;
    no caller-selected host path is forwarded. A remote create goes to
    `/internal/vms/create`. The owner uses
@@ -158,37 +213,75 @@ restart policy; neither mechanism is cluster-wide failover.
 3. The [KVM driver](../../backend/core/vm/driver_kvm_enhanced.go#L323) prepares
    the qcow2 disk using `qemu-img`; a power-on launches the architecture's
    `qemu-system-*`. The manager and driver implement power actions and update
-   inventory with the resulting state; QEMU's local monitor socket uses QMP
-   (QEMU Machine Protocol). A job selects the Process driver instead. The
+   inventory with the resulting state. QEMU's human monitor (`monitor.sock`),
+   machine-protocol socket (`qmp.sock`) and guest serial socket are separate.
+   The driver records `qemu.pid` and launch hints alongside `config.json`;
+   the PID and runtime directory support re-adoption. A job selects the
+   Process driver instead. The
    [guest serial console](../../backend/cmd/api-server/vm_console.go) bridges
    an authenticated operator's `/api/ws/console/{vmId}` connection to the
    running guest's local serial socket; QEMU separately writes `console.log`.
 
-There are three distinct storage/network operations:
+### Read, power and delete after creation
+
+[`listVMsHandler`](../../backend/cmd/api-server/vm_list.go#L120) pages **this
+node's database**, applies SQL search/state filters, then overlays live state
+where the local manager knows the guest. An authorized request to another
+node does not discover or proxy a remote VM by UUID. Use `placed_on`/`node_id`
+from creation to locate the owner; the cluster capacity endpoint does not
+replace inventory.
+
+[`registerVMPowerRoute`](../../backend/cmd/api-server/main.go#L1674) checks
+organization scope and runtime availability, then delegates to the manager.
+Starting an already-running VM or stopping an already-stopped VM is
+idempotent; a state conflict such as resuming a stopped VM returns `409`.
+Restart stops then starts. An intentional stop tells the restart supervisor
+not to treat that exit as a crash. The handler persists the resulting state
+**after** the runtime action. If that SQL update fails, an error response
+does not imply that the QEMU action was undone.
+
+Deletion also acts on the runtime first when the manager knows the VM. If
+teardown fails the handler keeps the VM row. The runtime operation and SQL
+write are not one atomic transaction.
+
+### Boot disks, networks, volumes and backup copies
+
+Do not confuse these interfaces with the VM's boot disk:
 
 - **Network catalog:** [network routes](../../backend/cmd/api-server/networks.go)
   provision a host bridge, optional VLAN uplink and bridge-helper ACL in step
   with a DB row. A VM may use its organization's network or a shared network.
   [VM NIC arguments](../../backend/core/vm/driver_kvm_network.go) attach to the
-  chosen bridge at boot; the VM interface REST records do **not** change the
-  host or hot-plug a guest NIC. Bridge provisioning needs host privileges that
-  a default stripped-down container does not grant.
+  chosen bridge at boot. Without a catalog network QEMU uses its user-mode
+  NIC. The VM interface REST records do **not** configure the host or hot-plug
+  a guest NIC. Bridge provisioning needs host privileges: the default Compose
+  API container and stock hardened systemd unit do not grant `CAP_NET_ADMIN`.
 - **Volumes:** the admin-only `POST /graphql` has a bounded
-  [volume handler](../../backend/api/graphql/http.go#L41), not a generic
+  [volume handler](../../backend/api/graphql/http.go#L44), not a generic
   fleet graph. List/create/delete and tier metadata use the local volume
-  store under `STORAGE_PATH/volumes`. This is separate from the VM boot disk
-  and from backup records; the routed storage UI does not expose pool,
-  snapshot or storage realtime features.
+  store under `STORAGE_PATH/volumes`. The
+  [routed storage UI](../../frontend/src/components/storage/StorageManagementUI.tsx#L31)
+  shows these standalone volumes; a tier change changes a label, not where
+  bytes live. There is no VM attachment, pool, volume snapshot, volume backup
+  or storage realtime surface. The separate VM disk backup below is supported.
 - **Backups:** [VM backup handlers](../../backend/cmd/api-server/vm_backups.go)
   take a full qcow2 disk copy on the owner node, pausing the running guest
   during `qemu-img convert`. Metadata and a sidecar identify the backup; it
   is not a running-memory snapshot. A restore creates a new VM. For a
-  [peer restore](../../backend/cmd/api-server/backup_transfer.go#L286), the
+  [peer restore](../../backend/cmd/api-server/backup_transfer.go#L287), the
   holder asks the registered target to restore; the target streams from
   `/internal/backups/{id}/file`, checks byte count and SHA-256, creates the VM
   from the verified copy and removes the staging file. This is node HTTPS
   traffic when peer TLS is enabled, not the QEMU migration channel. Database
-  backups and database restore are separate [operator tools](../../scripts/ops).
+  dumps and restores are separate [operator tools](../../deploy/scripts/backup-db.sh).
+
+A backup start returns a backup ID while the copy runs. The
+[copy worker](../../backend/cmd/api-server/vm_backups.go#L117) records byte
+count and digest as part of completion and then writes a sidecar. On boot,
+interrupted `running` rows are marked failed and partial copies are removed.
+The sidecar allows a surviving file to be re-registered after losing its DB
+metadata. A peer restore requires a completed backup with a recorded digest;
+it does not register a target VM from a truncated or mismatched copy.
 
 ## Fabric: membership, compute and migration
 
@@ -212,6 +305,15 @@ cluster CA. HTTPS for peer RPC does **not** encrypt the QEMU/NBD migration
 streams; put the migration port range on a private network or a protected
 underlay such as WireGuard.
 
+The membership data is an address book and observations, not consensus.
+The API advertises one identity (`NOVACRON_NODE_ID`) and one callback
+address (`NOVACRON_JOIN_ADDR`). On restart it loads static and persisted peers
+before sampling them; deleting a peer, marking it unreachable and putting a
+node into maintenance are distinct operations. Reachability answers whether
+the node can respond; maintenance says whether it may accept placement.
+Neither says that its guests have been moved or that its database has
+replicated elsewhere.
+
 ### Native jobs and work units
 
 [`/api/compute/jobs`](../../backend/cmd/api-server/fabric_jobs.go#L117)
@@ -223,7 +325,7 @@ stores the job-to-node/VM mapping; live status, exit reason, logs and stop go
 to the executing node. Unanswered refreshes can show the stored status marked
 stale. Plain job locality and byte-count hints do not themselves copy inputs.
 
-[Work units](../../backend/cmd/api-server/fabric_work_units.go#L27) add
+[Work units](../../backend/cmd/api-server/fabric_work_units.go#L136) add
 content-addressed input bytes and attempt/checkpoint metadata. The executor
 checks or fetches artifacts by SHA-256 before running the same Process
 runtime. A retry preserves the VM and its checkpoint path on that node and
@@ -234,6 +336,15 @@ opt into bubblewrap isolation; Compose sets it to `none`. Separate
 cgroup v2 for CPU, memory and PID enforcement, or a memory/PID watchdog where
 configured or needed; the watchdog does not enforce CPU. These are native
 trusted workloads, not a public untrusted-compute service.
+
+For a remote work unit the submitter validates the input digests against its
+cache; the [staging step](../../backend/cmd/api-server/fabric_work_units.go#L639)
+probes the executor's cache and uploads only missing content. The receiver
+checks the uploaded digest and stages the job with artifact and checkpoint
+paths. If staging fails, it does not launch an incomplete job. Status joins
+the durable attempt counters with a live checkpoint probe; an old checkpoint
+flag is not proof the file is still present. The work-unit result and the VM
+process result therefore answer different questions.
 
 ### Move a running VM
 
@@ -262,7 +373,7 @@ The [internal migration handlers](../../backend/cmd/api-server/main.go#L1782)
 prepare an incoming QEMU destination with `-incoming defer`. The
 [VM manager](../../backend/core/vm/vm_manager.go#L1046) uses a registered
 peer and the server-chosen migration URI. The
-[driver](../../backend/core/vm/driver_kvm_migrate.go#L614) implements block
+[driver](../../backend/core/vm/driver_kvm_migrate.go#L634) implements block
 migration with a destination-owned disk and NBD drive mirroring, in addition
 to the shared-disk live path. Known architecture mismatches, in-maintenance
 nodes, PCI passthrough guests and unsupported modes are refused. The QEMU
@@ -271,7 +382,19 @@ are separate: QEMU completion alone does not prove the destination VM is
 listed. If registration is unconfirmed, the API reports failure and retains
 the source **row**, not a guarantee that the source guest remains running.
 
-`/api/transfers` is a separate [admission layer](../../backend/cmd/api-server/fabric_transfers.go#L149)
+Live (shared disk) requires the destination to open the shared image;
+block (independent disks) prepares a new destination image, mirrors disk
+writes and then transfers machine state. The incoming VM keeps its UUID.
+The destination records the manager handle and organization-scoped `vms`
+row after the guest resumes. Source confirmation is bounded; it consults
+the destination's registration outcome, which can also be resolved from a
+durable VM row if the in-memory result was lost. Incoming QEMU that did not
+resume can be cleaned up; a live orphaned destination can be adopted by
+[boot reconciliation](../../backend/cmd/api-server/main.go#L2304). If the source
+cannot confirm the handoff, inspect both nodes before assuming a rollback or
+submitting another migration.
+
+`/api/transfers` is a separate [admission layer](../../backend/cmd/api-server/fabric_transfers.go#L365)
 for migrations: one active transfer per destination link on the source,
 FIFO waiters, ETA only with a measured rate. The default compression policy
 uses QEMU zstd multifd below 500 Mbps when its payload sample compresses at
@@ -281,70 +404,113 @@ Transfers cannot move a native job. [Maintenance drain](../../backend/cmd/api-se
 reuses migration transfers for eligible VMs and waits for running jobs/work
 units; it excludes the node from new placement while draining or drained.
 
+| Entry point | Completion and recovery contract |
+| --- | --- |
+| Synchronous VM migrate | Request waits for transport plus destination registration; a success is an ownership change, not just an accepted request. |
+| [Asynchronous VM migrate](../../backend/cmd/api-server/migrate_jobs.go#L270) | Runs the same operation after `202`; poll by `job_id` on the source. It persists status, not a resumable migration. After a server restart a formerly running job is marked `interrupted`. |
+| Fabric transfer and drain | Transfer records retain queue position, ETA and the compression decision while the API runs. Drain schedules eligible guests through that queue; ineligible or unplaced guests and running native work can prevent completion. Restart loses the queue, not the persisted maintenance state. |
+
 ## Observability and operational control
 
-- **Recorded metrics.** The [monitoring service](../../backend/pkg/services/monitoring_service.go)
-  samples the local Linux host and running VM processes into `node_metrics`
-  and `vm_metrics` every 30 seconds, retaining seven days by default. Kernel
-  observations that cannot be collected are not made up. Metrics endpoints
-  expose current host readings, latest VM samples and SQL-bucketed history;
-  [Analytics](../../frontend/src/app/analytics/page.tsx#L108) requests actual
-  host and VM history for `1h`, `6h`, `24h` or `7d`, with empty and missing
-  samples represented rather than synthesized. Host history is **this node's**
-  data; VM history is filtered by organization. This path is independent of
-  Prometheus scraping the Go service and PostgreSQL exporter.
-- **Alerts, logs and audit.** The [realtime bridge](../../backend/cmd/api-server/realtime_events.go#L371)
-  connects VM manager callbacks and in-process orchestration events to alert
-  delivery; host thresholds are another producer. The alert inbox and its
-  acknowledgments are transient; the audit log and scan records are SQL.
-  [Registered WebSockets](../../backend/api/websocket/handlers.go) offer
-  sampled metrics, VM/alert events, logs, guest serial console and security
-  events. Browser handshakes carry the bearer token via subprotocols; the
-  server checks origin, role, organization/audience and connection limits.
-  Infra alerts and logs are for admins. Security events and logs are not an
-  alternate durable event store. Unregistered channels such as `/api/ws/admin`
-  and AI, jobs, storage or generic VM streams are [deferred](../CANONICAL_CONTRACT_MATRIX.md#deferred-channels).
-- **Orchestration.** [Service wiring](../../backend/cmd/api-server/main.go#L2402)
-  injects an in-process event bus into the separate orchestration module.
-  Admin routes expose placement, policy, autoscaling and healing controls;
-  placement sees fabric nodes, autoscaling reads host metrics, and VM healing
-  can request a restart or migration through the VM integrations. This is
-  not the automatic VM-create placement path and is not distributed
-  orchestration via NATS. The canonical wiring does not implement general
-  service/cluster scaling, outage failover or cross-region evacuation.
+The [monitoring service](../../backend/pkg/services/monitoring_service.go)
+samples the local Linux host and running VM processes into `node_metrics`
+and `vm_metrics` every 30 seconds and prunes them hourly (seven days' retention
+by default). Missing kernel observations stay missing. The
+[realtime bridge](../../backend/cmd/api-server/realtime_events.go#L371) passes
+VM manager callbacks and orchestration events to alert delivery; the
+[host alert loop](../../backend/cmd/api-server/host_alerts.go#L232) supplies
+CPU, memory and disk threshold events.
+
+[Service wiring](../../backend/cmd/api-server/main.go#L2402) injects an
+in-process event bus into the separate orchestration module. Admin routes
+expose placement, policy, autoscaling and healing controls; placement sees
+fabric nodes, autoscaling reads host metrics, and VM healing can request a
+restart or migration through the VM integrations. This is not the automatic
+VM-create placement path and is not distributed orchestration via NATS.
+Canonical wiring does not implement general service/cluster scaling, outage
+failover or cross-region evacuation.
+
+### Three different measurements
+
+| Consumer | Data path | Reading the result correctly |
+| --- | --- | --- |
+| Dashboard and [Analytics](../../frontend/src/app/analytics/page.tsx#L108) host readings | The monitoring handler returns a current host reading. [`nodeMetricHistory`](../../backend/cmd/api-server/monitoring_metrics.go#L77) adds up to seven days of that node's SQL history when a range is supplied. | CPU, memory and disk are percentages. Network history is combined RX/TX in MiB/s from counter deltas; resets and collection gaps are missing data, not zero traffic. |
+| VM cards and Analytics VM charts | VM detail can read the latest sample; [`vmMetricsHistoryHandler`](../../backend/cmd/api-server/vm_metrics_history.go#L65) separately reads org-scoped history. | `1h`, `6h`, `24h` and `7d` use 30-second, two-minute, five-minute and 30-minute buckets respectively. SQL averages measured values and omits empty bins; a missing bin is not an idle VM. |
+| Operator Prometheus and Grafana | Prometheus scrapes the separate [metrics listener](../../backend/cmd/api-server/server_metrics.go#L84) and, in Compose, the PostgreSQL exporter. | HTTP counters, duration histograms and DB pool metrics describe services. They are distinct from user-facing guest history and from metered billing events. |
+
+### Realtime delivery and security records
+
+The [socket route registrar](../../backend/api/websocket/handlers.go#L327)
+mounts metrics, alerts, logs and console under `/api/ws` (with compatibility
+aliases); security events have separate admin wiring. Browsers send the
+bearer in the WebSocket subprotocol negotiation, not a query parameter;
+the upgrade applies role, origin and connection limits. The metrics
+connection pushes sampled updates; alerts are audience-filtered; logs are
+an admin-only live stream; the console is bidirectional guest serial I/O.
+Infra alerts are admin-only even though tenant alerts use the same channel.
+
+Reconnecting does not replay logs or alerts. REST metrics history, the
+current alert inbox and durable audit/scan records cover different periods
+and are not interchangeable. The [security router](../../backend/cmd/api-server/main.go#L2885)
+gates audit records, compliance checks and scans to admins; interrupted
+scans fail on the next boot rather than resuming. The frontend fails closed
+for [deferred channels](../CANONICAL_CONTRACT_MATRIX.md#deferred-channels)
+such as `/api/ws/admin` and generic VM, AI, job and storage streams.
 
 ## From capacity and usage to billing
 
-[Usage recording](../../backend/cmd/api-server/billing_usage.go) is local to
-where the work is measured: KVM vCPU time, native job seconds, migration count
-and measured egress. An invoicing node pulls peer events over
-`/internal/billing/usage`; [collection](../../backend/cmd/api-server/billing_collect.go#L262)
-tracks origin node/event IDs to avoid double import and returns per-peer
-outcomes. [Invoice generation](../../backend/cmd/api-server/billing_invoices.go#L413)
-collects first, then aggregates available rows into organization/period
-invoices with persisted line items. A failed peer collection is visible in
-the response; generation is not a cluster-wide transaction. The rate card
-prices measured usage (`0` is unpriced, not a free price quote).
+### Meter on the executor, invoice on one node
 
-[Marketplace orders](../../backend/cmd/api-server/marketplace_orders.go#L266)
-connect these same runtime paths to rented capacity: an operator publishes an
-offer on an assigned node; ordering creates a KVM guest on that node and
-snapshots prices and take rate. Live order status is refreshed against the
-guest at its owner, with a bounded stale fallback if that node cannot answer.
-Invoice lines price marketplace usage with the order snapshot. Only paid
-invoice lines enter the [operator payout flow](../../backend/cmd/api-server/marketplace_payouts.go):
-accrue to an operator, then settle by an explicit manual reference or Stripe
-Connect. A Stripe payout persists `paying` before the external call so a retry
-can reconcile the same transfer instead of starting a new payment.
+1. The node that measures the work writes [usage events](../../backend/cmd/api-server/billing_usage.go):
+   KVM vCPU time, native job seconds, migration count and measured egress.
+   The [vCPU meter](../../backend/cmd/api-server/billing_metering.go#L97) samples
+   running KVM guests every 60 seconds by default and records configured
+   vCPUs × elapsed seconds. This is allocated compute time, not CPU load or
+   an exact start/stop timeline.
+2. The designated invoicing node pulls locally produced events from peers
+   over `/internal/billing/usage`. The [collector](../../backend/cmd/api-server/billing_collect.go#L262)
+   imports by `(origin_node_id, origin_event_id)` to avoid duplicates.
+   A marketplace guest's `vm_id` maps the event to the order's buyer.
+   Otherwise the collector keeps a known organization and uses the default
+   organization if it cannot resolve that ID locally.
+3. Invoice generation collects first and reports each peer's outcome; it is
+   not a cluster-wide transaction. [`generateInvoice`](../../backend/cmd/api-server/billing_invoices.go#L262)
+   prices available usage for the organization and period. A zero regular
+   rate records usage without pricing it. PostgreSQL serializes the period
+   decision and commits the invoice and lines together. Existing exact
+   windows are not repriced; overlapping non-void windows are rejected.
+   Check collection outcomes before issuing a period: later imports do not
+   silently update its invoice.
 
-[Stripe Checkout and the signed webhook](../../backend/cmd/api-server/billing_stripe.go)
-are optional. A checkout URL is not a paid invoice: a paid completion event
-or an explicit admin mark-paid action updates the ledger. Billing, orders and
-payouts enforce org/role visibility; these are not peer-owned replicated
-tables. The frontend's [billing](../../frontend/src/app/billing/page.tsx) and
-[marketplace](../../frontend/src/app/marketplace/page.tsx) pages and the CLI
-read the same stored results. Mock and test-provider coverage is not proof of
-real money settlement.
+### Order, buyer payment and seller payout
+
+1. An approved operator publishes an offer on an assigned node. The
+   [order handoff](../../backend/cmd/api-server/marketplace_orders.go#L266)
+   validates the offer and current capacity, stores the offer's prices and
+   configured take rate on the order, and asks that node to
+   provision a guest. On success it records `vm_id` and marks the order
+   active; a rejected provision is recorded as failed. Guest creation and
+   order activation are not one transaction. Status refresh reads the owner's
+   VM state; an unreachable owner can leave the order showing stale status.
+2. Invoice lines price marketplace usage with the order snapshot. A Stripe
+   Checkout URL is not payment. A manual mark-paid action can settle an
+   invoice, or a [verified Stripe completion](../../backend/cmd/api-server/billing_stripe.go#L312)
+   can settle it when the invoice is open and the recorded checkout session,
+   exact total and currency match. A webhook acknowledgment does not itself
+   prove the invoice changed.
+3. [Payout accrual](../../backend/cmd/api-server/marketplace_payouts.go)
+   stamps eligible lines of **paid** invoices with `payout_id` in SQL, so a
+   concurrent run cannot claim them twice. Net proceeds are gross less the
+   fee calculated from the order's take rate. An administrator can settle
+   with a manual reference or Stripe Connect. Stripe first persists `paying`;
+   a retry checks for the existing transfer group and uses the same payout
+   idempotency key. It cannot fall back to manual payment while Stripe
+   settlement is unresolved.
+
+The [billing](../../frontend/src/app/billing/page.tsx) and
+[marketplace](../../frontend/src/app/marketplace/page.tsx) pages and CLI read
+these same org/role-scoped records. Mock or test-provider coverage is not
+evidence of real money settlement.
 
 ## Deployment, adjacent code and verification
 
@@ -357,19 +523,23 @@ real money settlement.
 | [Alternate node agent](../../backend/core/cmd/novacron/main.go) and libraries | The YAML-configured hypervisor agent has its own runtime/scheduler/API and is not what canonical systemd units, Compose or release install. The [Go scheduler](../../backend/core/scheduler), [DWCP](../../backend/core/network/dwcp), [migration orchestrator](../../backend/core/migration), [consensus](../../backend/core/consensus), [federation](../../backend/core/federation) and [multicloud](../../backend/core/multicloud) trees contain separate capabilities, not alternate implementations secretly chosen by the default API. The API *does* import VM, auth, audit, volume storage, network provisioning and the orchestration submodule. |
 | Build and clients | The [root Go module](../../go.mod) builds the API against local `backend/core`, `backend/core/orchestration` and logger modules. Database migrator, CLI, examples and Go SDK have separate `go.mod` files. The Next.js frontend and TypeScript SDK have separate npm packages; the Python SDK and AI service have independent Python packages. |
 
-The architecture has more than one test boundary. The
-[route inventory test](../../backend/cmd/api-server/route_inventory_test.go#L264)
-compares the live router to the contract and OpenAPI and probes its role
-access. [Postgres integration tests](../../backend/cmd/api-server/sql_paths_db_test.go)
-exercise real migrations and queries. The
-[Playwright workflow](../../.github/workflows/e2e-tests.yml) checks mocked
-browser contracts and a seeded live stack. The
-[two-node acceptance harness](../../scripts/fabric/two-node-fabric-test.sh)
-uses separate DBs and shaped links to exercise peer admission, placement,
-remote jobs/logs, transfer admission and migration. The
-[canonical CI workflow](../../.github/workflows/ci.yml) also builds images,
-checks core/clients/AI independently and runs architecture-specific build and
-boot checks. [Release](../../.github/workflows/release.yml) builds Linux API
-binaries, cross-platform CLI archives, multi-arch API/frontend/migrator images,
-SBOM and checksums. These are the proofs to update when changing a boundary;
-they do not turn deferred or separately built code into canonical features.
+### Deploy and verify by boundary
+
+A host deployment brings up a local migrated PostgreSQL database and the
+same API binary on every node. The web/API listener carries peer RPC over TLS
+in the default production deployment; `NOVACRON_MIGRATION_PORT_RANGE`
+(default `49152–49215`) carries QEMU and NBD on the private network.
+`NOVACRON_METRICS_ADDR` controls a third listener; keep it on loopback or
+on a monitoring network. A proxy `/health` success does not mean the API is
+ready. Check API `/readyz` on the owner, peer capacity for an inter-node
+operation, and QEMU/process state on the executor. Keep the systemd stop
+grace longer than HTTP drain and
+use fabric drain before host maintenance when guests should move.
+
+| Changed boundary | Evidence closest to it |
+| --- | --- |
+| Public route, role or response shape | The [route inventory test](../../backend/cmd/api-server/route_inventory_test.go#L264) compares live registrations to the contract and OpenAPI and probes access. [Canonical Surface Contract](../../.github/workflows/integration-tests.yml) also tests the GraphQL, security and WebSocket packages. |
+| Queries and schema | [Postgres integration tests](../../backend/cmd/api-server/sql_paths_db_test.go) apply the real migrations and execute the queries. SQL mocks do not validate schema constraints. |
+| Browser → API | The [Playwright workflow](../../.github/workflows/e2e-tests.yml) checks the mocked browser contract and runs seeded login and browsing against the real API. |
+| Guest, peer and recovery | [QEMU re-adoption tests](../../backend/cmd/api-server/main_reconcile_orphan_test.go) check local recovery. The [two-node acceptance harness](../../scripts/fabric/two-node-fabric-test.sh) uses separate DBs and shaped links for admission, placement, remote jobs/logs, transfers and real guest migration. |
+| Build and deployment | The [canonical CI workflow](../../.github/workflows/ci.yml) checks the modules, clients and AI independently, builds images and runs host-architecture-specific boot checks. [Release](../../.github/workflows/release.yml) builds Linux API binaries, cross-platform CLI archives, multi-arch API/frontend/migrator images, SBOM and checksums. |
