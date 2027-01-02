@@ -75,8 +75,7 @@ which overstate completion and should not be trusted.
   / 341 tests, lint (0 errors; 83 warnings), production build, and `npm audit`
   (0 vulnerabilities) passed; SDK `npm ci --ignore-scripts`, 3 suites / 42
   tests, build, and `npm audit` (0) passed; `cd backend/core && go test
-  ./network/dwcp/security` passed. The SDK's `npm run lint` script is
-  unconfigured and returns ESLint's “couldn't find a configuration file.”
+  ./network/dwcp/security` passed. The SDK now has a package-local ESLint config; its quoted source glob includes top-level `src/*.ts` files. `npm run lint` passed locally and now runs in CI alongside SDK tests and build.
 
 ## Release rehearsal — 2027-01-01
 

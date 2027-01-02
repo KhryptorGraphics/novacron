@@ -342,9 +342,9 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: sdk/typescript/package-lock.json
-      - name: TypeScript SDK (test + build)
+      - name: TypeScript SDK (lint + test + build)
         working-directory: sdk/typescript
-        run: npm ci --ignore-scripts && npm test && npm run build
+        run: npm ci --ignore-scripts && npm run lint && npm test && npm run build
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
