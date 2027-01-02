@@ -54,17 +54,28 @@ which overstate completion and should not be trusted.
   `js-yaml` 4.3.2 → 4.4.1; frontend `es-toolkit` 1.49.0 → 1.54.0; and
   `backend/core` `github.com/go-jose/go-jose/v4` 4.1.4 → 4.1.6. The Go module
   is used by DWCP security through `github.com/hashicorp/vault/api`.
-- At the last API query, **17 alerts remained open**: 14 npm alerts (11 for
-  `glob`/`minimatch`, plus the three packages updated above) and three Go
-  alerts for `go-jose`. The GitHub view had not yet incorporated the local
-  updates. The remaining npm advisories require moving Jest from 29 to 30
-  (`npm audit fix --force` proposes Jest 30.2.0); no forced major migration
-  was applied without a compatibility review.
-- Targeted checks used isolated temporary copies to protect the running
-  frontend install: frontend `npm ci --ignore-scripts`, 64 Jest suites /
-  341 tests, lint (0 errors; 83 warnings), and production build passed; SDK
-  `npm ci --ignore-scripts`, 3 Jest suites / 42 tests, and build passed;
-  `cd backend/core && go test ./network/dwcp/security` passed.
+- Added scoped npm overrides in both package manifests: `glob` versions
+  `>=9.0.0` resolve to 15.x and `minimatch` versions `>=7.0.0` resolve to
+  11.0.33. Older `glob` 7 / `minimatch` 3 remain under `rimraf@3.0.2`, whose
+  callback use of `glob` is incompatible with newer majors.
+- The frontend also resolves `jsdom` 27.4.0, `parse5` 8.1.1, and
+  `@types/jsdom` 30.0.0. `npm audit` reports **0 vulnerabilities** in both
+  final package trees.
+- Both manifests already pin Jest `^30.5.2`; `npm audit fix --force`
+  proposes `jest@30.2.0`, a downgrade—not a required Jest 29→30 migration.
+  `@istanbuljs/load-nyc-config@1.2.0` is not published (npm returned 404);
+  the lockfile's nested `js-yaml@3.15.3` is outside the current advisory's
+  `>=4.0.0 <4.3.3` range.
+- The GitHub API still reported 17 alerts after the first push, before these
+  scoped overrides. Recheck the alert inventory after this follow-up push;
+  the first API view did not yet reflect the initial safe updates.
+- Final targeted verification ran in isolated temporary copies to protect the
+  running frontend install: frontend `npm ci --ignore-scripts`, 64 Jest suites
+  / 341 tests, lint (0 errors; 83 warnings), production build, and `npm audit`
+  (0 vulnerabilities) passed; SDK `npm ci --ignore-scripts`, 3 suites / 42
+  tests, build, and `npm audit` (0) passed; `cd backend/core && go test
+  ./network/dwcp/security` passed. The SDK's `npm run lint` script is
+  unconfigured and returns ESLint's “couldn't find a configuration file.”
 
 ## Release rehearsal — 2027-01-01
 
