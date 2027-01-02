@@ -26,6 +26,16 @@ which overstate completion and should not be trusted.
   (one file per worker; `Main.txt` holds the joins and final runs) and, for
   the dependency updates, `docs/evidence/dependabot-2026-12-06/`.
 
+## CI fetch resilience — 2027-01-02
+- **cirros x86 smoke uses the upstream release asset [updated].**
+  `.github/workflows/ci.yml` now fetches `cirros-0.6.2-x86_64-disk.img`
+  from the `cirros-dev/cirros` GitHub release instead of
+  `download.cirros-cloud.net`, after the mirror timed out in
+  [run 53242080645](https://github.com/KhryptorGraphics/novacron/actions/runs/53242080645).
+  Rerunning its failed jobs passed; the [canonical CI run
+  53244630465](https://github.com/KhryptorGraphics/novacron/actions/runs/53244630465)
+  also passed on `ebb96c5a`, including the fetch and x86 guest boot smoke.
+
 ## Release rehearsal — 2027-01-01
 
 - [Release dry run](https://github.com/KhryptorGraphics/novacron/actions/runs/53241392794)
